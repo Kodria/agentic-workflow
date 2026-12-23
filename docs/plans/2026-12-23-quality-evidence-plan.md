@@ -27,8 +27,8 @@
 
 Hay un diseño y dos manifiestos seriales porque el validador exige que cada fuente esté contenida en su propia raíz. S1–S11 pertenecen a `Kodria/agentic-workflow` desde `adaea71`. R1–R4 pertenecen a `Kodria/awm-baseline-registry` desde `9b02dcb`. El anexo viaja en este PR solo para auditarlo. No realizar operaciones en un segundo repositorio desde un slice del CLI. Ningún cambio de software, release o instalación está autorizado por la mera presencia de estos documentos.
 
-1. Localizar el ID de Drive en los dos mapas. Hay 67 propietarios únicos entre ambos, incluidos VAL y PEN. Cada fila de Evidence da el caso discriminante en su suite. Las referencias a otro slice indican consumo, nunca propiedad duplicada.
-2. Contrastar el caso con el requisito del diseño. Marcar cubierto, parcial, ausente o contradictorio. Distinguir tener diseñada la prueba de haberla ejecutado. PEN-01 y PEN-02 son propuestas técnicas sujetas a revisión. PEN-03 conserva la dotación actual. No hay pantalla ni auditoría ejecutada por otro modelo.
+1. Localizar el ID de Drive en los dos mapas. Hay 67 IDs entre ambos, incluidos VAL y PEN, con un único slice responsable de cada uno. Cada fila de Evidence da el caso discriminante en su suite. Las referencias a otro slice indican consumo, nunca propiedad duplicada.
+2. Contrastar el caso con el requisito del diseño. Marcar cubierto, parcial, ausente o contradictorio. Distinguir tener diseñada la prueba de haberla ejecutado. En PEN-01 y PEN-02 distinguir los parámetros técnicos de las cuatro decisiones ya cerradas del 23-12-2026. PEN-03 conserva la dotación actual. No hay pantalla ni auditoría ejecutada por otro modelo.
 3. Comprobar en especial los límites de la tabla siguiente. Ninguna afirmación de ahorro depende de un ciclo futuro.
 
 | Integración | Productor del CLI | Consumidor en el registry | Prueba de frontera |
@@ -40,11 +40,31 @@ Hay un diseño y dos manifiestos seriales porque el validador exige que cada fue
 
 **Preparación futura.** Conservar el diseño en la rama de ejecución. Validar el manifiesto de esta raíz antes de admitirlo. Preparar dependencias de `cli/` según la constitución y construir el binario del árbol cuando una prueba lo invoque. Usar raíces Git temporales, HOME y AWM_HOME aislados, herramientas de prueba locales y procesos que cuenten invocaciones fuera del árbol. Ejecutar npm desde la raíz con los argumentos del manifiesto. Las superficies `core/` y `commands/` son relativas a `cli/src/`. `src/index.ts` indica `cli/src/index.ts`. Las llaves enumeran archivos de una carpeta. (+) marca módulos nuevos.
 
-**Despliegue posterior.** El protocolo nuevo se ofrece como capacidad explícita. Mantener el camino anterior para consumidores antiguos. Durante S4–S10, probar la capacidad en fixtures sin activarla por defecto. Habilitarla conjuntamente al terminar S11 y certificar el par de versiones desde el registry. La aceptación integrada de los roles y las instrucciones requiere R1–R4. El cierre del PR documental no libera ni activa la capacidad.
+**Activación y reversión.** S11 negocia la capacidad y fija la generación por ejecución, S9 verifica el estado, R1 anuncia compatibilidad y R4 valida la instalación. Probar los cambios intermedios con fixtures. No activar hasta disponer del par compatible. Ante una reversión intermedia conservar el ciclo suspendido y restaurar el par para reanudar. No ejecutar la vía antigua sobre un ciclo nuevo congelado.
 
 **Orden de cierre durante la implementación.** Ejecutar o satisfacer los comandos de cierre declarados y la suite de regresión del CLI según la política de la rama antes de aprobar QA. Una vez instalado el protocolo nuevo, el cierre administrativo solo compara los hechos sellados. El plan no autoriza ignorar los controles del CLI que lo está ejecutando.
 
 **Estado al redactar.** El preflight estático estricto pasó en un entorno aislado con CLI 9.24.3, baseline v4.14.2 y personal v1.12.0. Se verificó el kernel del CLI, con 25 KB frente a 69 KB de presupuesto. `depcheck` carece de entradas efectivas, por lo que no podrá recibir un acierto hasta que se conozcan. Respetar esa incertidumbre en S7. El registry tiene una excepción local documentada en el anexo. Validar manifiestos aquí no acredita las pruebas futuras.
+
+## Enmienda de auditoría sobre e987d84 · 23-12-2026
+
+Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs en el CLI y 14 en el registry, con un único slice responsable por ID. La matriz siguiente identifica además las dependencias de entrega. Cada caso se especifica en la sección del slice y se ejecutará durante la implementación. Las rutas son relativas a `cli/src/` salvo indicación de registry o raíz.
+
+| Punto | Requisitos afectados | Responsable y archivos críticos | Comprobación discriminante |
+|---|---|---|---|
+| B1 | ENT-02, VAL-01 | S1 `core/currentness/entry.ts` y R1 hooks de sesión | Sesión anterior y texto del agente fallan. Nueva sesión con paquete vigente pasa. |
+| B2 | PRO-02, VAL-09 | S4 `core/audit/binding.ts` y R1 `using-git-worktrees` | Cambio de raíz, corte y reanudación dejan una historia en la rama destino. |
+| B3 | QA-05, EJE-04, EJE-06, VAL-03 | S5 `core/evidence/native-verdict.ts`, S6 consumo, S9 sello y R3 roles | Sin journal rechazar las cuatro falsificaciones y aceptar retorno independiente observado. |
+| B4 | CAC-06, VAL-06 | S9 `core/evidence/phase-state.ts`, S11 `core/admission/registry-contracts.ts` y R1/R4 | Matriz 2×2, marcador anterior, pérdida de sello y reversión en curso. |
+| B5 | QA-06, DOC-01, DOC-03, PRO-01, PEN-02, VAL-13 | S9 `core/evidence/write-policy.ts`, S11 `commands/change/index.ts`, R1 y S9 política, R3 Stitch, R4 documentación | Cierre con y sin autorización, pantalla completada y pantalla pendiente. Sin falsos cambios técnicos. |
+| B6 | QA-06, PRO-01 | S9 `core/evidence/approval.ts` y S11 `core/evidence/finish.ts` | Sin recibo, opt-out y native-gate explícitos cierran limitados. Sensores aplicables bloquean. |
+| B7 | RET-02, DOC-02, PRO-01, VAL-06, VAL-13 | S8 `commands/sensors/install.ts` y S9 lector de fase | Ejecutar hook instalado en estado activo y congelado. Contar uno y cero procesos. |
+| B8 | DOC-01, DOC-02, RET-05, VAL-10 | R3/R4 `tests/installed-admission-acceptance.mjs` y `.github/workflows/validate.yml` | CMD-INSTALLED en CI falla al pedir admisión empírica tras retro. |
+| I1 | PRO-01, VAL-09 | S11 `commands/change/index.ts` | Clon sin recibo conserva lectura, no certificación estricta. |
+| I2 | OBS-01, OBS-06, VAL-14 | S3 `core/process/flow-index.ts` y R1 `systematic-debugging` | Una corrección exige TDD en ambas rutas. |
+| I3 | PRO-01, PRO-02 | S11 `core/changes/git.ts` y `derive.ts` | Commit de auditoría previo a derivación. Validación sin tree-dirty ni derived-mismatch. |
+| I4 | LED-05 | S4 `core/audit/schema.ts` | Rama en cada evento, incluidas transferencia y reanudación. |
+| I5 | QA-01 | R3 `skills/requesting-code-review/code-reviewer.md` | La revisión general detecta repetición costosa entre slices. |
 
 ## Mapa de ejecución
 
@@ -52,9 +72,9 @@ Hay un diseño y dos manifiestos seriales porque el validador exige que cada fue
 |---|---|---|---|
 | [S1](#slice-s1) | Vigencia y selección antes del diseño | `full-context` | ENT-02, ENT-03, VAL-01 |
 | [S2](#slice-s2) | Política de autoría de planes compactos | `bounded` | PLN-01, PLN-02, PLN-04, VAL-02 |
-| [S3](#slice-s3) | Índice histórico y variantes de ejecución | `bounded` | OBS-01, OBS-06, VAL-14 |
+| [S3](#slice-s3) | Índice histórico y variantes de ejecución | `full-context` | OBS-01, OBS-06, VAL-14 |
 | [S4](#slice-s4) | Archivo de ejecución seguro y recuperable | `full-context` | LED-05, OBS-05, VAL-09, PEN-01 |
-| [S5](#slice-s5) | Observación de roles, hallazgos y costos | `bounded` | EJE-02, LED-01, LED-02, LED-03, LED-04, OBS-02, OBS-04, VAL-08, VAL-12 |
+| [S5](#slice-s5) | Observación de roles, hallazgos y costos | `full-context` | EJE-02, LED-01, LED-02, LED-03, LED-04, OBS-02, OBS-04, VAL-08, VAL-12 |
 | [S6](#slice-s6) | Contexto preciso y revisión de correcciones | `full-context` | EJE-01, EJE-06, VAL-03 |
 | [S7](#slice-s7) | Equivalencia de resultados y alcance efectivo | `full-context` | CAC-01, CAC-03, CAC-04, VAL-05 |
 | [S8](#slice-s8) | Reutilización entre roles, admisión y QA | `full-context` | CAC-02, CAC-05, EJE-05, OBS-03, QA-04, VAL-04, VAL-11 |
@@ -90,33 +110,40 @@ Hay un diseño y dos manifiestos seriales porque el validador exige que cada fue
     {"id":"SRC-S9","path":"cli/src/core/changes/worktree.ts","locator":"function gitState(","fact":"El estado de Git ya distingue archivos rastreados y nuevos. No agregar un directorio entero a las exclusiones."},
     {"id":"SRC-D6","path":"docs/plans/2026-12-23-quality-evidence-design.md","locator":"## 6. Última frontera técnica","fact":"Aplicar el contrato de última frontera técnica del diseño v1.10, solo para los IDs del slice."},
     {"id":"SRC-S10","path":"cli/src/core/ledger/store.ts","locator":"function archiveLedger(","fact":"El archivo operativo por rama es distinto de la proyección versionada. Una operación sin hallazgos no prueba que un revisor terminó."},
-    {"id":"SRC-S11","path":"cli/src/core/changes/receipt.ts","locator":"function filterLateFilesForReceipt(","fact":"La selección de cambios tardíos usa el recibo técnico. Se preservan sus controles de integridad y procedencia."}
+    {"id":"SRC-S11","path":"cli/src/core/changes/receipt.ts","locator":"function filterLateFilesForReceipt(","fact":"La selección de cambios tardíos usa el recibo técnico. Se preservan sus controles de integridad y procedencia."},
+    {"id":"SRC-OWN","path":"docs/plans/2026-12-23-quality-evidence-design.md","locator":"## Decisiones del propietario","fact":"Decisiones de permisos, autoridad, dictamen nativo y alcance de CI del 23-12-2026."},
+    {"id":"SRC-HOOK","path":"cli/src/commands/sensors/install.ts","locator":"const AWM_SENSOR_CMD = 'awm sensors run --fast'","fact":"El hook de edición instalado ejecuta el comando rápido. Migrar también el matcher de instalaciones anteriores."},
+    {"id":"SRC-GIT","path":"cli/src/core/changes/git.ts","locator":"function isDirtyOutside(","fact":"El árbol sucio incluye rutas no rastreadas. Sellar la auditoría en Git antes de derivar el registro."},
+    {"id":"SRC-VERIFY","path":"cli/src/commands/change/index.ts","locator":"function checkReceipt(","fact":"La validación estricta exige un recibo local de pass. Un clon sin él no certifica."},
+    {"id":"SRC-NATIVE","path":"docs/plans/2026-12-23-quality-evidence-design.md","locator":"### 3.2 Dictamen nativo sin journal","fact":"Una reserva más un retorno observado por el controlador vinculan el dictamen. Un hook aislado es insuficiente."},
+    {"id":"SRC-ACT","path":"docs/plans/2026-12-23-quality-evidence-design.md","locator":"### 6.2 Estado de fase y hook","fact":"Activación por par negociado, distinción entre estado previo, histórico y perdido."},
+    {"id":"SRC-FLOW-V1","path":"docs/plans/registry/2026-12-23-quality-evidence-skills-plan.md","locator":"**Gramática del índice histórico","fact":"El anexo del PR contiene la gramática cerrada y la bifurcación que exige TDD al corregir, con plan y sin él."}
   ],
   "commands": [
-    {"id":"CMD-S1","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/preflight/preflight.test.ts","tests/core/currentness/check.test.ts","tests/core/context-kernel/inspect.test.ts"],"covers":["ENT-02","ENT-03","VAL-01"]},
+    {"id":"CMD-S1","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/preflight/preflight.test.ts","tests/core/currentness/check.test.ts","tests/core/context-kernel/inspect.test.ts","tests/commands/hooks/install.test.ts"],"covers":["ENT-02","ENT-03","VAL-01"]},
     {"id":"CMD-S2","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/plan/validate.test.ts","tests/commands/plan/index.test.ts"],"covers":["PLN-01","PLN-02","PLN-04","VAL-02"]},
     {"id":"CMD-S3","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/process/model.test.ts","tests/core/process/discover.test.ts"],"covers":["OBS-01","OBS-06","VAL-14"]},
-    {"id":"CMD-S4","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/ledger/store.test.ts","tests/core/ledger/gitignore.test.ts","tests/core/changes/worktree.test.ts"],"covers":["LED-05","OBS-05","VAL-09","PEN-01"]},
-    {"id":"CMD-S5","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/ledger/store.test.ts","tests/commands/ledger/index.test.ts","tests/commands/job/gate.test.ts","tests/core/journal/store.test.ts"],"covers":["EJE-02","LED-01","LED-02","LED-03","LED-04","OBS-02","OBS-04","VAL-08","VAL-12"]},
-    {"id":"CMD-S6","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/plan/validate.test.ts","tests/core/context-kernel/inspect.test.ts","tests/commands/job/verdict-determinism.test.ts"],"covers":["EJE-01","EJE-06","VAL-03"]},
+    {"id":"CMD-S4","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/ledger/store.test.ts","tests/core/ledger/gitignore.test.ts","tests/core/changes/worktree.test.ts","tests/core/changes/git.test.ts"],"covers":["LED-05","OBS-05","VAL-09","PEN-01"]},
+    {"id":"CMD-S5","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/ledger/store.test.ts","tests/commands/ledger/index.test.ts","tests/core/evidence/command.test.ts","tests/core/journal/store.test.ts","tests/core/evidence/store.test.ts"],"covers":["EJE-02","LED-01","LED-02","LED-03","LED-04","OBS-02","OBS-04","VAL-08","VAL-12"]},
+    {"id":"CMD-S6","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/plan/validate.test.ts","tests/core/context-kernel/inspect.test.ts","tests/commands/job/verdict-determinism.test.ts","tests/core/evidence/store.test.ts"],"covers":["EJE-01","EJE-06","VAL-03"]},
     {"id":"CMD-S7","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/sensors/inputs-digest.test.ts","tests/commands/sensors/result-cache.test.ts","tests/commands/sensors/run-slice-cache-isolation.test.ts","tests/commands/evidence/verify.test.ts","tests/core/changes/receipt.test.ts"],"covers":["CAC-01","CAC-03","CAC-04","VAL-05"]},
-    {"id":"CMD-S8","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/sensors/run-cache.test.ts","tests/commands/sensors/run-read-only.test.ts","tests/commands/sensors/run-slice.test.ts","tests/commands/preflight/preflight.test.ts","tests/core/admission/index.test.ts"],"covers":["CAC-02","CAC-05","EJE-05","OBS-03","QA-04","VAL-04","VAL-11"]},
-    {"id":"CMD-S9","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/changes/worktree.test.ts","tests/core/changes/receipt.test.ts","tests/core/admission/index.test.ts","tests/commands/watch/plan-lifecycle.test.ts","tests/commands/job/gate.test.ts"],"covers":["QA-05","QA-06","CAC-06","DOC-03","RET-03","RET-04","VAL-13","PEN-02"]},
+    {"id":"CMD-S8","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/sensors/run-cache.test.ts","tests/commands/sensors/run-read-only.test.ts","tests/commands/sensors/run-slice.test.ts","tests/commands/preflight/preflight.test.ts","tests/core/admission/index.test.ts","tests/commands/sensors/install.test.ts"],"covers":["CAC-02","CAC-05","EJE-05","OBS-03","QA-04","VAL-04","VAL-11"]},
+    {"id":"CMD-S9","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/changes/worktree.test.ts","tests/core/changes/receipt.test.ts","tests/core/admission/index.test.ts","tests/commands/watch/plan-lifecycle.test.ts","tests/core/evidence/store.test.ts","tests/commands/sensors/install.test.ts","tests/core/changes/git.test.ts"],"covers":["QA-05","QA-06","CAC-06","DOC-03","RET-03","RET-04","VAL-13","PEN-02"]},
     {"id":"CMD-S10","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/core/ledger/store.test.ts","tests/commands/ledger/index.test.ts","tests/commands/watch/plan-lifecycle.test.ts","tests/core/evidence/store.test.ts"],"covers":["RET-01","RET-02","RET-06","VAL-07"]},
-    {"id":"CMD-S11","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/change/new.test.ts","tests/commands/change/validate.test.ts","tests/commands/change/validate-unmeasured.test.ts","tests/core/changes/record.test.ts","tests/structural/change-record-git-and-platform-conventions.test.ts"],"covers":["PRO-01","PRO-02","PRO-03","VAL-06"]}
+    {"id":"CMD-S11","program":"npm","args":["--prefix","cli","test","--","--runTestsByPath","tests/commands/change/new.test.ts","tests/commands/change/validate.test.ts","tests/commands/change/validate-unmeasured.test.ts","tests/core/changes/record.test.ts","tests/structural/change-record-git-and-platform-conventions.test.ts","tests/core/changes/git.test.ts","tests/core/changes/derive.test.ts","tests/core/admission/index.test.ts"],"covers":["PRO-01","PRO-02","PRO-03","VAL-06"]}
   ],
   "slices": [
-    {"id":"S1","title":"Vigencia y selección antes del diseño","requirements":["ENT-02","ENT-03","VAL-01"],"dependsOn":[],"sectionAnchor":"slice-s1","sources":["SRC-S1","SRC-D2","SRC-D3","SRC-D7"],"redCommands":["CMD-S1"],"greenCommands":["CMD-S1"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
+    {"id":"S1","title":"Vigencia y selección antes del diseño","requirements":["ENT-02","ENT-03","VAL-01"],"dependsOn":[],"sectionAnchor":"slice-s1","sources":["SRC-S1","SRC-D2","SRC-D3","SRC-D7","SRC-OWN"],"redCommands":["CMD-S1"],"greenCommands":["CMD-S1"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
     {"id":"S2","title":"Política de autoría de planes compactos","requirements":["PLN-01","PLN-02","PLN-04","VAL-02"],"dependsOn":["S1"],"sectionAnchor":"slice-s2","sources":["SRC-S2","SRC-D3"],"redCommands":["CMD-S2"],"greenCommands":["CMD-S2"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
-    {"id":"S3","title":"Índice histórico y variantes de ejecución","requirements":["OBS-01","OBS-06","VAL-14"],"dependsOn":["S2"],"sectionAnchor":"slice-s3","sources":["SRC-S3","SRC-D4","SRC-D7"],"redCommands":["CMD-S3"],"greenCommands":["CMD-S3"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
-    {"id":"S4","title":"Archivo de ejecución seguro y recuperable","requirements":["LED-05","OBS-05","VAL-09","PEN-01"],"dependsOn":["S3"],"sectionAnchor":"slice-s4","sources":["SRC-S4","SRC-D4","SRC-D9"],"redCommands":["CMD-S4"],"greenCommands":["CMD-S4"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
-    {"id":"S5","title":"Observación de roles, hallazgos y costos","requirements":["EJE-02","LED-01","LED-02","LED-03","LED-04","OBS-02","OBS-04","VAL-08","VAL-12"],"dependsOn":["S4"],"sectionAnchor":"slice-s5","sources":["SRC-S5","SRC-D4"],"redCommands":["CMD-S5"],"greenCommands":["CMD-S5"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
-    {"id":"S6","title":"Contexto preciso y revisión de correcciones","requirements":["EJE-01","EJE-06","VAL-03"],"dependsOn":["S5"],"sectionAnchor":"slice-s6","sources":["SRC-S6","SRC-D3","SRC-D9"],"redCommands":["CMD-S6"],"greenCommands":["CMD-S6"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
+    {"id":"S3","title":"Índice histórico y variantes de ejecución","requirements":["OBS-01","OBS-06","VAL-14"],"dependsOn":["S2"],"sectionAnchor":"slice-s3","sources":["SRC-S3","SRC-D4","SRC-D7","SRC-OWN","SRC-FLOW-V1"],"redCommands":["CMD-S3"],"greenCommands":["CMD-S3"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
+    {"id":"S4","title":"Archivo de ejecución seguro y recuperable","requirements":["LED-05","OBS-05","VAL-09","PEN-01"],"dependsOn":["S3"],"sectionAnchor":"slice-s4","sources":["SRC-S4","SRC-D4","SRC-D9","SRC-OWN","SRC-GIT"],"redCommands":["CMD-S4"],"greenCommands":["CMD-S4"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
+    {"id":"S5","title":"Observación de roles, hallazgos y costos","requirements":["EJE-02","LED-01","LED-02","LED-03","LED-04","OBS-02","OBS-04","VAL-08","VAL-12"],"dependsOn":["S4"],"sectionAnchor":"slice-s5","sources":["SRC-S5","SRC-D4","SRC-OWN","SRC-NATIVE"],"redCommands":["CMD-S5"],"greenCommands":["CMD-S5"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
+    {"id":"S6","title":"Contexto preciso y revisión de correcciones","requirements":["EJE-01","EJE-06","VAL-03"],"dependsOn":["S5"],"sectionAnchor":"slice-s6","sources":["SRC-S6","SRC-D3","SRC-D9","SRC-OWN","SRC-NATIVE"],"redCommands":["CMD-S6"],"greenCommands":["CMD-S6"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
     {"id":"S7","title":"Equivalencia de resultados y alcance efectivo","requirements":["CAC-01","CAC-03","CAC-04","VAL-05"],"dependsOn":["S6"],"sectionAnchor":"slice-s7","sources":["SRC-S7","SRC-D5"],"redCommands":["CMD-S7"],"greenCommands":["CMD-S7"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
-    {"id":"S8","title":"Reutilización entre roles, admisión y QA","requirements":["CAC-02","CAC-05","EJE-05","OBS-03","QA-04","VAL-04","VAL-11"],"dependsOn":["S7"],"sectionAnchor":"slice-s8","sources":["SRC-S8","SRC-D5"],"redCommands":["CMD-S8"],"greenCommands":["CMD-S8"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
-    {"id":"S9","title":"Aprobación técnica y límites de escritura","requirements":["QA-05","QA-06","CAC-06","DOC-03","RET-03","RET-04","VAL-13","PEN-02"],"dependsOn":["S8"],"sectionAnchor":"slice-s9","sources":["SRC-S9","SRC-D6","SRC-D7","SRC-D9"],"redCommands":["CMD-S9"],"greenCommands":["CMD-S9"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["root-configuration"]},
+    {"id":"S8","title":"Reutilización entre roles, admisión y QA","requirements":["CAC-02","CAC-05","EJE-05","OBS-03","QA-04","VAL-04","VAL-11"],"dependsOn":["S7"],"sectionAnchor":"slice-s8","sources":["SRC-S8","SRC-D5","SRC-OWN","SRC-HOOK","SRC-ACT"],"redCommands":["CMD-S8"],"greenCommands":["CMD-S8"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
+    {"id":"S9","title":"Aprobación técnica y límites de escritura","requirements":["QA-05","QA-06","CAC-06","DOC-03","RET-03","RET-04","VAL-13","PEN-02"],"dependsOn":["S8"],"sectionAnchor":"slice-s9","sources":["SRC-S9","SRC-D6","SRC-D7","SRC-D9","SRC-OWN","SRC-HOOK","SRC-VERIFY","SRC-NATIVE","SRC-ACT"],"redCommands":["CMD-S9"],"greenCommands":["CMD-S9"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["root-configuration"]},
     {"id":"S10","title":"Retrospectiva y archivo operativo idempotente","requirements":["RET-01","RET-02","RET-06","VAL-07"],"dependsOn":["S9"],"sectionAnchor":"slice-s10","sources":["SRC-S10","SRC-D6","SRC-D9"],"redCommands":["CMD-S10"],"greenCommands":["CMD-S10"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
-    {"id":"S11","title":"Entrega y Change Record sobre la versión aprobada","requirements":["PRO-01","PRO-02","PRO-03","VAL-06"],"dependsOn":["S10"],"sectionAnchor":"slice-s11","sources":["SRC-S11","SRC-D6","SRC-D9"],"redCommands":["CMD-S11"],"greenCommands":["CMD-S11"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}
+    {"id":"S11","title":"Entrega y Change Record sobre la versión aprobada","requirements":["PRO-01","PRO-02","PRO-03","VAL-06"],"dependsOn":["S10"],"sectionAnchor":"slice-s11","sources":["SRC-S11","SRC-D6","SRC-D9","SRC-OWN","SRC-GIT","SRC-VERIFY","SRC-ACT"],"redCommands":["CMD-S11"],"greenCommands":["CMD-S11"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}
   ],
   "closureCommands": ["CMD-S1","CMD-S2","CMD-S3","CMD-S4","CMD-S5","CMD-S6","CMD-S7","CMD-S8","CMD-S9","CMD-S10","CMD-S11"]
 }
@@ -140,13 +167,13 @@ La misma sesión puede entrar por varias puertas. El diagnóstico estático y su
 
 **Responsabilidad** ENT-02, ENT-03, VAL-01.
 
-**Archivos** `core/currentness/entry.ts (+)`, `commands/preflight/{checks,index}.ts`, `core/context-kernel/inspect.ts`, `commands/plan/index.ts`.
+**Archivos** `core/currentness/entry.ts (+)`, `commands/preflight/{checks,index}.ts`, `core/context-kernel/inspect.ts`, `commands/plan/index.ts`, `commands/hooks/{claude,codex,cursor}.ts`.
 
 #### Implementation
 
-- [ ] **RED** Con dobles de latest y registries, cambiar el contrato cargado tras el preflight. Comprobar que una sesión sin recarga verificable no se presenta como vigente. Ejecutar CMD-S1.
-- [ ] **Cambio** Devolver `entryIdentity` y `reloadRequired` en la salida estructurada. Combinar las versiones, commits y huellas consumidas. Reusar solo para la misma sesión e identidad. Separar el resultado remoto del acuse de recarga del adaptador. Reutilizar la política estricta existente al admitir. R1 enlaza la entrada por voz y las rutas directas.
-- [ ] **GREEN** Repetir CMD-S1 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S1.
+- [ ] **RED** En T1 y T4 simular un host que entrega la huella A, cambiar una instrucción a B y solicitar admisión en la misma sesión. Actualmente falta una prueba de entrega ligada a esa sesión. Ejecutar CMD-S1.
+- [ ] **Cambio** Conectar los adaptadores del host y el lanzador a core/currentness/entry.ts. Emitir y comprobar el recibo de la sección 3.1 por launchId, sesión y paquete entregado. Solo el controlador recibe el acuse del canal de arranque. Contrastar la vigencia en entrada directa, orquestador y admisión. R1 actualiza el arranque y los consumidores.
+- [ ] **GREEN** CMD-S1 debe rechazar la identidad anterior y el texto del agente. Otra sesión con B observada es válida. Conservar el resultado de contexto sin sensores y registrar el cambio S1.
 
 #### Edge cases
 
@@ -154,15 +181,16 @@ Probar origen caído, pin válido y pin desconocido, proveedor sin acuse, kernel
 
 #### Evidence
 
-Fuentes SRC-S1, SRC-D2, SRC-D3, SRC-D7. Suites de CMD-S1 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S1, SRC-D2, SRC-D3, SRC-D7, SRC-OWN. Suites de CMD-S1 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/commands/preflight/preflight.test.ts`
 - T2 · `tests/core/currentness/check.test.ts`
 - T3 · `tests/core/context-kernel/inspect.test.ts`
+- T4 · `tests/commands/hooks/install.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
-| ENT-02 | `fresh session` · T2 | Instrucción sustituida invalida acuse anterior aunque el CLI sea el mismo. |
+| ENT-02 | `fresh session` · T2, T4 | Rechazar misma sesión tras editar instrucciones, acuse copiado y declaración del agente. Aceptar la nueva sesión observada. |
 | ENT-03 | `kernel state` · T3 | Legado ofrece migración, índice parcial rechaza selección, ningún archivo se reescribe. |
 | VAL-01 | `direct planning` · T1 | Entradas directas y orquestadas usan el mismo control estático sin procesos de sensores. |
 
@@ -171,6 +199,9 @@ Aserciones del caso con las observaciones de la fixture anterior.
 ```ts
 expect(startedSensors).toHaveLength(0)
 expect(afterUpgrade.reloadRequired).toBe(true)
+expect(sameSessionAfterEdit.accepted).toBe(false)
+expect(agentAck.accepted).toBe(false)
+expect(freshHostSession.accepted).toBe(true)
 ```
 
 #### Fallback
@@ -237,16 +268,18 @@ Mantener la resolución del flujo como función pura, independiente del almacena
 #### Implementation
 
 - [ ] **RED** Preparar dos revisiones de flujo y un recorrido directo a TDD. Cambiar la definición instalada después de abrir el ciclo. El auditor sin snapshot perdería la alternativa original. Ejecutar CMD-S3.
-- [ ] **Cambio** Extraer exclusivamente el bloque estructurado delimitado por `<!-- AWM:FLOW v1 -->` y `<!-- /AWM:FLOW -->` del skill seleccionado. Validar nodos `id, phase, after[], alternatives[], repeat, when, kind`, referencias y ciclos salvo repetición declarada. Resolver `plan.present, route.tdd, slice.created, ui.changed` por hechos tipados. Emitir reglas, huella, excepción y motivo tipado. R1 publica los bloques. S4 persiste la selección. Adoptar el esquema y el ejemplo del anexo R1. Las transiciones repetibles se representan con repeat y no con ciclos arbitrarios.
+- [ ] **Cambio** Extraer únicamente bloques entre `<!-- AWM:FLOW v1 -->` y `<!-- /AWM:FLOW -->`. Validar IDs, referencias, aristas y repetición declarada. Adoptar la gramática cerrada de R1 con all, any y not, tres valores, versiones y motivos. Proyectar la obligación TDD desde la necesidad de corrección, independientemente de que exista plan. Conservar el snapshot original para S4.
 - [ ] **GREEN** Repetir CMD-S3 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S3.
 
 #### Edge cases
 
 Cubrir pasos ausentes del registro, condición desconocida, excepción de proyecto para otra versión y fuente no disponible. Devolver unknown sin inventar una ruta ni imponer el ciclo largo. Una revisión de índice posterior no muta el objeto ya serializado.
 
+**I2.** En T1 y T2 cruzar corrección con plan, corrección directa, diagnóstico sin cambio y decisión aún desconocida. Verificar respectivamente TDD requerido, requerido, no aplicable e incierto. Rechazar ciclos arbitrarios y operadores fuera del contrato.
+
 #### Evidence
 
-Fuentes SRC-S3, SRC-D4, SRC-D7. Suites de CMD-S3 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S3, SRC-D4, SRC-D7, SRC-OWN, SRC-FLOW-V1. Suites de CMD-S3 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/core/process/model.test.ts`
 - T2 · `tests/core/process/discover.test.ts`
@@ -262,11 +295,12 @@ Aserciones del caso con las observaciones de la fixture anterior.
 ```ts
 expect(oldFlow.steps.map(s => s.id)).toContain("spec")
 expect(tddWithoutPlan.plan).toBe("not-applicable")
+expect([planned.tdd, direct.tdd]).toEqual(["required", "required"])
 ```
 
 #### Fallback
 
-`bounded` · Si una extensión introduce condiciones ejecutables o resuelve permisos, detener esa extensión y revisar el límite del parser con R1. Aplicar el protocolo común de enmienda y revisión.
+`full-context` · El índice es un contrato público compartido por los skills de R1 y el lector de S3. Enmendar ambos extremos si cambia la gramática.
 
 <a id="slice-s4"></a>
 ### Slice S4: Archivo de ejecución seguro y recuperable
@@ -277,25 +311,28 @@ La identidad, la escritura y la reanudación comparten la garantía de un único
 
 **Responsabilidad** LED-05, OBS-05, VAL-09, PEN-01.
 
-**Archivos** `core/ledger/{store,types}.ts`, `core/audit/{schema,store,cursor}.ts (+)`, `commands/cycle/index.ts (+)`, `src/index.ts`.
+**Archivos** `core/ledger/{store,types}.ts`, `core/audit/{schema,store,cursor}.ts (+)`, `commands/cycle/index.ts (+)`, `src/index.ts`, `core/audit/binding.ts (+)`.
 
 #### Implementation
 
-- [ ] **RED** Abrir dos ejecuciones en la misma rama, interrumpir una escritura y reintentar el mismo evento concurrentemente. En una copia limpia debe haber un solo archivo por UUID y un solo evento por clave. Ejecutar CMD-S4.
-- [ ] **Cambio** Registrar open, resume y observe del diseño §9. Reutilizar la convención JSONL del ledger y endurecer la escritura con las primitivas de archivo seguro sin cambiar su API. Validar UUID, enums y tamaños antes de crear rutas. Usar lock exclusivo local, escritor serial y cursor recuperable por prefijo, comparar identidad bigint antes de publicar. Establecer límite de 64 KiB por evento y 1 MiB por índice dividido en eventos numerados si precisa. Validar por atributos permitidos. `observe` externo solo emite origen agent. El cierre incluye explícitamente la ruta en Git.
-- [ ] **GREEN** Repetir CMD-S4 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S4.
+- [ ] **RED** En T2 y T3 abrir en el checkout principal antes de crear el worktree de ejecución. Tras crearlo, transferir, interrumpir la confirmación de custodia y reanudar desde el destino. Sin bind, la nueva raíz no puede retomar el runId. Ejecutar CMD-S4.
+- [ ] **Cambio** Registrar open, resume y observe del diseño §9. Reutilizar la convención JSONL del ledger y endurecer la escritura con las primitivas de archivo seguro sin cambiar su API. Validar UUID, enums y tamaños antes de crear rutas. Usar lock exclusivo local, escritor serial y cursor recuperable por prefijo, comparar identidad bigint antes de publicar. Establecer límite de 64 KiB por evento y 1 MiB por índice dividido en eventos numerados si precisa. Validar por atributos permitidos. `observe` externo solo emite origen agent. El cierre incluye explícitamente la ruta en Git en el commit H, antes de change new.
+- [ ] **GREEN** Repetir CMD-S4 y contrastar los resultados de la matriz. Verificar la custodia después de cada punto de corte. Registrar el cambio en un commit de alcance S4.
 
 #### Edge cases
 
 Intentar salida de raíz, enlaces, JSON truncado, secuencia repetida con otro contenido, permisos insuficientes, dos raíces y ramas idénticas. No incorporar prompt, secretos ni texto del diff. Ante rechazo, preservar original y emitir aviso sin información sensible por canal operativo. Probar evidencia de un ciclo sin plan ni journal.
 
+**B2 e I4.** Implementar bind, reserva en `git-common-dir`, cola provisional y transacción `pending → moving → bound` de la sección 4. Solo el escritor de la generación vigente puede anexar. El sobre incluye `branch` en cada evento. T1 comprueba ramas de origen y destino sin reescribirlas, y HEAD separado con rama nula y commit. T3 rechaza raíz ajena, doble transferencia divergente y escritura del checkout anterior. Inyectar cortes antes y después de materializar el prefijo. T2 confirma con Git un único archivo en destino, ninguno en origen y el mismo runId al clonar. S11 dispone su incorporación al historial.
+
 #### Evidence
 
-Fuentes SRC-S4, SRC-D4, SRC-D9. Suites de CMD-S4 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S4, SRC-D4, SRC-D9, SRC-OWN, SRC-GIT. Suites de CMD-S4 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/core/ledger/store.test.ts`
 - T2 · `tests/core/ledger/gitignore.test.ts`
 - T3 · `tests/core/changes/worktree.test.ts`
+- T4 · `tests/core/changes/git.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
@@ -309,6 +346,9 @@ Aserciones del caso con las observaciones de la fixture anterior.
 ```ts
 expect(new Set(events.map(e => e.eventId)).size).toBe(events.length)
 expect(trackedAuditPaths).toHaveLength(1)
+expect(sourceAuditPaths).toEqual([])
+expect(resumed.runId).toBe(opened.runId)
+expect(events.every(e => Object.hasOwn(e, "branch"))).toBe(true)
 ```
 
 #### Fallback
@@ -324,11 +364,11 @@ Correlacionar un mismo intento desde el inicio del rol hasta su resultado sin ca
 
 **Responsabilidad** EJE-02, LED-01, LED-02, LED-03, LED-04, OBS-02, OBS-04, VAL-08, VAL-12.
 
-**Archivos** `core/audit/{events,usage}.ts (+)`, `commands/ledger/index.ts`, `core/ledger/types.ts`, `commands/job/{exec-wrapper,gate}.ts`, `commands/watch/apply.ts`, `commands/cycle/index.ts`.
+**Archivos** `core/audit/{events,usage}.ts (+)`, `commands/ledger/index.ts`, `core/ledger/types.ts`, `commands/job/{exec-wrapper,gate}.ts`, `commands/watch/apply.ts`, `commands/cycle/index.ts`, `core/evidence/native-verdict.ts (+)`.
 
 #### Implementation
 
-- [ ] **RED** Fijar un reloj y dos revisores sobre una versión común. Incluir salida limpia, interrupción, dos defectos en una línea y la misma causa hallada dos veces. Omitir tokens en un proveedor. La lectura histórica no debe inventar valores. Ejecutar CMD-S5.
+- [ ] **RED** Sin journal, reservar dos revisiones y simular retornos del adaptador. En T5 comprobar que una simple afirmación y un hook de presencia no se confunden con un dictamen observado. Mantener en T1 y T2 las rondas vacías, hallazgos coincidentes y pérdidas de consumo. Ejecutar CMD-S5.
 - [ ] **Cambio** Conectar los productores a S4. Crear reviewId antes de observar, enlazar hallazgo y resolución por ID y conservar huella de exposición y ronda. Añadir modalidad nativa sin journal mediante observe. Tipar procedencia, requestedModel y observedModel. Emitir contadores por llamada con parentId y nivel de agregado, intervalos monotónicos, referencias de contexto, bytes y tiempo de captura. No sumar ni clasificar por LLM.
 - [ ] **GREEN** Repetir CMD-S5 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S5.
 
@@ -336,14 +376,17 @@ Correlacionar un mismo intento desde el inicio del rol hasta su resultado sin ca
 
 La corrección entre revisores impide atribuir exclusividad al primero sin exposición común. Verificar lecturas sin autor, modelo no expuesto, coste cero real frente a ausente, duplicación controlador/hijo y reintento después de archivar. Simular un sumidero fallido sin cambiar el código de salida operativo.
 
+**B3.** Implementar el contrato de la sección 3.2. El controlador reserva dispatchId y escribe el recibo local solo tras correlacionar canal de retorno y obligación. T5 registra procedencia y nivel por proveedor. Comparar `provider-bound` y `local-bound` con `presence-only` y `unverified`. Un mismo ID con dos resultados distintos produce un conflicto. Los eventos recibidos por observe nunca producen un dictamen acreditado.
+
 #### Evidence
 
-Fuentes SRC-S5, SRC-D4. Suites de CMD-S5 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S5, SRC-D4, SRC-OWN, SRC-NATIVE. Suites de CMD-S5 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/core/ledger/store.test.ts`
 - T2 · `tests/commands/ledger/index.test.ts`
-- T3 · `tests/commands/job/gate.test.ts`
+- T3 · `tests/core/evidence/command.test.ts`
 - T4 · `tests/core/journal/store.test.ts`
+- T5 · `tests/core/evidence/store.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
@@ -363,11 +406,12 @@ Aserciones del caso con las observaciones de la fixture anterior.
 expect(native.observedModel).toBeNull()
 expect(providerCallsAfter).toBe(providerCallsBefore)
 expect(clean.findingCount).toBe(0)
+expect(onlyClaudeHook.acceptedAsVerdict).toBe(false)
 ```
 
 #### Fallback
 
-`bounded` · Ampliar al protocolo de custodia si registrar un evento cambia veredictos, reservas o la política del modelo. Aplicar el protocolo común de enmienda y revisión.
+`full-context` · La atribución de dictámenes cruza la frontera entre el agente y el controlador. Revisar el consumidor de S6 y la autoridad del sello S9.
 
 <a id="slice-s6"></a>
 ### Slice S6: Contexto preciso y revisión de correcciones
@@ -378,7 +422,7 @@ Construir una proyección efímera y enlazar su validez al candidato ya controla
 
 **Responsabilidad** EJE-01, EJE-06, VAL-03.
 
-**Archivos** `core/evidence/capsule.ts (+)`, `commands/cycle/index.ts`, `core/context-kernel/inspect.ts`, `commands/job/reconcile.ts`.
+**Archivos** `core/evidence/capsule.ts (+)`, `commands/cycle/index.ts`, `core/context-kernel/inspect.ts`, `commands/job/reconcile.ts`, `core/evidence/native-verdict.ts`.
 
 #### Implementation
 
@@ -390,25 +434,29 @@ Construir una proyección efímera y enlazar su validez al candidato ya controla
 
 Probar tarjeta inválida, fuentes cambiadas, acceso de un rol a otro, corrección con riesgo transversal y selección incierta. Ampliar ante incertidumbre, sin truncar un requisito ni exponer contenido ajeno. Rechazar identidades obsoletas aunque los bytes de la cápsula se parezcan.
 
+**B3.** En T4 entrar por la ruta nativa sin journal. Rechazar recibo ausente, escrito por el agente, del implementador o de otro candidato. Repetir con un resultado válido de cada rol, cambiar un archivo sin mover HEAD y comprobar que el recibo antiguo deja de servir. T3 solo contrasta el camino con journal.
+
 #### Evidence
 
-Fuentes SRC-S6, SRC-D3, SRC-D9. Suites de CMD-S6 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S6, SRC-D3, SRC-D9, SRC-OWN, SRC-NATIVE. Suites de CMD-S6 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/core/plan/validate.test.ts`
 - T2 · `tests/core/context-kernel/inspect.test.ts`
 - T3 · `tests/commands/job/verdict-determinism.test.ts`
+- T4 · `tests/core/evidence/store.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
 | EJE-01 | `role isolation` · T2 | La misma base proporciona fuentes distintas por rol sin filtrar historial ajeno. |
 | EJE-06 | `repair delta` · T3 | Cambio de dependencia exige renovar evidencia y ampliar el alcance afectado. |
-| VAL-03 | `stale verdict` · T3 | Una fuente ausente o un candidato distinto impiden arrastrar el veredicto anterior. |
+| VAL-03 | `stale verdict` · T4 | Rechazar los cuatro negativos nativos sin depender de job gate. Un retorno controlador válido sobre el candidato actual sí sirve. |
 
 Aserciones del caso con las observaciones de la fixture anterior.
 
 ```ts
 expect(second.candidate).not.toBe(first.candidate)
 expect(spec.sources).not.toContain("unrelated-history")
+expect([absent, selfReported, fromImplementer, stale].map(r => r.accepted)).toEqual([false, false, false, false])
 ```
 
 #### Fallback
@@ -473,7 +521,7 @@ Los solicitantes deben resolver la misma obligación S7 y atribuir cada ejecuci�
 
 **Responsabilidad** CAC-02, CAC-05, EJE-05, OBS-03, QA-04, VAL-04, VAL-11.
 
-**Archivos** `commands/sensors/{run,result-cache,read-only-observation}.ts`, `commands/preflight/checks.ts`, `core/admission/registry-contracts.ts`, `commands/evidence/index.ts`, `core/evidence/producer.ts (+)`.
+**Archivos** `commands/sensors/{run,result-cache,read-only-observation}.ts`, `commands/preflight/checks.ts`, `core/admission/registry-contracts.ts`, `commands/evidence/index.ts`, `core/evidence/producer.ts (+)`, `commands/sensors/{install,index}.ts`, `core/evidence/phase-state.ts (+, lector básico)`.
 
 #### Implementation
 
@@ -485,15 +533,18 @@ Los solicitantes deben resolver la misma obligación S7 y atribuir cada ejecuci�
 
 Simular concurrencia, muerte del productor, espera agotada, cambio durante la prueba y pérdida de acceso. El fallo de un productor nunca desbloquea con éxito. Contar bypass, hit y motivo. Introducir y retirar tres mutaciones locales en copias de prueba según VAL-11, conservando el fallo específico de cada caso.
 
+**B7.** Definir el lector inicial de congelación con los estados de la sección 6.2. S9 completa la publicación y recuperación del estado. Migrar solo el comando PostToolUse propiedad de AWM a `awm sensors hook-fast`. Mantener protegida la ruta anterior `awm sensors run --fast` antes de preparar cualquier comando. En T6 instalar en settings temporal y lanzar el comando de la entrada real con un sensor contador. Primero reproducir el proceso tras el sello. Después exigir una ejecución antes de QA, cero con sello, cero en recuperación y cero al invocar el comando antiguo durante congelación. Repetir desde un subdirectorio y sin AWM_RUN_ID. Mantener hooks ajenos.
+
 #### Evidence
 
-Fuentes SRC-S8, SRC-D5. Suites de CMD-S8 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S8, SRC-D5, SRC-OWN, SRC-HOOK, SRC-ACT. Suites de CMD-S8 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/commands/sensors/run-cache.test.ts`
 - T2 · `tests/commands/sensors/run-read-only.test.ts`
 - T3 · `tests/commands/sensors/run-slice.test.ts`
 - T4 · `tests/commands/preflight/preflight.test.ts`
 - T5 · `tests/core/admission/index.test.ts`
+- T6 · `tests/commands/sensors/install.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
@@ -511,6 +562,8 @@ Aserciones del caso con las observaciones de la fixture anterior.
 expect(spawns.afterUnrelatedCommit).toBe(1)
 expect(spawns.afterRelevantEdit).toBe(2)
 expect(readOnlyWrites).toEqual([])
+expect(fastHookSpawns).toEqual({ active: 1, sealed: 0, recovery: 0 })
+expect(legacyFastWhileSealed).toBe(0)
 ```
 
 #### Fallback
@@ -526,37 +579,47 @@ La decisión de sellar y la comprobación posterior comparten la misma identidad
 
 **Responsabilidad** QA-05, QA-06, CAC-06, DOC-03, RET-03, RET-04, VAL-13, PEN-02.
 
-**Archivos** `core/evidence/{approval,write-policy}.ts (+)`, `core/changes/{receipt,worktree}.ts`, `core/plan/identity.ts`, `commands/{cycle,plan}/index.ts`, `core/admission/{index,registry-contracts}.ts`, `commands/watch/supervisor.ts`.
+**Archivos** `core/evidence/{approval,write-policy}.ts (+)`, `core/changes/{receipt,worktree}.ts`, `core/plan/identity.ts`, `commands/{cycle,plan}/index.ts`, `core/admission/{index,registry-contracts}.ts`, `commands/watch/supervisor.ts`, `core/evidence/{phase-state,native-verdict}.ts`, `commands/sensors/index.ts`, `core/journal/{store,paths}.ts`, `docs/awm/workflow.json` en la raíz del CLI solo tras aprobación.
 
 #### Implementation
 
-- [ ] **RED** Con un candidato limpio y dictámenes completos, modificar una guía autorizada, un archivo técnico staged, otro sin seguimiento y un marcador duplicado. Una línea de auditoría propia no puede ensuciar el candidato. Un cambio técnico tiene que impedir la entrega. Ejecutar CMD-S9.
-- [ ] **Cambio** Implementar seal y apply del §9 y el esquema opcional de §7. Fijar aprobación operativa con recibo, plan, base, política y dictámenes verificados. Para progreso autorizado contrastar ejecución y delta exacto sin suplantar el digest actual. Verificar commits, índice y árbol de trabajo antes de escribir y entregar. Deducir la ruta posterior a QA de estado verificable, conservando controles de versión y journal incluso al reanudar. Limitar cada exclusión al delta atribuible según §9. Realizar esto para el productor local y la admisión de solo lectura. No excluir el directorio completo docs/awm/audit de gitState. Ante permisos ambiguos, rechazar antes de aplicar el parche.
+- [ ] **RED** En T5 abrir una ejecución nativa sin journal y solicitar sello sin retorno acreditado. En T3 comparar opt-out reconocido, native-gate y proyecto con sensores sin recibo. En T1 modificar una guía sin política. En T6 lanzar PostToolUse después del sello. Los controles existentes de job gate no constituyen RED para estos casos. Ejecutar CMD-S9.
+- [ ] **Cambio** Completar el lector de S8 y las transiciones active, sealing, sealed y closed. Implementar los dos tipos de sello del diseño 6.1 y el inventario exacto de 6.3. Emitir el marcador de QA solo después del sello. Proponer workflow.json para el CLI antes de QA y crear su versión aprobada mediante policy accept. Sin aprobación no escribir. Incluir los adaptadores de journal y la ruta sin journal. Conservar la identidad de ejecución en los marcadores autorizados sin sustituir el digest de admisión.
 - [ ] **GREEN** Repetir CMD-S9 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S9.
 
 #### Edge cases
 
 Ensayar pérdida de sello frente a caché borrada, symlink, sustitución de padre, path traversal, cambio de modo, reversión intermedia y ruta documental declarada técnica. Sin QA no crear sello desde declaraciones. Si el proveedor no permite restringir escrituras directas, detectar divergencias al cerrar y documentar el límite.
 
+**B3.** En T5 consumir el recibo de S5 por la ruta real de seal sin journal. Ausente, autoafirmado, identidad del implementador, candidato antiguo, solo hook o hallazgo bloqueante no permiten sellar. Repetir con dos identidades válidas y devolución verificada. Dejar la comprobación del journal en T4.
+
+**B4 y B7.** T3, T4 y T6 distinguen ciclo ordinario antes de QA, marcador de un ciclo histórico comprobado, sello vigente y sello perdido en protocolo nuevo. Simular interrupción después de persistir el sello pero antes del marcador. Recuperar sin sensor. Ante estado incoherente, detener la entrega sin tomar la vía histórica. Verificar por contador el hook real en cada estado.
+
+**B5 y B6.** En T1 y T7 intentar guía sin política, patrón implícito, enlace, destino técnico, marcador duplicado y edición directa del código. Conceder permisos solo en fixture de aprobación explícita y repetir con guía permitida, destinos de retro y marcador exacto. Probar Q tras retiro autorizado de Stitch. En T2 y T3 ejercitar el lector de admisión y el estado reanudado con `declared-limited`, conservando `r8-registry-opt-out` cuando corresponda. Verificar `certified` con recibo completo y `limited` con referencia nula solo por declaración explícita. Alterar el modo después del sello, eliminar el recibo exigible o dejar un sensor aplicable en un registry debe impedir el cierre. R8 se mantiene.
+
+**Custodia.** Antes de fijar el digest del plan nuevo, el escritor R2 declara `<!-- AWM:PROTOCOL quality-evidence/v1 -->` bajo negociación positiva de S11. Para un plan ya admitido, usar la reserva operativa sin reescribir el plan. No derivar la generación de un marcador aislado. En T4 simular protocolo cambiado y reapertura explícita de una generación nueva.
+
 #### Evidence
 
-Fuentes SRC-S9, SRC-D6, SRC-D7, SRC-D9. Suites de CMD-S9 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S9, SRC-D6, SRC-D7, SRC-D9, SRC-OWN, SRC-HOOK, SRC-VERIFY, SRC-NATIVE, SRC-ACT. Suites de CMD-S9 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/core/changes/worktree.test.ts`
 - T2 · `tests/core/changes/receipt.test.ts`
 - T3 · `tests/core/admission/index.test.ts`
 - T4 · `tests/commands/watch/plan-lifecycle.test.ts`
-- T5 · `tests/commands/job/gate.test.ts`
+- T5 · `tests/core/evidence/store.test.ts`
+- T6 · `tests/commands/sensors/install.test.ts`
+- T7 · `tests/core/changes/git.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
-| QA-05 | `open blocker` · T5 | Un dictamen ausente o bloqueo sin resolver impide generar la aprobación técnica. |
-| QA-06 | `bound approval` · T2 | La aprobación vincula árbol y recibo reales. Un marcador copiado no certifica. |
-| DOC-03 | `local markdown` · T1 | La misma extensión se acepta en una guía declarada y se protege cuando es técnica. |
+| QA-05 | `native seal` · T5 | Sin journal, un dictamen no ligado a la reserva o un bloqueo abierto impiden sellar. |
+| QA-06 | `bound approval` · T2, T3, T4 | Vincular Q con certificación o limitación explícita. Un marcador copiado nunca decide modalidad. |
+| DOC-03 | `local markdown` · T1 | Solo una guía autorizada en workflow.json se edita. Otra ruta de la misma extensión declarada técnica se protege. |
 | RET-03 | `write boundary` · T1 | Rechazar enlace y ruta fuera de destino antes de cualquier mutación. |
 | RET-04 | `marker authority` · T4 | El rol no edita plan libremente. Solo el CLI inserta el marcador exacto permitido. |
 | CAC-06 | `frozen delta` · T3 | Perder caché conserva QA. Perder el sello detiene entrega sin ejecutar controles. |
-| VAL-13 | `bypass delta` · T1 | Detectar cambios staged, sin seguimiento, revertidos y externos sin relanzar pruebas. |
+| VAL-13 | `bypass delta` · T1, T6, T7 | Intentar cambios staged, nuevos, revertidos y externos. Contrastar guía aprobada y hook después de QA. |
 | PEN-02 | `offline policy` · T3 | Comprobar política de rutas y cotejar con S1 sin conexión, S5 tiempo y S7 entradas opacas. |
 
 Aserciones del caso con las observaciones de la fixture anterior.
@@ -565,6 +628,11 @@ Aserciones del caso con las observaciones de la fixture anterior.
 expect(afterCacheEviction.approved).toBe(true)
 expect(withTechnicalDelta.canDeliver).toBe(false)
 expect(postQaSpawns).toEqual([])
+expect(noPolicy.writableGuides).toEqual([])
+expect(limited.overall).toBe("not_certified")
+expect(limited.receipt).toBeNull()
+expect(missingRequiredReceipt.canSeal).toBe(false)
+expect(lostSeal.launchSensors).toBe(false)
 ```
 
 #### Fallback
@@ -629,41 +697,54 @@ Cerrar la misma versión de QA con o sin PR. El Change Record usa la advertencia
 
 **Responsabilidad** PRO-01, PRO-02, PRO-03, VAL-06.
 
-**Archivos** `commands/{cycle,change}/index.ts`, `core/changes/{receipt,derive,record-io,validate-shape}.ts`, `core/evidence/finish.ts (+)`, `README.md`.
+**Archivos** `commands/{cycle,change}/index.ts`, `core/changes/{receipt,derive,record-io,validate-shape}.ts`, `core/evidence/finish.ts (+)`, `README.md`, `core/changes/git.ts`, `core/admission/{index,registry-contracts}.ts`, `core/evidence/phase-state.ts`, `commands/sensors/install.ts`.
 
 #### Implementation
 
-- [ ] **RED** En un repo temporal completar QA, editar guías, cerrar retro y preparar entrega. Vaciar caché y usar tres commits de progreso. Exigir verificación contra el commit técnico original sin recomputar suite ni sensores. Ejecutar CMD-S11.
-- [ ] **Cambio** Implementar finish docs y close. Componer diagnóstico de divergencia y aprobación a partir del sello. Conservar `verification.commit` y `receipt_digest` originales. Validar descendencia y ruta exacta permitida sin relajar los recibos previos. Insertar aviso tipado una vez en `risks` si corresponde. Cerrar el archivo por ID antes de preparar la entrega y validar el conjunto. Describir alcance CLI y límite de integraciones externas. R4 actualiza el orden de los skills. En change new sustituir la lectura fija de HEAD solo si se acredita el sello. En change validate contrastar el mismo commit en checkVerifiedCommit, checkReceipt y lateFiles, verificando staged y no rastreados además de los commits. Mantener la ruta histórica intacta cuando no se use el protocolo nuevo.
-- [ ] **GREEN** Repetir CMD-S11 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S11.
+- [ ] **RED** En T1 a T3 crear Q con recibo válido. Cerrar docs y retro con más commits y un JSONL nuevo. Reproducir tree-dirty con la auditoría aún sin commit y derived-mismatch si se añade después de derivar. Repetir con sello limitado y sin recibo. Ejecutar CMD-S11.
+- [ ] **Cambio** Negociar el protocolo al abrir el ciclo y fijar la pareja de versiones. Implementar finish docs y close. Seguir el orden Q → progreso permitido → commit de auditoría H → change new → narrativa autorizada → commit exclusivo del registro → change validate --strict. Ampliar core/changes/git.ts para verificar ascendencia y delta. H es la base de derivación y Q la referencia de verificación. En checkVerifiedCommit, checkReceipt y lateFiles verificar la misma identidad. La variante limitada muestra not_certified y omite el registro certificado. Documentar el límite local y externo en README.
+- [ ] **GREEN** Repetir CMD-S11 y contrastar los resultados de la matriz. Exigir salida no cero y receipt-missing en el clon sin evidencia local. Registrar el cambio en un commit de alcance S11.
 
 #### Edge cases
 
 Probar con y sin PR, exención de registro, reanudación, fallo al escribir último evento, historia divergente, instrucciones ejecutables en Markdown y registro que intenta cambiar el código. Con y sin journal comprobar que no se cae en la ruta de sensores si falla el sello. No tocar CI externa.
 
+**B4.** T8 cubre las cuatro parejas de CLI y registry del diseño 7. Probar negociación, cierre histórico con marcador anterior, inicio sin QA, pérdida de sello, presencia de journal y reversión de cada componente después de sellar. En la reversión, conservar custodia, no despachar ni ejecutar sensores. Al restaurar el par, reanudar por el mismo runId. R4 prueba los consumidores instalados.
+
+**B5, B6 e I3.** T1, T2, T6 y T7 comprueban la secuencia de Git en repositorios temporales con y sin política, con y sin journal y con pantallas retiradas antes de Q. Al cierre certificado verificar registro limpio sin tree-dirty ni derived-mismatch y aviso único en risks cuando falta JSONL. Intentar modificar verification mediante apply record y rechazarlo. Inyectar después de H un archivo ajeno o un cambio del JSONL y bloquear. En opt-out y native-gate mostrar not_certified sin generar recibo ni Change Record certificado. No insertar el trailer de exención para ocultar la ausencia. Una ejecución con sensores sin recibo no usa esta salida.
+
+**I1.** En T2 clonar la rama final en un directorio sin estado local. La auditoría es legible. Ejecutar `change validate --strict` sobre la misma base y registro, exigir salida no cero y `receipt-missing` sin sensores. El origen sí valida. No trasladar recibos al clon ni prometer bloquear merges externos.
+
 #### Evidence
 
-Fuentes SRC-S11, SRC-D6, SRC-D9. Suites de CMD-S11 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S11, SRC-D6, SRC-D9, SRC-OWN, SRC-GIT, SRC-VERIFY, SRC-ACT. Suites de CMD-S11 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/commands/change/new.test.ts`
 - T2 · `tests/commands/change/validate.test.ts`
 - T3 · `tests/commands/change/validate-unmeasured.test.ts`
 - T4 · `tests/core/changes/record.test.ts`
 - T5 · `tests/structural/change-record-git-and-platform-conventions.test.ts`
+- T6 · `tests/core/changes/git.test.ts`
+- T7 · `tests/core/changes/derive.test.ts`
+- T8 · `tests/core/admission/index.test.ts`
 
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
-| PRO-01 | `close without rerun` · T2 | Cambiar guías y cerrar con y sin PR reutiliza la aprobación y conserva la validación documental. |
+| PRO-01 | `close without rerun` · T2, T6, T7 | Comparar Q y H, validación local y clon sin recibo. Distinguir límite explícito de recibo obligatorio perdido. |
 | PRO-02 | `warn once` · T1 | Con archivo ausente el Change Record conserva un aviso aunque se reanude. |
 | PRO-03 | `scope boundary` · T5 | Revisión documental del alcance y diff sin reglas de CI nuevas, más prueba estructural de invocaciones Git. |
-| VAL-06 | `all routes` · T3 | Variantes con y sin plan, excepción de proyecto y distintas custodias conservan su recorrido. |
+| VAL-06 | `all routes` · T3, T8 | Matriz de versiones, reversión parcial y custodia con o sin journal. No añadir fases a recorridos legítimos. |
 
 Aserciones del caso con las observaciones de la fixture anterior.
 
 ```ts
 expect(record.verification.commit).toBe(qaCommit)
 expect(record.risks.filter(x => x === notice)).toHaveLength(1)
-expect(postQaCommands).toEqual([])
+expect(postQaSensorAndTestCommands).toEqual([])
+expect(recordBase).toBe(auditCommit)
+expect(sourceValidation.exitCode).toBe(0)
+expect(cloneValidation.diagnostics).toContainEqual(expect.objectContaining({ code: "receipt-missing" }))
+expect(limitedClosure.overall).toBe("not_certified")
 ```
 
 #### Fallback
