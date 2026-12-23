@@ -27,7 +27,7 @@
 
 Base del registry `9b02dcb`. Requiere la entrega compatible de S1–S11 descrita en el diseño `2026-12-23-quality-evidence-design.md` de Kodria/agentic-workflow. Las siguientes obligaciones quedan incorporadas para evitar depender de un checkout vecino.
 
-- **R1.** El arranque del host o lanzador entrega el paquete. El controlador local registra sessionId, launchId, proveedor, raíz, huellas y versiones. Si las instrucciones cambian, se exige nueva sesión con entrega comprobada. Sin prueba suficiente se conserva el borrador sin certificar la recarga. Entradas directas y por orquestador mantienen la conversación y no lanzan sensores.
+- **R1.** El arranque del host o lanzador entrega el paquete. Cotejar la sesión en S1 mediante `CLAUDE_CODE_SESSION_ID` y `session_id` de Claude, `thread.id` de `thread/started` de Codex o `conversation_id` de `sessionStart` de Cursor. La identidad sola no acredita la entrega. El controlador local registra sessionId, launchId, proveedor, raíz, huellas y versiones. Si las instrucciones cambian, se exige nueva sesión con entrega comprobada. Sin prueba suficiente se conserva el borrador sin certificar la recarga. Entradas directas y por orquestador mantienen la conversación y no lanzan sensores.
 - **R2.** Conservar los JSON v1 y v2. El escritor nuevo añade `<!-- AWM:AUTHORING v1 -->` fuera de cercas, una línea `Impacto | límite | interfaz | consumidores` en Surfaces y una `Prueba | ID | fallo observable | comando` por requisito en Evidence. Un alcance interno puede indicar `interno`. Los planes anteriores sin marca siguen siendo legibles.
 - **R3.** `awm cycle capsule --run <id> --slice <id> --role <rol>` consume plan y versión efectiva. Para la rama usar `--branch` en lugar de `--slice`. `awm cycle observe --run <id>` recibe por stdin solo hechos tipados declarados por el agente. La evidencia mecánica se registra desde el productor. Se controla condición, cobertura, identidad, éxito y garantía. No confiar en el match de un recibo fallido. `awm cycle seal --run <id>` comprueba los dictámenes y el candidato técnico tras QA. Las ejecuciones nativas conservan identidades y roles independientes.
 - **R4.** El CLI aplica parches mediante `cycle apply --phase docs`, `retro` o `record` ligados al runId. Por cada fase, `cycle finish` opera solo en sus destinos administrativos. Se comprueba existencia y tamaño del archivo de auditoría en retro. Su ausencia informa sin bloquear. Un cambio técnico devuelve a ejecución y QA. No imponer estas fases a un flujo corto.
@@ -64,6 +64,8 @@ Base del registry `9b02dcb`. Requiere la entrega compatible de S1–S11 descrita
     export AWM_R16_OLD_CLI_BIN="$RUNNER_TEMP/r16-old-cli/node_modules/.bin/awm"
     npm run test:compact-cli
 ```
+
+**Contrato de CI de R3.** En `tests/r15-compact-slices-contract.test.mjs` y `tests/r16-compact-only-contract.test.mjs` aislar los pasos de `jobs.portability` de `validate.yml`. Verificar que `npm run test:compact-cli` se ejecuta una vez en un paso obligatorio posterior a ambas instalaciones, con las variables requeridas. Descartar comentarios, pasos desactivados y `continue-on-error`. Conservar los controles directos de contratos y la verificación independiente de `auto-tag.yml`. Como negativos quitar el comando solo de `portability` y dejarlo en `cli-latest-smoke`, moverlo antes de instalar el CLI o permitir que falle. Cada variante debe poner en rojo tanto CMD-R15 como CMD-R16. R4 repite ambos contratos junto con el recorrido de cierre.
 
 Exigir `AWM_INSTALLED_CLI_VERSION` fijada por la instalación del par, binario antiguo y fixture ejecutada. Si se ejecuta solo el modo de negativos, marcar pendiente la aceptación. En el job obligatorio, ausencia de esas condiciones debe fallar. No sustituir el CLI por mocks ni instalar latest. El alcance se limita a probar el producto en el registry, sin añadir un control de merge a repositorios consumidores.
 
@@ -102,9 +104,9 @@ Exigir `AWM_INSTALLED_CLI_VERSION` fijada por la instalación del par, binario a
     {"id":"SRC-STITCH","path":"skills/finishing-a-development-branch/SKILL.md","locator":"retire Stitch design artifacts","fact":"El retiro vigente está en finishing. Trasladarlo a QA antes de congelar."}
   ],
   "commands": [
-    {"id":"CMD-R16","program":"npm","args":["run","test:compact-only"],"covers":["ENT-01","DIS-01","PLN-03"]},
+    {"id":"CMD-R16","program":"npm","args":["run","test:compact-only"],"covers":["ENT-01","DIS-01","PLN-03","VAL-10","RET-05"]},
     {"id":"CMD-R19","program":"npm","args":["run","test:systematic-debugging-data-over-time"],"covers":["ENT-01"]},
-    {"id":"CMD-R15","program":"npm","args":["run","test:compact-regression"],"covers":["DIS-02"]},
+    {"id":"CMD-R15","program":"npm","args":["run","test:compact-regression"],"covers":["DIS-02","VAL-10","RET-05"]},
     {"id":"CMD-R2A","program":"npm","args":["run","test:r2a"],"covers":["EJE-04","QA-01","QA-03","PEN-03"]},
     {"id":"CMD-R13","program":"npm","args":["run","test:capsule"],"covers":["QA-02","VAL-10"]},
     {"id":"CMD-R20","program":"npm","args":["run","test:slice-cost-control"],"covers":["EJE-03"]},
@@ -115,8 +117,8 @@ Exigir `AWM_INSTALLED_CLI_VERSION` fijada por la instalación del par, binario a
   "slices": [
     {"id":"R1","title":"Rutas, arranque y alternativas de depuración","requirements":["ENT-01"],"dependsOn":[],"sectionAnchor":"slice-r1","sources":["SRC-R1","SRC-START","SRC-BIND"],"redCommands":["CMD-R16","CMD-R19"],"greenCommands":["CMD-R16","CMD-R19"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
     {"id":"R2","title":"Diseño verificable y pruebas proporcionadas","requirements":["DIS-01","DIS-02","PLN-03"],"dependsOn":["R1"],"sectionAnchor":"slice-r2","sources":["SRC-R2"],"redCommands":["CMD-R16","CMD-R15"],"greenCommands":["CMD-R16","CMD-R15"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
-    {"id":"R3","title":"TDD y revisión independiente de alcance preciso","requirements":["EJE-03","EJE-04","QA-01","QA-02","QA-03","VAL-10","PEN-03"],"dependsOn":["R2"],"sectionAnchor":"slice-r3","sources":["SRC-R3","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-INSTALLED"],"greenCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
-    {"id":"R4","title":"Documentación, retro y cierre sin recertificación","requirements":["DOC-01","DOC-02","RET-05"],"dependsOn":["R3"],"sectionAnchor":"slice-r4","sources":["SRC-R4","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R17","CMD-R18","CMD-R16","CMD-R20","CMD-INSTALLED"],"greenCommands":["CMD-R17","CMD-R18","CMD-R16","CMD-R20","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}
+    {"id":"R3","title":"TDD y revisión independiente de alcance preciso","requirements":["EJE-03","EJE-04","QA-01","QA-02","QA-03","VAL-10","PEN-03"],"dependsOn":["R2"],"sectionAnchor":"slice-r3","sources":["SRC-R3","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-R15","CMD-R16","CMD-INSTALLED"],"greenCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-R15","CMD-R16","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
+    {"id":"R4","title":"Documentación, retro y cierre sin recertificación","requirements":["DOC-01","DOC-02","RET-05"],"dependsOn":["R3"],"sectionAnchor":"slice-r4","sources":["SRC-R4","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R17","CMD-R18","CMD-R15","CMD-R16","CMD-R20","CMD-INSTALLED"],"greenCommands":["CMD-R17","CMD-R18","CMD-R15","CMD-R16","CMD-R20","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}
   ],
   "closureCommands": ["CMD-R16","CMD-R19","CMD-R15","CMD-R2A","CMD-R13","CMD-R20","CMD-R17","CMD-R18","CMD-INSTALLED"]
 }
@@ -233,19 +235,31 @@ Asignar un alcance distinto a cada rol a través de una sola cápsula canónica.
 
 **Responsabilidad** EJE-03, EJE-04, QA-01, QA-02, QA-03, VAL-10, PEN-03.
 
-**Archivos** `skills/{subagent-driven-development,executing-plans,test-driven-development,requesting-code-review,post-implementation-qa}/SKILL.md`, `skills/subagent-driven-development/{implementer-prompt,spec-reviewer-prompt,code-quality-reviewer-prompt}.md`, `skills/subagent-driven-development/references/review-cycle-v1.md`, `skills/requesting-code-review/code-reviewer.md`, `skills/post-implementation-qa/deep-review-prompt.md`, `tests/{r2a-review-cycle-contract,r13-role-evidence-capsule-contract,r20-slice-cost-control-contract}.test.mjs`, `skills/finishing-a-development-branch/SKILL.md`, `tests/r16-compact-only-cli-acceptance.mjs`, `tests/installed-admission-acceptance.mjs`, `.github/workflows/validate.yml`.
+**Archivos** `skills/{subagent-driven-development,executing-plans,test-driven-development,requesting-code-review,post-implementation-qa}/SKILL.md`, `skills/subagent-driven-development/{implementer-prompt,spec-reviewer-prompt,code-quality-reviewer-prompt}.md`, `skills/subagent-driven-development/references/review-cycle-v1.md`, `skills/requesting-code-review/code-reviewer.md`, `skills/post-implementation-qa/deep-review-prompt.md`, `tests/{r2a-review-cycle-contract,r13-role-evidence-capsule-contract,r15-compact-slices-contract,r16-compact-only-contract,r20-slice-cost-control-contract}.test.mjs`, `skills/finishing-a-development-branch/SKILL.md`, `tests/r16-compact-only-cli-acceptance.mjs`, `tests/installed-admission-acceptance.mjs`, `.github/workflows/validate.yml`.
 
 #### Implementation
 
-- [ ] **RED** En r2a y r13 omitir un revisor, entregar evidencia de otra versión y confundir el informe del implementador con aceptación. Incluir tres casos independientes de integración, seguridad y comportamiento erróneo exigido por el propio plan. Ejecutar CMD-R2A, CMD-R13, CMD-R20 y CMD-INSTALLED, incluyendo el negativo de hook sin resultado.
+- [ ] **RED** En r2a y r13 omitir un revisor, entregar evidencia de otra versión y confundir el informe del implementador con aceptación. Incluir tres casos independientes de integración, seguridad y comportamiento erróneo exigido por el propio plan. Ejecutar CMD-R2A, CMD-R13, CMD-R20, CMD-R15, CMD-R16 y CMD-INSTALLED, incluyendo el negativo de hook sin resultado.
 - [ ] **Cambio** Consumir cycle capsule con ID y rol, conservar el orden de Evidence Capsule v1 y los perfiles de modelo actuales. En review-cycle-v1 exigir tanto coincidencia como éxito y mantener las solicitudes de fuentes de Evidence Capsule v1. Verificar RED causal y GREEN. Exigir dos revisores distintos tras implementar. Identificar el productor vigente antes de repetir y acotar la revisión posterior a la corrección. Asignar compatibilidad, integración y rendimiento pertinente a la revisión general, fidelidad a Track A y robustez y seguridad, lógica, pruebas y diseño visual aplicable a Track B. Emitir el evento de inicio y terminación incluso sin hallazgos. Sellar solo tras reconciliar correcciones y resultados.
-- [ ] **GREEN** Ejecutar CMD-R2A, CMD-R13, CMD-R20 y CMD-INSTALLED con la pareja certificada. En R3 se exige el caso de revisión, limpieza y sello. R4 añade los pasos posteriores. Registrar el commit R3.
+- [ ] **GREEN** Ejecutar CMD-R2A, CMD-R13, CMD-R20, CMD-R15, CMD-R16 y CMD-INSTALLED con la pareja certificada. En R3 se exige el caso de revisión, limpieza y sello. R4 añade los pasos posteriores. Registrar el commit R3.
 
 #### Edge cases
 
 Usar las mismas entradas sintéticas en Codex, Claude Code y Cursor. Comprobar identidad y alcance de los mensajes entregados, sin afirmar que un modelo real encontró el defecto. Los tres casos deben impedir aceptar un dictamen incompleto. Fallo del entorno no acredita RED. Un hallazgo ajeno a la lente se comunica sin silenciarlo.
 
-**B3 e I5.** El controlador nativo reserva el despacho y observa su retorno. Solo él escribe el recibo en `.awm/evidence/cycles/<runId>/verdicts/<dispatchId>.json` con rol, ronda, identidad, candidato, resultado, referencia del retorno y nivel observable `provider-bound` o `local-bound`. Una declaración o presencia sin retorno conserva `unverified` o `presence-only`. Exigir rol, candidato, identidades independientes, resultado y garantía antes de sellar. Un hook de presencia de Claude Code no demuestra el dictamen. En CMD-INSTALLED ejercer la ruta sin journal con un trabajador de prueba y canal de retorno controlado, incluidos los negativos de S6. La revisión general cubre integración y rendimiento pertinente. En r2a introducir un recorrido en el que dos slices disparan la misma consulta costosa por elemento. Comprobar que el caso exige evidencia de conteo antes de darlo por resuelto.
+**B3 · contrato de los prompts.** En `references/review-cycle-v1.md` definir la reserva y el bloque terminal siguientes. Los orquestadores `subagent-driven-development` y `executing-plans` conservan en la primera línea del encargo `AWM-DISPATCH/1 <dispatchId>` emitida por el CLI. Exigir en `spec-reviewer-prompt.md`, `code-quality-reviewer-prompt.md`, `requesting-code-review/code-reviewer.md`, `post-implementation-qa/SKILL.md` y `deep-review-prompt.md` que cada revisor termine con una sola línea de este formato, también cuando use Handback.
+
+```text
+AWM-VERDICT/1 {"dispatchId":"4aea672b-b36a-40fc-9c95-9af44685a201","result":"clean","findingIds":[]}
+```
+
+Aplicar el bloque solo en revisión nativa con reserva v1. En `review-cycle-v1.md` y los consumidores separar esa línea en memoria antes de interpretar el formato compacto o el JSON de QA. Adaptar las instrucciones de salida exclusiva de las plantillas y conservar el formato anterior fuera de v1. `NEEDS_CONTEXT` mantiene tres líneas y deja la obligación pendiente. Un cuerpo con `issues` y un bloque `clean` se rechazan. Conservar observaciones menores admisibles en el informe y el ledger. Referenciar solo correcciones requeridas por el ID del informe o, si no tiene, `F1`, `F2` por orden en el despacho. Probar compatibilidad, contradicción y contexto insuficiente en r2a y r13.
+
+Sustituir el ejemplo por el UUID v4 reservado. Máximo 4096 bytes UTF-8, tres claves únicas exactas, `clean` sin hallazgos, `changes-requested` con referencias o `interrupted` sin aprobación. Hasta 32 IDs distintos de la revisión, de 1–96 caracteres `[A-Za-z0-9._:-]`. El implementador no emite este bloque. Los prompts no escriben recibos ni declaran identidades o garantías. Solo el controlador de S5 escribe `.awm/evidence/cycles/<runId>/verdicts/<dispatchId>.json` tras correlacionar hijo, despacho, ronda, rol, candidato y resultado. En r2a y r13 quitar el bloque de cada plantilla por turno y sustituir el UUID para demostrar que se detecta la pérdida del contrato.
+
+**B3 · recorrido instalado.** En CMD-INSTALLED, sin journal, política de modelos ni prefijo `awm-`, entregar un encargo real de la plantilla instalada a un trabajador de prueba. Preparar el transcript temporal y pasar `SubagentStart` y `SubagentStop.last_assistant_message` por stdin de `awm model-policy hook-event` del CLI instalado. Probar también `PostToolUse` de `SubagentHandback` con `tool_input.message` y su fin. Comprobar el recibo desde el consumidor y llegar al sello con todas las revisiones válidas. En reservas independientes retirar el texto, cambiar el despacho y usar al implementador. Deben quedar sin aprobación. No inyectar el recibo. En Codex se exige mensaje final del turno del hijo correlacionado por App Server. Cursor solo acredita el stream exclusivo del SDK si está disponible. Informar antes del despacho cuando no haya canal verificable. Presencia o declaración sin dictamen no satisfacen una revisión exigida ni permiten cerrar por `not_certified`.
+
+**I5.** La revisión general cubre integración y rendimiento pertinente. En r2a introducir un recorrido en el que dos slices disparan la misma consulta costosa por elemento. Comprobar que el caso exige evidencia de conteo antes de darlo por resuelto.
 
 **B5 y B8.** Eliminar el retiro tardío de finishing. Evaluar fidelidad visual, obtener la decisión de integración y el permiso de retiro antes del sello. Retirar solo HTML y PNG de pantallas completed autorizadas en `.stitch/designs/` y conservar las pendientes. Si no hay autorización conservar los pares. Comprobar el diff de limpieza y renovar las comprobaciones afectadas sobre Q antes de `cycle seal`. En CMD-INSTALLED cambiar el orden para dejar un borrado tardío y comprobar que se detecta divergencia. Montar la aceptación instalada en CI según el contrato anterior.
 
@@ -257,11 +271,11 @@ Fuentes SRC-R3, SRC-INSTALLED, SRC-CI, SRC-STITCH. Ejecutar los scripts del mani
 | ID | Caso a añadir o reforzar | Resultado que debe distinguir |
 |---|---|---|
 | EJE-03 | `causal red` · CMD-R20 | Fallo de instalación no cuenta como RED de comportamiento. |
-| EJE-04 | `review order` · CMD-R2A | No aceptar dictámenes del implementador ni calidad antes de especificación. |
+| EJE-04 | `review order` · CMD-R2A y CMD-INSTALLED | No aceptar dictámenes del implementador ni calidad antes de especificación. |
 | QA-01 | `integration review` · CMD-R2A | Examinar integración y rendimiento pertinente. Exigir una medición de la repetición costosa entre slices. |
 | QA-02 | `fidelity matrix` · CMD-R13 | Track A recibe todos los IDs y detecta requisito sin verificación y trabajo extra. |
 | QA-03 | `lens independence` · CMD-R2A | Se conservan robustez y seguridad en todos los casos y visual solo con evidencia aplicable. |
-| VAL-10 | `provider parity` · CMD-R13 y CMD-INSTALLED | Separar pruebas de contrato de proveedores y recorrido efectivo con CLI certificado, sin atribuir sesiones pagadas. |
+| VAL-10 | `provider parity` · CMD-R13, CMD-R15, CMD-R16 y CMD-INSTALLED | Separar pruebas de contrato de proveedores y recorrido efectivo con CLI certificado, sin atribuir sesiones pagadas. |
 | PEN-03 | `review policy` · CMD-R2A | Comparar perfiles y cardinalidad con el contrato actual. No retirar revisores. |
 
 Aserciones del caso con las observaciones de la fixture anterior.
@@ -287,13 +301,13 @@ Las tres fases y la referencia transversal comparten la misma frontera de QA. So
 
 **Responsabilidad** DOC-01, DOC-02, RET-05.
 
-**Archivos** `skills/{post-implementation-docs,harness-retro,finishing-a-development-branch,verification-before-completion,development-process}/SKILL.md`, `skills/writing-plans/references/compact-admission-v1.md`, `tests/installed-admission-acceptance.mjs`, `tests/{r3-retro-contract,r8-sensor-gate-contract,r10-documentation-phase-contract,r16-compact-only-contract,r17-change-record-skills-contract,r18-sensor-execution-optimization-contract,r20-slice-cost-control-contract}.test.mjs`, `.github/workflows/validate.yml`, `tests/r16-compact-only-cli-acceptance.mjs`.
+**Archivos** `skills/{post-implementation-docs,harness-retro,finishing-a-development-branch,verification-before-completion,development-process}/SKILL.md`, `skills/writing-plans/references/compact-admission-v1.md`, `tests/installed-admission-acceptance.mjs`, `tests/{r3-retro-contract,r8-sensor-gate-contract,r10-documentation-phase-contract,r15-compact-slices-contract,r16-compact-only-contract,r17-change-record-skills-contract,r18-sensor-execution-optimization-contract,r20-slice-cost-control-contract}.test.mjs`, `.github/workflows/validate.yml`, `tests/r16-compact-only-cli-acceptance.mjs`.
 
 #### Implementation
 
-- [ ] **RED** Extender CMD-INSTALLED tras el sello de R3. Contar admisiones empíricas y procesos de la transición de retro a cierre. La secuencia antigua falla por una petición posterior a QA. CMD-R17 y CMD-R18 comprueban únicamente contratos escritos.
+- [ ] **RED** Extender CMD-INSTALLED tras el sello de R3. Repetir con CMD-R15 y CMD-R16 los negativos de `portability`. Contar admisiones empíricas y procesos de la transición de retro a cierre. La secuencia antigua falla por una petición posterior a QA. CMD-R17 y CMD-R18 comprueban únicamente contratos escritos.
 - [ ] **Cambio** Actualizar las instrucciones que ordenan nuevas pruebas o sensores tras QA, incluso por admisión, hooks y comprobación previa a completar. Eliminar órdenes alternativas fuera de la referencia canónica y cubrirlas con los contratos de sección. Mantener admisión estricta antes de QA. En docs reutilizar inventario y pruebas del mismo binario. Para aprendizajes usar solo cycle apply y finish, sin crear una regla automática. Delegar marcadores y archivo al CLI. Conservar verificación de Change Record, preparación de PR y limpieza. Revisar los asserts previos sección por sección y adaptar el caso instalado de admisión. Mantener en CI el conjunto r3, r8 y r10 además de los comandos declarados.
-- [ ] **GREEN** Ejecutar CMD-R17, CMD-R18, CMD-R16, CMD-R20 y CMD-INSTALLED. Exigir ejecución positiva antes de QA y cero solicitudes empíricas y procesos después. Confirmar que la mutación de B8 vuelve rojo el caso y que restaurar lo corrige. Registrar el commit R4.
+- [ ] **GREEN** Ejecutar CMD-R17, CMD-R18, CMD-R15, CMD-R16, CMD-R20 y CMD-INSTALLED. Exigir ejecución positiva antes de QA y cero solicitudes empíricas y procesos después. Confirmar que la mutación de B8 vuelve rojo el caso y que restaurar lo corrige. Registrar el commit R4.
 
 #### Edge cases
 
@@ -312,7 +326,7 @@ Fuentes SRC-R4, SRC-INSTALLED, SRC-CI, SRC-STITCH. Ejecutar los scripts del mani
 |---|---|---|
 | DOC-01 | `docs reuse` · CMD-INSTALLED | Con y sin autorización, solo se escriben guías permitidas y se conserva la evidencia del mismo binario. |
 | DOC-02 | `no docs sensors` · CMD-INSTALLED | El recorrido instalado no lanza sensores ni peticiones empíricas tras QA. |
-| RET-05 | `learning only` · CMD-INSTALLED | La sugerencia de regla no crea config, código ni prueba. |
+| RET-05 | `learning only` · CMD-R15, CMD-R16 y CMD-INSTALLED | Una sugerencia no crea configuración, código ni prueba. La aceptación del cierre es obligatoria en `portability` aunque funcione el job consultivo. |
 
 Aserciones del caso con las observaciones de la fixture anterior.
 
