@@ -46,7 +46,7 @@ Hay un diseño y dos manifiestos seriales porque el validador exige que cada fue
 
 **Estado al redactar.** El preflight estático estricto pasó en un entorno aislado con CLI 9.24.3, baseline v4.14.2 y personal v1.12.0. Se verificó el kernel del CLI, con 25 KB frente a 69 KB de presupuesto. `depcheck` carece de entradas efectivas, por lo que no podrá recibir un acierto hasta que se conozcan. Respetar esa incertidumbre en S7. El registry tiene una excepción local documentada en el anexo. Validar manifiestos aquí no acredita las pruebas futuras.
 
-## Enmiendas de auditoría sobre e987d84 y 21f35b3 · 23-12-2026
+## Enmiendas de auditoría sobre e987d84, 21f35b3 y ece08e8 · 23-12-2026
 
 Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs en el CLI y 14 en el registry, con un único slice responsable por ID. La matriz siguiente identifica además las dependencias de entrega. Cada caso se especifica en la sección del slice y se ejecutará durante la implementación. Las rutas son relativas a `cli/src/` salvo indicación de registry o raíz.
 
@@ -54,7 +54,7 @@ Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs 
 |---|---|---|---|
 | B1 | ENT-02, VAL-01 | S1 `core/currentness/entry.ts` y R1 hooks de sesión | Sesión anterior y texto del agente fallan. Nueva sesión con paquete vigente pasa. |
 | B2 | PRO-02, VAL-09 | S4 `core/audit/binding.ts` y R1 `using-git-worktrees` | Cambio de raíz, corte y reanudación dejan una historia en la rama destino. |
-| B3 | QA-05, EJE-04, EJE-06, VAL-03 | S5 `core/evidence/native-verdict.ts`, S6 consumo, S9 sello y R3 roles | S5 T6 entra por `hook-event` real sin journal ni política. S6 y S9 rechazan los negativos y R3 verifica el formato en la instalación. |
+| B3 | QA-05, EJE-04, EJE-06, VAL-03 | S4 localización, S5 `core/evidence/native-verdict.ts`, S6 consumo, S9 sello y R3 roles | T6 Claude y T8 Cursor por hooks reales, sin journal. Distinguir retraso, conflicto, otro despacho y autoría. Verificar el recorrido instalado. |
 | B4 | CAC-06, VAL-06 | S9 `core/evidence/phase-state.ts`, S11 `core/admission/registry-contracts.ts` y R1/R4 | Matriz 2×2, marcador anterior, pérdida de sello y reversión en curso. |
 | B5 | QA-06, DOC-01, DOC-03, PRO-01, PEN-02, VAL-13 | S9 `core/evidence/write-policy.ts`, S11 `commands/change/index.ts`, R1 y S9 política, R3 Stitch, R4 documentación | Cierre con y sin autorización, pantalla completada y pantalla pendiente. Sin falsos cambios técnicos. |
 | B6 | QA-06, PRO-01 | S9 `core/evidence/approval.ts` y S11 `core/evidence/finish.ts` | Sin recibo, opt-out y native-gate explícitos cierran limitados. Sensores aplicables bloquean. |
@@ -118,6 +118,8 @@ Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs 
     {"id":"SRC-HOST","path":"cli/src/commands/hooks/claude.ts","locator":"function routingCommand(","fact":"Instalar también el canal de dictamen y conservar hooks de terceros."},
     {"id":"SRC-ENTRY","path":"cli/src/commands/model-policy/index.ts","locator":"command.command('hook-event')","fact":"La captura debe preceder a los retornos tempranos de política, mapeos y nombre del agente."},
     {"id":"SRC-PAIR","path":"cli/src/core/model-policy/claude-hook-events.ts","locator":"function readClaudeHookPair(","fact":"La pareja actual solo resuelve ciclo de vida y ruta. Separar el resultado de la política de modelos."},
+    {"id":"SRC-CURSOR-HOOK","path":"cli/src/commands/hooks/cursor.ts","locator":"function awmCursorEntry(","fact":"Las entradas actuales apuntan a scripts del registry. Gestionar el comando directo de subagentStop por separado."},
+    {"id":"SRC-HOOK-CLI","path":"cli/src/commands/hooks/index.ts","locator":"function registerHooksCommand(","fact":"Registrar la entrada real del evento de Cursor en el grupo hooks."},
     {"id":"SRC-THREAD","path":"cli/src/core/model-policy/native-codex.ts","locator":"function queryCodexChildThreadObservation(","fact":"Reutilizar la lectura del hilo, discriminando el turno exacto de revisión."},
     {"id":"SRC-NATIVE","path":"docs/plans/2026-12-23-quality-evidence-design.md","locator":"### 3.2 Dictamen nativo sin journal","fact":"Una reserva más un retorno observado por el controlador vinculan el dictamen. Un hook aislado es insuficiente."},
     {"id":"SRC-ACT","path":"docs/plans/2026-12-23-quality-evidence-design.md","locator":"### 6.2 Estado de fase y hook","fact":"Activación por par negociado, distinción entre estado previo, histórico y perdido."},
@@ -141,7 +143,7 @@ Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs 
     {"id":"S2","title":"Política de autoría de planes compactos","requirements":["PLN-01","PLN-02","PLN-04","VAL-02"],"dependsOn":["S1"],"sectionAnchor":"slice-s2","sources":["SRC-S2","SRC-D3"],"redCommands":["CMD-S2"],"greenCommands":["CMD-S2"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
     {"id":"S3","title":"Índice histórico y variantes de ejecución","requirements":["OBS-01","OBS-06","VAL-14"],"dependsOn":["S2"],"sectionAnchor":"slice-s3","sources":["SRC-S3","SRC-D4","SRC-D7","SRC-OWN","SRC-FLOW-V1"],"redCommands":["CMD-S3"],"greenCommands":["CMD-S3"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
     {"id":"S4","title":"Archivo de ejecución seguro y recuperable","requirements":["LED-05","OBS-05","VAL-09","PEN-01"],"dependsOn":["S3"],"sectionAnchor":"slice-s4","sources":["SRC-S4","SRC-D4","SRC-D9","SRC-OWN","SRC-GIT"],"redCommands":["CMD-S4"],"greenCommands":["CMD-S4"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
-    {"id":"S5","title":"Observación de roles, hallazgos y costos","requirements":["EJE-02","LED-01","LED-02","LED-03","LED-04","OBS-02","OBS-04","VAL-08","VAL-12"],"dependsOn":["S4"],"sectionAnchor":"slice-s5","sources":["SRC-S5","SRC-D4","SRC-OWN","SRC-NATIVE","SRC-HOST","SRC-ENTRY","SRC-PAIR","SRC-THREAD"],"redCommands":["CMD-S5"],"greenCommands":["CMD-S5"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
+    {"id":"S5","title":"Observación de roles, hallazgos y costos","requirements":["EJE-02","LED-01","LED-02","LED-03","LED-04","OBS-02","OBS-04","VAL-08","VAL-12"],"dependsOn":["S4"],"sectionAnchor":"slice-s5","sources":["SRC-S5","SRC-D4","SRC-OWN","SRC-NATIVE","SRC-HOST","SRC-ENTRY","SRC-PAIR","SRC-THREAD","SRC-CURSOR-HOOK","SRC-HOOK-CLI"],"redCommands":["CMD-S5"],"greenCommands":["CMD-S5"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
     {"id":"S6","title":"Contexto preciso y revisión de correcciones","requirements":["EJE-01","EJE-06","VAL-03"],"dependsOn":["S5"],"sectionAnchor":"slice-s6","sources":["SRC-S6","SRC-D3","SRC-D9","SRC-OWN","SRC-NATIVE"],"redCommands":["CMD-S6"],"greenCommands":["CMD-S6"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
     {"id":"S7","title":"Equivalencia de resultados y alcance efectivo","requirements":["CAC-01","CAC-03","CAC-04","VAL-05"],"dependsOn":["S6"],"sectionAnchor":"slice-s7","sources":["SRC-S7","SRC-D5"],"redCommands":["CMD-S7"],"greenCommands":["CMD-S7"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["security-or-robustness"]},
     {"id":"S8","title":"Reutilización entre roles, admisión y QA","requirements":["CAC-02","CAC-05","EJE-05","OBS-03","QA-04","VAL-04","VAL-11"],"dependsOn":["S7"],"sectionAnchor":"slice-s8","sources":["SRC-S8","SRC-D5","SRC-OWN","SRC-HOOK","SRC-ACT"],"redCommands":["CMD-S8"],"greenCommands":["CMD-S8"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
@@ -327,7 +329,7 @@ La identidad, la escritura y la reanudación comparten la garantía de un único
 
 Intentar salida de raíz, enlaces, JSON truncado, secuencia repetida con otro contenido, permisos insuficientes, dos raíces y ramas idénticas. No incorporar prompt, secretos ni texto del diff. Ante rechazo, preservar original y emitir aviso sin información sensible por canal operativo. Probar evidencia de un ciclo sin plan ni journal.
 
-**B2 e I4.** Implementar bind, reserva en `git-common-dir`, cola provisional y transacción `pending → moving → bound` de la sección 4. Solo el escritor de la generación vigente puede anexar. El sobre incluye `branch` en cada evento. T1 comprueba ramas de origen y destino sin reescribirlas, y HEAD separado con rama nula y commit. T3 rechaza raíz ajena, doble transferencia divergente y escritura del checkout anterior. Inyectar cortes antes y después de materializar el prefijo. T2 confirma con Git un único archivo en destino, ninguno en origen y el mismo runId al clonar. S11 dispone su incorporación al historial.
+**B2 e I4.** Implementar bind, reserva en `git-common-dir`, cola provisional y transacción `pending → moving → bound` de la sección 4. Solo el escritor de la generación vigente puede anexar. El sobre incluye `branch` en cada evento. T1 comprueba ramas de origen y destino sin reescribirlas, y HEAD separado con rama nula y commit. T3 rechaza raíz ajena, doble transferencia divergente y escritura del checkout anterior. En `core/audit/binding.ts` resolver por proveedor y sesión en el índice Git común del diseño, sección 4. Actualizar o retirar el puntero con su generación. T3, desde el checkout inicial, resuelve solo el destino bound. Probar ambigüedad, cambio de generación, sesión ajena, transferencia incompleta y clon separado sin autorizar escritura. La resolución interna de un hook no concede resume al origen. Inyectar cortes antes y después de materializar el prefijo. T2 confirma con Git un único archivo en destino, ninguno en origen y el mismo runId al clonar. S11 dispone su incorporación al historial.
 
 #### Evidence
 
@@ -342,7 +344,7 @@ Fuentes SRC-S4, SRC-D4, SRC-D9, SRC-OWN, SRC-GIT. Suites de CMD-S4 bajo `cli/`, 
 |---|---|---|
 | LED-05 | `resume append` · T1 | Misma rama con dos ejecuciones no mezcla ni duplica líneas tras reanudar. |
 | OBS-05 | `safe event` · T1 | Un secreto anidado, prompt o ruta absoluta no llegan al archivo ni al diagnóstico. |
-| VAL-09 | `clean checkout` · T2 | Una copia limpia conserva exactamente un archivo rastreado por ejecución sin depender de estado local. |
+| VAL-09 | `clean checkout` · T2 y T3 | Una copia limpia conserva exactamente un archivo rastreado por ejecución sin depender de estado local. |
 | PEN-01 | `file contract` · T2 | Revisar ruta, esquema y separación entre archivo rastreado y estado local. Sin CI obligatoria nueva. |
 
 Aserciones del caso con las observaciones de la fixture anterior.
@@ -368,11 +370,11 @@ Correlacionar un mismo intento desde el inicio del rol hasta su resultado sin ca
 
 **Responsabilidad** EJE-02, LED-01, LED-02, LED-03, LED-04, OBS-02, OBS-04, VAL-08, VAL-12.
 
-**Archivos** `core/audit/{events,usage}.ts (+)`, `commands/ledger/index.ts`, `core/ledger/types.ts`, `commands/job/{exec-wrapper,gate}.ts`, `commands/watch/apply.ts`, `commands/cycle/index.ts`, `core/evidence/native-verdict.ts (+)`, `commands/hooks/claude.ts`, `commands/model-policy/index.ts`, `core/model-policy/claude-hook-events.ts`, `core/model-policy/native-claude-transcript.ts`, `core/model-policy/native-codex.ts`, `commands/hooks/cursor.ts` y `core/evidence/cursor-verdict.ts (+)`.
+**Archivos** `core/audit/{events,usage}.ts (+)`, `commands/ledger/index.ts`, `core/ledger/types.ts`, `commands/job/{exec-wrapper,gate}.ts`, `commands/watch/apply.ts`, `commands/cycle/index.ts`, `core/evidence/native-verdict.ts (+)`, `commands/hooks/claude.ts`, `commands/model-policy/index.ts`, `core/model-policy/claude-hook-events.ts`, `core/model-policy/native-claude-transcript.ts`, `core/model-policy/native-codex.ts`, `commands/hooks/cursor.ts`, `commands/hooks/index.ts`, `core/audit/binding.ts` y `core/evidence/cursor-verdict.ts (+)`.
 
 #### Implementation
 
-- [ ] **RED** Añadir T6 por la entrada binaria real descrita abajo. El fallo esperado es que el retorno válido queda ignorado y falta el recibo. En T5 rechazar una simple afirmación. Ejecutar `npm --prefix cli run build` antes de cada RED y GREEN de CMD-S5 para que el proceso hijo use el CLI recién compilado. Mantener en T1 y T2 las rondas vacías, hallazgos coincidentes y pérdidas de consumo. Ejecutar CMD-S5.
+- [ ] **RED** Añadir T6 y T8 por las entradas binarias descritas abajo. El positivo de Claude falla si la captura exige un transcript ya completo. El de Cursor falla si el adaptador ignora un retorno válido. Para aislar el defecto en T8, verificar primero la instalación y la entrega por stdin. Una caída de instalación no prueba un fallo de correlación. En T5 rechazar una simple afirmación. Ejecutar `npm --prefix cli run build` antes de cada RED y GREEN de CMD-S5 para que el proceso hijo use el CLI recién compilado. Mantener en T1 y T2 las rondas vacías, hallazgos coincidentes y pérdidas de consumo. Ejecutar CMD-S5.
 - [ ] **Cambio** Conectar los productores a S4. Crear reviewId antes de observar, enlazar hallazgo y resolución por ID y conservar huella de exposición y ronda. Sin journal, usar `cycle observe` solo para telemetría declarada. Para dictámenes conectar las entradas de proveedor de B3 al escritor privado. Tipar procedencia, requestedModel y observedModel. Emitir contadores por llamada con parentId y nivel de agregado, intervalos monotónicos, referencias de contexto, bytes y tiempo de captura. No sumar ni clasificar por LLM.
 - [ ] **GREEN** Repetir CMD-S5 y contrastar los resultados de la matriz. Registrar el cambio en un commit de alcance S5.
 
@@ -380,27 +382,40 @@ Correlacionar un mismo intento desde el inicio del rol hasta su resultado sin ca
 
 La corrección entre revisores impide atribuir exclusividad al primero sin exposición común. Verificar lecturas sin autor, modelo no expuesto, coste cero real frente a ausente, duplicación controlador/hijo y reintento después de archivar. Simular un sumidero fallido sin cambiar el código de salida operativo.
 
-**B3 · captura nativa de la sección 3.2.** En `commands/cycle/index.ts` reservar el despacho al preparar el encargo de revisión y transferir la reserva a la cápsula de S6. `core/evidence/native-verdict.ts` valida el bloque terminal `AWM-VERDICT/1`, compara el vínculo del host y escribe solo los campos validados. No usar `job/gate` para demostrar el RED nativo ni depender de `durable-custody`. T5 separa el bloque antes de interpretar el cuerpo de cada rol y comprueba que el JSON de QA siga siendo válido. Rechaza un clean contradictorio y mantiene `NEEDS_CONTEXT` pendiente. Cubre duplicado, conflicto, sobre de más de 4096 bytes, claves duplicadas, referencias ajenas y ausencia de texto privado en disco, stdout y errores.
+**B3 · captura nativa de la sección 3.2.** En `commands/cycle/index.ts` registrar la identidad del implementador, generar cabecera para implementación delegada y reservar cada revisión por separado. S6 conserva la cabecera de S5 en cada encargo. El evento del implementador nunca produce un dictamen. `core/evidence/native-verdict.ts` valida el bloque terminal `AWM-VERDICT/1`, compara el vínculo del host y escribe solo los campos validados. No usar `job/gate` para demostrar el RED nativo ni depender de `durable-custody`. T5 separa el bloque antes de interpretar el cuerpo de cada rol y comprueba que el JSON de QA siga siendo válido. Rechaza un clean contradictorio y mantiene `NEEDS_CONTEXT` pendiente. Cubre duplicado, conflicto, sobre de más de 4096 bytes, claves duplicadas, referencias ajenas y ausencia de texto privado en disco, stdout y errores.
 
 1. En `commands/hooks/claude.ts` instalar, comprobar y retirar `SubagentStart`, `SubagentStop` y `PostToolUse` con matcher `^SubagentHandback$` para este último, sin duplicar entradas ni alterar el sensor PostToolUse. T9 verifica la instalación sin política y el respeto de las otras entradas.
-2. En `commands/model-policy/index.ts` admitir `hook-event --event start|stop|handback`. Leer una vez con `hookStdin` antes de cualquier salida por política ausente, mapeo no único o tipo sin prefijo `awm-`. Procesar primero la reserva del ciclo. Mantener esos filtros exclusivamente para routing. En `core/model-policy/claude-hook-events.ts` emparejar sesión e hijo sin exigir clave de routing. Validar `last_assistant_message` o `tool_input.message` según el evento, cotejando con el encargo y el fin en `native-claude-transcript.ts`. Sin reserva no se emite recibo.
+2. En `commands/model-policy/index.ts` admitir `hook-event --event start|stop|handback`. Leer una vez con `hookStdin` antes de cualquier salida por política ausente, mapeo no único o tipo sin prefijo `awm-`. Procesar primero la reserva del ciclo. Mantener esos filtros exclusivamente para routing. En `core/model-policy/claude-hook-events.ts` emparejar sesión e hijo sin exigir clave de routing. Validar `last_assistant_message` o `tool_input.message` según el evento, usándolos como fuente. En `native-claude-transcript.ts` exigir el encargo inicial ligado al hijo y distinguir fin aún ausente, fin concordante y conflicto ya visible. La ausencia del evento de retorno no se suple leyendo el archivo. Sin reserva no se emite recibo.
 3. **T6, sin journal.** Preparar una reserva nueva, sesión y transcript temporal del hijo por caso. Usar `spawnSync` de `dist/src/index.js model-policy hook-event` con `--cwd` y JSON por stdin. Ejecutar con `--event start` y después `--event stop`, con `agent_type=general-purpose` sin política. Solo el primer caso acredita la obligación al consultar el almacén real del controlador.
 
 | SubagentStop en T6 | Resultado |
 |---|---|
-| Hijo reservado, bloque clean vigente y cotejado | Un recibo `local-bound` para esa obligación |
+| Hijo reservado, encargo cotejado y bloque clean vigente en el evento | Un recibo `local-bound` para esa obligación |
 | Mismo tipo de hijo sin dictamen ni Handback | `presence-only`, cero aprobaciones |
 | Retorno con otro dispatchId | Rechazo aunque el resto coincida |
 | Identidad del implementador | Rechazo aunque el bloque sea válido |
 
-Repetir el positivo con política y tipo genérico para aislar el filtro de nombre. Rechazar el mensaje si difiere del transcript. Enviar además `--event handback` con `tool_name=SubagentHandback` seguido de stop sin texto y con informe normalizado. Exigir cero aprobaciones antes del fin, una al coincidir y ninguna si hay conflicto. Mantener las pruebas de routing preexistentes.
+**T6 · escritura diferida.** Repetir el positivo con política y tipo genérico para aislar el filtro de nombre. En reservas nuevas enviar el mismo tipo de `SubagentStop` con `last_assistant_message` válido, variando únicamente el transcript. Con el encargo inicial verificado y sin última línea debe acreditarse en la primera llamada. También con una herramienta intermedia al final del prefijo. Con un final inequívoco del mismo despacho que indique `changes-requested` en vez de `clean`, exigir rechazo. Sin encargo inicial o con hijo ajeno, no acreditar. Probar el positivo con `--event handback` y `tool_name=SubagentHandback` antes de stop sin texto y con informe normalizado. Exigir cero aprobaciones antes de stop, una al coincidir y ninguna ante conflicto. Mantener el routing previo y contar cero nuevos despachos durante la captura.
 
-4. **T7, Codex.** En `native-codex.ts` leer padre e hijo por App Server al recoger la revisión sin depender de política. Resolver despacho, hilo y turno mediante `collabAgentToolCall` y `thread/read` según el diseño. Probar dos turnos con resultados distintos, otro padre, salida parcial y estado interrumpido. Solo el mensaje terminal del turno reservado y completo acredita.
-5. **T8, Cursor.** `commands/hooks/cursor.ts` declara el límite del IDE. `cursor-verdict.ts` solo consume un stream exclusivo ya conectado al lanzador, sin añadir dependencia del SDK. Probar `sdk_message` final con `result.status=finished`, IDs cruzados y solo `sessionStart`. En ausencia de canal, advertir al propietario y comprobar que S9 deja pendiente la revisión obligatoria sin convertirla en excepción de sensores.
+4. **T7, Codex.** En `native-codex.ts` leer padre e hijo por App Server al recoger la revisión sin depender de política. Resolver despacho, hilo y turno mediante `collabAgentToolCall` y `thread/read` según el diseño. Probar dos turnos con resultados distintos, otro padre, salida parcial y estado interrumpido. Solo el mensaje terminal del turno reservado y completo acredita. Añadir un `SubagentStop.last_assistant_message` correcto sin vínculo padre-hijo. Debe quedar sin recibo. El diseño 3.2 explica por qué se conserva App Server.
+5. **T8, Cursor IDE.** En `commands/hooks/cursor.ts` gestionar en instalación, estado y retiro una entrada de comando directo `awm hooks cursor-subagent-stop` para `subagentStop` con protocolo v1 activo. Mantenerla separada de los scripts de reanclaje de `SCRIPT_BY_EVENT` para no exigir un archivo del registry ni depender de `disableDeferredReanchor`. Conservar entradas ajenas, evitar duplicados y comprobar compatibilidad con protocolo anterior. Registrar el subcomando en `commands/hooks/index.ts`, consumir stdin JSON acotado una vez, delegar a `core/evidence/cursor-verdict.ts` y devolver `{}` sin `followup_message`. No instalar un SDK.
+
+**T8 · entrada efectiva.** En `tests/commands/hooks/cursor.test.ts` instalar en un HOME temporal, verificar el comando de `hooks.json` y ejecutarlo con el binario compilado y argumentos separados mediante `spawnSync`. Pasar por stdin `hook_event_name=subagentStop`, `conversation_id`, `task`, `status=completed`, `summary` y `agent_transcript_path` sin ID de subagente. Preparar sesión, reserva nueva y archivo de hijo por caso. Leer el almacén del controlador con el consumidor real, sin fabricar el recibo.
+
+| Caso en Cursor IDE | Resultado esperado |
+|---|---|
+| `task` y encargo inicial coinciden con la reserva, hijo independiente y respuesta final válida. `summary` abreviado sin bloque | Un recibo `local-bound` y obligación satisfecha |
+| Sin bloque final en la respuesta del hijo, incluso si `summary` dice clean | Ninguna aprobación |
+| Otro `dispatchId` en `task` o en el bloque de respuesta, por separado | Rechazo |
+| Transcript del implementador previamente registrado con su despacho | Rechazo por identidad, aun cuando el nuevo bloque sea correcto |
+
+Aislar el último negativo fijando la identidad de archivo ya asociada al implementador y un encargo de revisión válido. Probar además archivo del padre, alias, sustitución, ruta ausente, versión desconocida, `status=error` y bloque contradictorio en `summary`. Ninguno acredita. Si se retrasa el final, completar el mismo transcript y consumir de nuevo la reserva. Debe quedar un recibo sin otra llamada al modelo. Repetir con reemplazo de archivo, cambio de prefijo o candidato distinto y exigir cero aprobaciones. Contrastar con un evento y transcript anonimizados del host objetivo antes de anunciar compatibilidad. Para el canal SDK separado conservar las pruebas de `sdk_message` con `result.status=finished` e IDs cruzados.
+
+**T6 y T8 · origen del hook.** Tras `bind` ejecutar ambos procesos desde el checkout principal, sin `--cwd` ni `AWM_RUN_ID`. Resolver la sesión mediante S4 y contrastar el candidato en el worktree vinculado, incluso cuando los árboles difieren. Comprobar exactamente un recibo en destino y ninguno en origen. Repetir desde otro clon y con índice ambiguo o caducado. No debe aparecer otro recibo.
 
 #### Evidence
 
-Fuentes SRC-S5, SRC-D4, SRC-OWN, SRC-NATIVE, SRC-HOST, SRC-ENTRY, SRC-PAIR, SRC-THREAD. Suites de CMD-S5 bajo `cli/`, en orden de argumentos.
+Fuentes SRC-S5, SRC-D4, SRC-OWN, SRC-NATIVE, SRC-HOST, SRC-ENTRY, SRC-PAIR, SRC-THREAD, SRC-CURSOR-HOOK, SRC-HOOK-CLI. Suites de CMD-S5 bajo `cli/`, en orden de argumentos.
 
 - T1 · `tests/core/ledger/store.test.ts`
 - T2 · `tests/commands/ledger/index.test.ts`
@@ -419,7 +434,7 @@ Fuentes SRC-S5, SRC-D4, SRC-OWN, SRC-NATIVE, SRC-HOST, SRC-ENTRY, SRC-PAIR, SRC-
 | LED-02 | `same exposure` · T1 | Coincidencia exige causa y versión compartida. Dos errores en la misma línea siguen separados. |
 | LED-03 | `accounting` · T4 | Un agregado no duplica hijos. Tiempo concurrente y tokens desconocidos se distinguen. |
 | LED-04 | `historic data` · T1 | Ledger antiguo no genera autores supuestos. Nuevos eventos preservan bytes, IDs y motivos. |
-| OBS-02 | `provenance` · T3 | Un evento de agente nunca se convierte en dictamen del proveedor ni impone un bloqueo. |
+| OBS-02 | `provenance` · T3, T6, T7 y T8 | Contrastar el origen por proveedor y despacho. Un evento de agente nunca se convierte en dictamen del proveedor ni impone un bloqueo. |
 | OBS-04 | `capture overhead` · T4 | Captura registra duración con reloj inyectado y no añade llamadas, pasos ni sensores. |
 | VAL-08 | `ledger timeline` · T1 | Correlacionar limpio, interrupción, duplicado y corrección intermedia antes y después del archivo. |
 | VAL-12 | `no cost gate` · T3 | Sin precio o tokens expuestos el resultado funcional permanece igual y el dato es desconocido. |
@@ -434,6 +449,9 @@ expect(claudeStopWithVerdict.acceptedAsVerdict).toBe(true)
 expect(claudeStopWithoutVerdictOrHandback.acceptedAsVerdict).toBe(false)
 expect(claudeStopOtherDispatch.acceptedAsVerdict).toBe(false)
 expect(claudeStopImplementer.acceptedAsVerdict).toBe(false)
+expect(claudeDelayedTranscript.acceptedAsVerdict).toBe(true)
+expect(claudeConflictingFinal.acceptedAsVerdict).toBe(false)
+expect(cursorStops.map(item => item.acceptedAsVerdict)).toEqual([true, false, false, false])
 ```
 
 #### Fallback
@@ -461,7 +479,7 @@ Construir una proyección efímera y enlazar su validez al candidato ya controla
 
 Probar tarjeta inválida, fuentes cambiadas, acceso de un rol a otro, corrección con riesgo transversal y selección incierta. Ampliar ante incertidumbre, sin truncar un requisito ni exponer contenido ajeno. Rechazar identidades obsoletas aunque los bytes de la cápsula se parezcan.
 
-**B3.** En T4 entrar por la ruta nativa sin journal. Conservar en el encargo la cabecera `AWM-DISPATCH/1` de S5 y generar el recibo por la misma entrada que S5 T6, sin depender de archivos de otra suite. Rechazar recibo ausente, escrito por el agente, del implementador o de otro candidato. Repetir con un resultado válido de cada rol, cambiar un archivo sin mover HEAD y comprobar que el recibo antiguo deja de servir. T3 solo contrasta el camino con journal.
+**B3.** En T4 entrar por la ruta nativa sin journal. Conservar también en la implementación delegada la cabecera propia de S5. Verificar en el encargo de revisión la cabecera `AWM-DISPATCH/1` de S5 y generar el recibo por la misma entrada que S5 T6, sin depender de archivos de otra suite. Rechazar recibo ausente, escrito por el agente, del implementador o de otro candidato. Repetir con un resultado válido de cada rol, cambiar un archivo sin mover HEAD y comprobar que el recibo antiguo deja de servir. T3 solo contrasta el camino con journal.
 
 #### Evidence
 
@@ -618,7 +636,7 @@ La decisión de sellar y la comprobación posterior comparten la misma identidad
 
 Ensayar pérdida de sello frente a caché borrada, symlink, sustitución de padre, path traversal, cambio de modo, reversión intermedia y ruta documental declarada técnica. Sin QA no crear sello desde declaraciones. Si el proveedor no permite restringir escrituras directas, detectar divergencias al cerrar y documentar el límite.
 
-**B3.** En T5 consumir el recibo de S5 por la ruta real de seal sin journal. Ausente, autoafirmado, identidad del implementador, candidato antiguo, presencia sin dictamen, canal no acreditable incluso con opt-out o hallazgo bloqueante no permiten sellar. Repetir con dos identidades válidas y devolución verificada. Dejar la comprobación del journal en T4.
+**B3.** En T5 consumir el recibo de S5 por la ruta real de seal sin journal. Ausente, autoafirmado, identidad del implementador, candidato antiguo, presencia sin dictamen, canal no acreditable incluso con opt-out o hallazgo bloqueante no permiten sellar. Repetir con dos identidades válidas y devolución verificada. Incluir un recibo de Claude con transcript demorado y otro de Cursor IDE con resumen abreviado y fin literal válido. Inyectar un conflicto tardío observado antes del sello y exigir rechazo. Dejar la comprobación del journal en T4.
 
 **B4 y B7.** T3, T4 y T6 distinguen ciclo ordinario antes de QA, marcador de un ciclo histórico comprobado, sello vigente y sello perdido en protocolo nuevo. Simular interrupción después de persistir el sello pero antes del marcador. Recuperar sin sensor. Ante estado incoherente, detener la entrega sin tomar la vía histórica. Verificar por contador el hook real en cada estado.
 
