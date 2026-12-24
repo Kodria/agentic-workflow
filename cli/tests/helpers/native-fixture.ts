@@ -29,6 +29,9 @@ export function cliEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     for (const name of ['CLAUDE_CODE_SESSION_ID', 'CURSOR_VERSION', 'CURSOR_PROJECT_DIR', 'CLAUDE_PROJECT_DIR', 'AWM_RUN_ID']) {
         if (extra[name] === undefined) delete env[name];
     }
+    // Windows resolves the home directory from USERPROFILE, not HOME: without this
+    // the child would read the machine's own host store instead of the isolated one.
+    if (env.HOME && extra.USERPROFILE === undefined) env.USERPROFILE = env.HOME;
     return env;
 }
 
