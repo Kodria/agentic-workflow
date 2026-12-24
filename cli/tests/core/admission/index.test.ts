@@ -624,8 +624,6 @@ describe('bound approval: declared-limited admission', () => {
 
         it('after the close still answers for the sealed plan from the seal, and leaves other work alone', async () => {
             closeRun(repo.root, repo.runId);
-            fs.writeFileSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'state.json'),
-                JSON.stringify({ schema: 'awm-phase-state/v1', runId: repo.runId, state: 'closed' }));
             const launched = jest.fn(async () => ({ sensors: [], overall: 'pass' as const }));
             const of = (planPath: string) => admitRegistryPlan(
                 { plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true, planPath },

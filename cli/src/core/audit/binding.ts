@@ -9,6 +9,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { readApproval, readPhaseName, writePhase } from '../evidence/approval-record';
 import { currentBranch, headSha, isAncestor, listWorktreeRoots } from '../changes/git';
 import { emptyCursor, recoverCursor } from './cursor';
 import {
@@ -198,17 +199,31 @@ export function resumeRun(cwd: string, runId: string): RunHandle {
     });
 }
 
+/** El paso `sealed → closed` (diseño §6.2). Una ejecución sin sello publicado no gana ninguno al cerrar. */
+function closePhase(root: string, runId: string): void {
+    let published: boolean;
+    try {
+        const phase = readPhaseName(root, runId);
+        published = phase === 'sealed' || (phase === 'sealing' && readApproval(root, runId) !== null);
+    } catch {
+        return; // Un estado ilegible ya se diagnostica como recuperación; cerrar no lo reescribe.
+    }
+    if (published) writePhase(root, runId, 'closed');
+}
+
 export function closeRun(cwd: string, runId: string): void {
     sanitized(() => {
         const checkout = checkoutAt(cwd);
         locked(checkout, runId, ({ directory, owner }, assertHeld) => {
-            if (owner.state === 'closed') return;
+            // Repetir el cierre completa la fase si el primero se interrumpió.
+            if (owner.state === 'closed') return closePhase(owner.root.path, runId);
             assertCustody(owner, checkout);
             // Lo retenido entra antes de cerrar; si no puede, queda en el estado local y `readRun` lo sigue mostrando.
             if (owner.state === 'bound' && hasHeld(directory)) {
                 try { write(directory, owner, 'cli', [], assertHeld); } catch { /* cerrar no depende de la telemetría */ }
             }
             assertHeld();
+            closePhase(owner.root.path, runId);
             owner.state = 'closed';
             saveOwner(directory, owner);
             dropPointers(checkout, owner);

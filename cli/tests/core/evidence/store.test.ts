@@ -6,7 +6,10 @@ import { writeCycleEvidence } from '../../../src/core/evidence/store';
 import { posixOnly } from '../../helpers/platform';
 import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
 import { childIdentity } from '../../../src/core/evidence/dispatch-record';
+import { closeRun } from '../../../src/core/audit/binding';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
+import { readPhaseName, writePhase } from '../../../src/core/evidence/approval-record';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
 import { executionPlanDigest } from '../../../src/core/plan/identity';
 import { readPhaseState } from '../../../src/core/evidence/phase-state';
@@ -608,6 +611,23 @@ describe('native seal', () => {
     deliver(quality);
     bothReviews();
     expect(seal()).toEqual(rejected('verdict-order'));
+  });
+
+  test('closing the run takes a sealed cycle to closed, even if the first attempt stopped half way', () => {
+    const stored = (): string | null => readPhaseName(repo.root, repo.runId);
+    bothReviews();
+    expect(seal().status).toBe('sealed');
+    closeRun(repo.root, repo.runId);
+    expect(stored()).toBe('closed');
+    expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ approved: true, canDeliver: true });
+    writePhase(repo.root, repo.runId, 'sealed');
+    closeRun(repo.root, repo.runId);
+    expect(stored()).toBe('closed');
+  });
+
+  test('closing a run that was never sealed records no seal', () => {
+    closeRun(repo.root, repo.runId);
+    expect(readPhaseName(repo.root, repo.runId)).toBeNull();
   });
 
   test('a conflict observed after accreditation and before the seal denies it', () => {
