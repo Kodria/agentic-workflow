@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import { spawnSync } from 'child_process';
 import { makeRepo, type TestRepo } from '../../core/changes/helpers';
+import { symlinkTest } from '../../helpers/platform';
 
 describe('sensor hook install/uninstall', () => {
     let tmpDir: string;
@@ -102,6 +103,18 @@ describe('sensor hook install/uninstall', () => {
         settingsWith([legacy]);
         expect(migrateSensorHook(settingsPath).status).toBe('migrated');
         expect(postToolUse()[0].hooks[0].command).toBe('awm sensors hook-fast');
+    });
+
+    symlinkTest('synchronising follows a symlinked settings file and keeps the link', () => {
+        settingsWith([legacy]);
+        const managed = path.join(path.dirname(settingsPath), 'dotfiles-settings.json');
+        fs.renameSync(settingsPath, managed);
+        fs.symlinkSync(managed, settingsPath, 'file');
+
+        expect(load().migrateSensorHook(settingsPath).status).toBe('migrated');
+
+        expect(fs.lstatSync(settingsPath).isSymbolicLink()).toBe(true);
+        expect(JSON.parse(fs.readFileSync(managed, 'utf-8')).hooks.PostToolUse[0].hooks[0].command).toBe('awm sensors hook-fast');
     });
 
     it.each([['awm sensors run --fast'], ['awm sensors hook-fast']])('uninstall removes %s and keeps the foreign hooks beside it', (command) => {

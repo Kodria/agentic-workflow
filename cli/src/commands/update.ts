@@ -253,8 +253,8 @@ export async function runUpdateCore(
         try {
             if (d.migrateSensorHook().status === 'migrated') console.log(pc.green('  ✓ Updated the sensor hook to `awm sensors hook-fast`'));
         } catch (e) {
-            console.error(pc.red(`Sensor hook update failed: ${(e as Error).message}`));
-            return { code: 1, selectedAgents, registries };
+            // Never in the way of the self-update: the historical command keeps working until migrated.
+            console.warn(pc.yellow(`  ⚠  Sensor hook not updated: ${(e as Error).message}`));
         }
     }
 

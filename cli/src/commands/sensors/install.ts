@@ -95,8 +95,10 @@ export function installSensorHook(settingsPath: string = defaultSettingsPath()):
 }
 
 /** For synchronisation: brings an installed entry up to date and installs nothing where there is none. */
-export function migrateSensorHook(settingsPath: string = defaultSettingsPath()): { status: 'migrated' | 'not-needed'; backupPath?: string } {
-    if (!fs.existsSync(settingsPath)) return { status: 'not-needed' };
+export function migrateSensorHook(configured: string = defaultSettingsPath()): { status: 'migrated' | 'not-needed'; backupPath?: string } {
+    if (!fs.existsSync(configured)) return { status: 'not-needed' };
+    // A dotfile-managed settings.json is a link: write its target, as hook resync does, and keep the link.
+    const settingsPath = fs.realpathSync(configured);
     const settings = readSettings(settingsPath);
     const replaced = migrated(settings?.hooks?.[POST_TOOL_USE_EVENT] ?? []);
     if (!replaced) return { status: 'not-needed' };

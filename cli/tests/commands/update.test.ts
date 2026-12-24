@@ -126,6 +126,20 @@ describe('awm update — honest outcome', () => {
         expect(JSON.parse(fs.readFileSync(settings, 'utf8')).hooks.PostToolUse[0].hooks[0].command).toBe('awm sensors hook-fast');
     });
 
+    it.each([
+        ['malformed settings', () => { throw new Error('settings.json is not valid JSON'); }],
+        ['an unwritable settings file', () => { throw new Error('EACCES'); }],
+    ])('warns and still offers the self-update on %s', async (_name, migrateSensorHook) => {
+        const { runUpdateCore } = require('../../src/commands/update');
+        const offerSelfUpdate = jest.fn(async () => {});
+
+        const result = await runUpdateCore({}, deps({ migrateSensorHook, offerSelfUpdate }));
+
+        expect(result.code).toBe(0);
+        expect(offerSelfUpdate).toHaveBeenCalledTimes(1);
+        expect(warnSpy.mock.calls.flat().join('\n')).toMatch(/Sensor hook not updated/);
+    });
+
     it('con registries sincronizados sí declara éxito, y dice cuántos', async () => {
         const { runUpdateCore, updateOutro } = require('../../src/commands/update');
         const result = await runUpdateCore({}, deps({
