@@ -139,19 +139,18 @@ function checkRequest(request: CapsuleRequest): CapsuleRole {
     return role;
 }
 
-interface Run extends Bound { emitterOrRoot: boolean; }
-
-function runAt(cwd: string, runId: string): Run {
+/** Las raíces del run, solo desde su checkout ligado o desde el emisor. */
+function runAt(cwd: string, runId: string): Bound {
     const bound = boundRun(cwd, runId);
     const checkout = checkoutAt(cwd);
     const emitterOrRoot = lockedRun(checkout, runId, ({ owner }) => samePlace(checkout.root, owner.root) || samePlace(checkout.root, owner.emitter));
     if (!emitterOrRoot) throw new AuditError('wrong-root', 'this checkout is neither the emitter nor the bound root of the run');
-    return { ...bound, emitterOrRoot };
+    return bound;
 }
 
 interface VerifiedPlan { path: string; text: string; manifest: SupportedPlanManifest; planDigest: string; executionDigest: string; }
 
-function verifiedPlan(run: Run, runId: string, declared: string | undefined): VerifiedPlan {
+function verifiedPlan(run: Bound, runId: string, declared: string | undefined): VerifiedPlan {
     const planned = declared ?? [...readRun(run.root, runId).events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
     if (planned === undefined) throw usage('--plan is required: the run has no bound plan');
     const report: PlanValidationReport = validatePlanFile(line(planned, '--plan'), run.root);
@@ -174,7 +173,7 @@ const subsection = (section: string, name: string): string =>
     new RegExp(`^#### ${name}[ \\t]*\\n([\\s\\S]*?)(?=\\n#### |$(?![\\s\\S]))`, 'm').exec(section)?.[1].trim() ?? '';
 
 /** Las filas y viñetas que declaran cada requisito, tal cual, en las fuentes del alcance y sus secciones del plan. */
-function clausesOf(run: Run, plan: VerifiedPlan, ids: readonly string[], sources: readonly PlanSource[], slices: readonly PlanSlice[]): { lines: string[]; unresolved: boolean } {
+function clausesOf(run: Bound, plan: VerifiedPlan, ids: readonly string[], sources: readonly PlanSource[], slices: readonly PlanSlice[]): { lines: string[]; unresolved: boolean } {
     const documents: Array<{ name: string; rows: string[] }> = [...new Set(sources.map((source) => source.path))]
         .filter((file) => file !== plan.path)
         .map((file) => ({ name: file, rows: (readText(path.join(run.root, file)) ?? '').split(/\r?\n/) }));
@@ -199,7 +198,7 @@ interface Resolved { entry: RetrievalEntry; line: string | null; requirement: st
 
 /** Resuelve un ID o ruta pedida, con los mismos permisos del rol que la entrega inicial. */
 function retrieve(ref: string, context: {
-    run: Run; plan: VerifiedPlan; role: CapsuleRole; requirements: readonly string[]; cards: readonly string[];
+    run: Bound; plan: VerifiedPlan; role: CapsuleRole; requirements: readonly string[]; cards: readonly string[];
 }): Resolved {
     const { run, plan, role } = context;
     const allow = ALLOW[role];
@@ -235,7 +234,7 @@ function retrieve(ref: string, context: {
 }
 
 /** La reserva a la que acompaña la cápsula: mismo rol, alcance y candidato. */
-function dispatchFor(run: Run, runId: string, request: CapsuleRequest, role: CapsuleRole, scope: string, candidate: string): DispatchRecord | null {
+function dispatchFor(run: Bound, runId: string, request: CapsuleRequest, role: CapsuleRole, scope: string, candidate: string): DispatchRecord | null {
     if (request.dispatch === undefined) return null;
     const record = readDispatch(run.root, runId, request.dispatch);
     if (!record) throw usage('--dispatch is not a reservation of this run');
@@ -246,7 +245,7 @@ function dispatchFor(run: Run, runId: string, request: CapsuleRequest, role: Cap
 }
 
 /** La revisión nativa cuyos hallazgos se corrigieron, y que este rol puede conocer. */
-function repairedReview(run: Run, runId: string, request: CapsuleRequest, role: CapsuleRole, scope: string): DispatchRecord | null {
+function repairedReview(run: Bound, runId: string, request: CapsuleRequest, role: CapsuleRole, scope: string): DispatchRecord | null {
     if (request.repairs === undefined) return null;
     const record = readDispatch(run.root, runId, request.repairs);
     if (!record || record.kind !== 'review') throw usage('--repairs is not a review of this run');
@@ -259,7 +258,7 @@ function repairedReview(run: Run, runId: string, request: CapsuleRequest, role: 
 }
 
 /** Las revisiones del run: las peticiones de contexto observadas y los dictámenes que ya no sirven. */
-function reviewsOf(run: Run, runId: string): DispatchRecord[] {
+function reviewsOf(run: Bound, runId: string): DispatchRecord[] {
     const checkout = checkoutAt(run.root);
     return lockedRun(checkout, runId, () => {
         const directory = recordDir(checkout, runId, false);
