@@ -327,13 +327,13 @@ function treeState(cwd: string, untracked: boolean): GitState {
 
 const HIDDEN_REASON = 'files Git was told not to check differ from HEAD or are missing (assume-unchanged, skip-worktree or a sparse checkout)';
 
-/** A clean tree says nothing about the files its index flags hide: those are compared byte by byte. */
-function hidesChanges(root: string, commit: string): boolean {
+/** Why the disk cannot be taken for the commit, or `null`. A clean tree says nothing about the files its index flags hide. */
+function hiddenChanges(root: string, commit: string): string | null {
     try {
         const found = diskDivergence(root, commit, { flaggedOnly: true });
-        return found.changed.length > 0 || found.absent.length > 0;
-    } catch {
-        return true;
+        return found.changed.length > 0 || found.absent.length > 0 ? HIDDEN_REASON : null;
+    } catch (error) {
+        return `could not compare the disk with HEAD: ${esc(error instanceof Error ? error.message : String(error))}`;
     }
 }
 
@@ -345,7 +345,8 @@ export function captureReceiptPrecondition(cwd: string): Precondition {
     if (state.kind === 'failed') return { eligible: false, reason: REASON_GIT_FAILED };
     if (state.dirty) return { eligible: false, reason: 'working tree has uncommitted changes (commit them first)' };
     if (!isCommitId(state.commit)) return { eligible: false, reason: 'HEAD is not a full commit id' };
-    if (hidesChanges(state.root, state.commit)) return { eligible: false, reason: HIDDEN_REASON };
+    const hidden = hiddenChanges(state.root, state.commit);
+    if (hidden !== null) return { eligible: false, reason: hidden };
     return { eligible: true, root: state.root, commit: state.commit };
 }
 
@@ -358,7 +359,8 @@ export function finalizeReceipt(pre: Precondition, output: Pick<RunOutput, 'over
         if (after.kind === 'failed') return `no sensor receipt written: ${REASON_GIT_FAILED}\n`;
         if (after.kind === 'not-repo') return `no sensor receipt written: ${REASON_NOT_REPO}\n`;
         if (after.commit !== pre.commit || after.dirty) return 'no sensor receipt written: HEAD or tracked files changed during the run\n';
-        if (hidesChanges(pre.root, pre.commit)) return `no sensor receipt written: ${HIDDEN_REASON}\n`;
+        const hidden = hiddenChanges(pre.root, pre.commit);
+        if (hidden !== null) return `no sensor receipt written: ${hidden}\n`;
         writeReceipt(pre.root, buildReceipt({ commit: pre.commit, ranAt: (deps.now ?? (() => new Date()))().toISOString(), cliVersion: (deps.version ?? cliVersion)(), output }));
         return '';
     } catch (error) {

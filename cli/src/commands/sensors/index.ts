@@ -74,8 +74,10 @@ export function registerSensorsCommand(program: Command): void {
             const pre = isFullSelection(opts) ? captureReceiptPrecondition(findManifestDir(process.cwd()) ?? process.cwd()) : null;
             // Whether the sensors are about to see the commit itself; what `git status` hides unbinds the receipt.
             let faithful = false;
+            let unbound = 'the disk differed from HEAD before the run';
             try { faithful = pre?.eligible === true && canBindReceipt(pre.root, pre.commit); }
-            catch { /* unknown is not faithful: the receipt stays unbound */ }
+            // Unknown is not faithful: the receipt stays unbound, and the reason is the real one.
+            catch (error) { unbound = `could not compare the disk with HEAD: ${(error as Error).message}`; }
             const output = await runSensors({
                 fast: opts.fast, slow: opts.slow, all: opts.all, slice: opts.slice,
                 changed: opts.changed, base: opts.base,
@@ -92,7 +94,7 @@ export function registerSensorsCommand(program: Command): void {
                 else if (pre.eligible) {
                     try {
                         if (faithful) bindReceiptToRun(pre.root, pre.commit);
-                        else if (boundRunsAt(pre.root).length > 0) throw new Error('the disk differed from HEAD before the run');
+                        else if (boundRunsAt(pre.root).length > 0) throw new Error(unbound);
                     } catch (error) { process.stderr.write(`awm: receipt not bound to the run: ${(error as Error).message}\n`); }
                 }
             }

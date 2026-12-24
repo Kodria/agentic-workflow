@@ -10,7 +10,8 @@ import os from 'os';
 import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
 import { Command } from 'commander';
-import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, type TestRepo } from './helpers';
+import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, spyOnGit, type TestRepo } from './helpers';
+import { diskDivergence } from '../../../src/core/changes/disk';
 import { buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
@@ -161,6 +162,31 @@ describe('receipt', () => {
         } finally {
             fs.rmSync(other, { recursive: true, force: true });
         }
+    });
+    test('a checkout with no index flag is not listed tree by tree', () => {
+        const spy = spyOnGit();
+        try {
+            expect(captureReceiptPrecondition(root).eligible).toBe(true);
+            expect(spy.calls.filter((args) => args.includes('ls-tree'))).toEqual([]);
+        } finally { spy.restore(); }
+    });
+    test('a tree whose listing exceeds 16 MiB is still compared', () => {
+        const blob = g('rev-parse', 'HEAD:a.txt');
+        const entries = Array.from({ length: 80_000 }, (_unused, index) => `100644 ${blob}\td/${'x'.repeat(200)}${index}\n`).join('');
+        repo.gitInput(entries, 'update-index', '--add', '--index-info');
+        g('commit', '-q', '-m', 'chore: many');
+        g('update-index', '--skip-worktree', 'a.txt');
+
+        expect(diskDivergence(root, g('rev-parse', 'HEAD'), { flaggedOnly: true })).toEqual({ changed: [], absent: [] });
+    });
+    test('a listing Git cannot give is named as such, not as a hidden change', () => {
+        g('update-index', '--skip-worktree', 'a.txt');
+        const spy = spyOnGit((args) => { if (args.includes('ls-tree')) throw Object.assign(new Error('spawn'), { code: 'ENOBUFS' }); });
+        try {
+            const pre = captureReceiptPrecondition(root);
+            expect(pre).toMatchObject({ eligible: false, reason: expect.stringContaining('could not compare the disk with HEAD') });
+            expect(pre).toMatchObject({ reason: expect.stringContaining('ENOBUFS') });
+        } finally { spy.restore(); }
     });
     test('an index flag over a file that still holds the commit does not withhold the receipt', () => {
         g('update-index', '--skip-worktree', 'a.txt');

@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { toLf } from '../audit/store';
 import { runGit, runGitBytes } from './git';
+import { execGit } from './git-env';
 import { RUNTIME_STATE_EXCLUDES } from './worktree';
 
 export interface Entry { mode: string; oid: string; stage: string; }
@@ -17,10 +18,18 @@ export const plainGit = (args: string[]): string[] => ['--no-replace-objects', '
 
 export const isRuntimeState = (file: string): boolean => RUNTIME_STATE_EXCLUDES.some((excluded) => file === excluded || file.startsWith(`${excluded}/`));
 
+/** Un listado del checkout entero crece con el repositorio: un árbol de cientos de miles de entradas pasa de 16 MiB. */
+export const MAX_LISTING = 256 * 1024 * 1024;
+
 export function listed(root: string, args: string[]): string[] {
-    const out = runGit(root, plainGit(args));
-    // No saber qué hay no es que no haya nada.
-    if (out === null) throw new Error('git could not list the checkout');
+    let out: string;
+    try {
+        out = execGit(root, plainGit(args), { maxBuffer: MAX_LISTING });
+    } catch (error) {
+        // No saber qué hay no es que no haya nada. El código del fallo no cita rutas.
+        const { code, status } = error as { code?: string; status?: number };
+        throw new Error(`git ${args[0]} failed (${code ?? `exit ${status}`})`);
+    }
     return out.split('\0').filter(Boolean);
 }
 
@@ -98,12 +107,15 @@ export interface Divergence { changed: string[]; absent: string[]; }
  * que el índice marca para que Git no las mire.
  */
 export function diskDivergence(root: string, commit: string, options: { flaggedOnly?: boolean; skip?: readonly string[] } = {}): Divergence {
-    const tree = treeEntries(root, commit);
-    const files = options.flaggedOnly === true
-        // `ls-files -v`: minúscula es assume-unchanged; `S`, skip-worktree.
+    // `ls-files -v`: minúscula es assume-unchanged; `S`, skip-worktree.
+    const flagged = options.flaggedOnly === true
         ? listed(root, ['ls-files', '-v', '-z', '--full-name']).filter((line) => /^(?:[a-z]|S) /.test(line)).map((line) => line.slice(2))
-        : [...tree.keys()];
+        : null;
     const found: Divergence = { changed: [], absent: [] };
+    // Sin ninguna marca no hay nada oculto: el árbol no se lee.
+    if (flagged !== null && flagged.length === 0) return found;
+    const tree = treeEntries(root, commit);
+    const files = flagged ?? [...tree.keys()];
     for (const file of files) {
         const entry = tree.get(file);
         if (entry === undefined || isRuntimeState(file) || options.skip?.includes(file)) continue;
