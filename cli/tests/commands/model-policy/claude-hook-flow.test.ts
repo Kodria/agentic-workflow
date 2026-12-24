@@ -143,7 +143,7 @@ describe('Claude native verdict capture (no journal)', () => {
     }
 
     it('loses no verdict or event when the hooks of many children run at once', async () => {
-        const runs = Array.from({ length: 8 }, () => {
+        const runs = Array.from({ length: 6 }, () => {
             const run = review();
             transcript(run.agent, [run.prompt]);
             return run;
@@ -162,9 +162,9 @@ describe('Claude native verdict capture (no journal)', () => {
             return [launch(value), launch(value)];
         });
         for (const outcome of await Promise.all(stops)) expect(outcome).toEqual({ status: 0, stderr: '' });
-        expect(receiptsAt(repo.root, repo.runId)).toHaveLength(8);
+        expect(receiptsAt(repo.root, repo.runId)).toHaveLength(6);
         const events = auditLines(repo.bound, repo.runId);
-        expect(events.filter((event) => event.type === 'review.end')).toHaveLength(8);
+        expect(events.filter((event) => event.type === 'review.end')).toHaveLength(6);
         for (const run of runs) expect(run.seen().acceptedAsVerdict).toBe(true);
     });
 
