@@ -83,6 +83,12 @@ Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs 
 - S9 asume también `commands/sensors/run.ts` y `commands/preflight/checks.ts`: tras el sello, ninguna entrada de AWM lanza sensores, incluidas `sensors run`, `--all` y `preflight --verify-sensors`. Su escritor de estado sigue el formato que lee `core/evidence/phase-state.ts`.
 - S11 debe cerrar la corrida con `closeRun`: hasta entonces los últimos hechos de solicitudes quedan solo en el directorio Git común.
 
+**Precisiones tras la revisión de S9.** Pendientes de auditoría.
+
+- El sello exige dictámenes vigentes de QA reservados con los roles `fidelity` y `quality-lens` o `security`. R3 debe reservar con esos nombres.
+- Diseño §6.3: `cycle seal` escribe además `L/worktree.json`.
+- Aplazado, falla cerrado: en checkouts parciales o con archivos `skip-worktree` distintos, `sensors run` no emite recibo. Requiere aceptación del propietario.
+
 ## Mapa de ejecución
 
 | Slice | Resultado | Contexto | IDs de la base v1.10 |

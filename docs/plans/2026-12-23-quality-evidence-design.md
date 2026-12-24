@@ -270,6 +270,7 @@ Lista cerrada. La raíz local L es `.awm/evidence/cycles/<runId>`. Las rutas adm
 | Dueño / operación | Ruta exacta o selector cerrado | Verbo y límite |
 |---|---|---|
 | CLI de QA | `L/approval.json` y `L/state.json` | `cycle seal` escribe sello y estado de forma recuperable. Tras el sello la aprobación es inmutable. |
+| CLI de QA | `L/worktree.json` (precisión 24-12-2026) | `cycle seal` guarda el manifiesto del árbol sellado; su digest queda en `approval.json`. La entrega compara el disco con él o con los blobs de Q, sin depender de ajustes de Git. Un checkout que difiere de sus blobs por algo distinto de CRLF o Git LFS no puede sellar. |
 | CLI de QA | Plan activo vinculado | `cycle seal` inserta solo `awm-qa-complete` tras persistir aprobación. Sin plan aplicable no escribe marcador. |
 | CLI documental a propuesta del rol | Cada ruta exacta de `workflow.json → docs[]` | `cycle apply --phase docs` aplica el parche propuesto. Solo guías permitidas, sin borrar ni mover. |
 | CLI documental | Plan activo vinculado | `cycle finish --phase docs` inserta únicamente `awm-docs-complete` si corresponde. |
