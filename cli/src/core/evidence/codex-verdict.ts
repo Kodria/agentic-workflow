@@ -1,0 +1,44 @@
+// cli/src/core/evidence/codex-verdict.ts
+//
+// Adaptador de Codex (diseño §3.2). Su `SubagentStop` no trae el encargo que liga al
+// hijo con la reserva, así que la única vía es releer por App Server el hilo del
+// controlador y el del hijo cuando se recoge la revisión. No depende de la política
+// de modelos y no inicia hilos ni turnos.
+import { sha256 } from '../audit/schema';
+import { queryCodexDispatchReturn, type CodexCatalogQuery, type CodexDispatchReturn } from '../model-policy/native-codex';
+import { childIdentity, consumeVerdict, readDispatch, reservedIn, settleReturn, type DispatchRecord, type VerdictView } from './dispatch-store';
+import { assessReturn, messageDigest } from './native-verdict';
+
+export const CODEX_APP_SERVER: CodexCatalogQuery = { command: 'codex', args: ['app-server', '--stdio'], timeoutMs: 30000 };
+
+function observed(record: DispatchRecord, parentThreadId: string, found: Extract<CodexDispatchReturn, { childThreadId: string }>) {
+    const returned = found.text === null ? null : assessReturn(found.text);
+    return {
+        provider: 'codex' as const, sessionId: parentThreadId, dispatchId: record.dispatchId,
+        identity: childIdentity('codex', parentThreadId, found.childThreadId),
+        physical: found.turnId === null ? null : `turn:${sha256(`${found.childThreadId}\0${found.turnId}`)}`,
+        source: 'codex-thread-read' as const, returned, fingerprint: found.text === null ? null : messageDigest(found.text),
+        conflict: false, interrupted: found.status === 'interrupted',
+    };
+}
+
+/**
+ * Recoge el retorno de un encargo de Codex y devuelve lo que el controlador acredita.
+ * Sin relación única, o con el turno en curso, no escribe: se puede volver a recoger.
+ */
+export async function collectCodexVerdict(cwd: string, runId: string, dispatchId: string, parentThreadId: string,
+    server: CodexCatalogQuery = CODEX_APP_SERVER): Promise<VerdictView> {
+    const record = readDispatch(cwd, runId, dispatchId);
+    const open = record?.provider === 'codex' && (record.state === 'reserved' || record.state === 'pending');
+    if (!record || !open) return consumeVerdict(cwd, runId, dispatchId);
+    // El hilo declarado tiene que ser la sesión reservada antes de preguntar por él.
+    if (!reservedIn(record, parentThreadId)) {
+        return { ...consumeVerdict(cwd, runId, dispatchId), acceptedAsVerdict: false, reason: 'foreign-session' };
+    }
+    const found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId });
+    // El implementador queda identificado en cuanto el padre lo liga; no tiene dictamen que esperar.
+    if ('childThreadId' in found && (found.status !== 'pending' || record.kind === 'implementation')) {
+        settleReturn(cwd, runId, observed(record, parentThreadId, found));
+    }
+    return consumeVerdict(cwd, runId, dispatchId);
+}

@@ -86,6 +86,9 @@ export interface VerdictView {
 }
 
 const sessionRef = (provider: SessionProvider, sessionId: string): string => sha256(`${provider}\0${sessionId}`);
+
+/** Whether `sessionId` is the host session the dispatch was reserved in. */
+export const reservedIn = (record: DispatchRecord, sessionId: string): boolean => record.session === sessionRef(record.provider, sessionId);
 /** Identidad de la sesión principal cuando ella misma implementó. */
 const parentIdentity = (session: string): string => `parent:${session}`;
 export const childIdentity = (provider: SessionProvider, ...parts: string[]): string => `child:${sha256([provider, ...parts].join('\0'))}`;

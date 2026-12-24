@@ -1,6 +1,9 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { collectCodexVerdict } from '../../../src/core/evidence/codex-verdict';
+import { readRun } from '../../../src/core/audit/read';
+import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, verdictOf, writtenState, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
 import { normalizeCodexChildThreadObservation, normalizeCodexModelCatalog, normalizeCodexRolloutSelection, queryCodexChildThreadObservation, queryCodexModelCatalog } from '../../../src/core/model-policy/native-codex';
 
 describe('Codex native model discovery', () => {
@@ -132,5 +135,150 @@ input.on('line', line => {
             const result = await queryCodexChildThreadObservation({ command: process.execPath, args: ['-e', server], timeoutMs: 5000, parentThreadId: 'parent-1', childThreadId: 'child-1', codexHome: home });
             expect(result).toMatchObject({ acceptedSelectionVerified: true, childRuntimeVersion: '0.156.1', configuredSelection: { selector: { id: 'gpt-6-luna' }, effort: { value: 'high' } }, actualModelVerified: false });
         } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    });
+});
+
+describe('Codex verdict collection from App Server threads (design 3.2)', () => {
+    const PARENT = 'thread-controller-1';
+    let repo: NativeRepo;
+    beforeEach(() => { repo = makeNativeRepo(); });
+    afterEach(() => repo.cleanup());
+
+    const userItem = (text: string) => ({ type: 'userMessage', id: 'u', content: [{ type: 'text', text }] });
+    const agentItem = (text: string, phase: string | null = 'final_answer') => ({ type: 'agentMessage', id: 'a', text, phase });
+    const turn = (id: string, items: unknown[], status = 'completed') => ({ id, status, itemsView: 'full', items });
+    const spawned = (header: string, receivers: string[], extra: Record<string, unknown> = {}) => ({
+        type: 'collabAgentToolCall', id: 'c', tool: 'spawnAgent', status: 'completed', senderThreadId: PARENT, receiverThreadIds: receivers, prompt: `${header}\nReview the slice.`, ...extra,
+    });
+    const thread = (id: string, parentThreadId: string | null, turns: unknown[]) => ({ thread: { id, parentThreadId, turns } });
+    const parentWith = (...items: unknown[]) => thread(PARENT, null, [turn('p1', items, 'inProgress')]);
+    const childWith = (reserved: Reserved, items: unknown[] = [agentItem(block(reserved.dispatchId))], status = 'completed', id = 'child-1') =>
+        thread(id, PARENT, [turn('t1', [userItem(`${reserved.header}\nReview.`), ...items], status)]);
+
+    /** A fake app-server that only answers initialize and thread/read. */
+    const serverScript = (threads: Record<string, unknown>) => `
+const threads = ${JSON.stringify(threads)};
+require('readline').createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  const reply = body => process.stdout.write(JSON.stringify({ id: request.id, ...body }) + '\\n');
+  if (request.method === 'initialize') return reply({ result: { userAgent: 'fake' } });
+  if (request.method === 'initialized') return;
+  if (request.method !== 'thread/read' || request.params.includeTurns !== true) process.exit(14);
+  const found = threads[request.params.threadId];
+  reply(found ? { result: found } : { error: { code: -1, message: 'unknown thread' } });
+});`;
+    const fake = (threads: Record<string, unknown>) => ({ command: process.execPath, args: ['-e', serverScript(threads)], timeoutMs: 10000 });
+
+    const review = (implementer = 'parent') => reserve(repo.root, repo.runId, 'codex', PARENT, reviewArgs(implementer));
+    const collect = (reserved: Reserved, parent: unknown, child?: unknown, parentThreadId = PARENT) =>
+        collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, parentThreadId,
+            fake({ [PARENT]: parent, ...(child ? { [(child as { thread: { id: string } }).thread.id]: child, 'child-1': child } : {}) }));
+
+    it('accredits the completed reserved turn and leaves the backend model unknown', async () => {
+        const reserved = review();
+        const view = await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), childWith(reserved));
+        expect(view).toMatchObject({ status: 'accredited', acceptedAsVerdict: true, result: 'clean', findingCount: 0, assurance: 'local-bound' });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([`${reserved.dispatchId}.json`]);
+        const ended = readRun(repo.root, repo.runId).events.filter((event) => event.type === 'review.end');
+        expect(ended).toHaveLength(1);
+        expect(ended[0].data).not.toHaveProperty('observedModel');
+        expect(verdictOf(repo.root, repo.runId, reserved.dispatchId).acceptedAsVerdict).toBe(true);
+    });
+
+    it('takes only the reserved turn of a child with two turns and different results', async () => {
+        const reserved = review();
+        const child = thread('child-1', PARENT, [
+            turn('t1', [userItem(`${reserved.header}\nReview.`), agentItem(block(reserved.dispatchId, 'changes-requested', ['F1']))]),
+            turn('t2', [userItem('Unrelated follow-up.'), agentItem(block(reserved.dispatchId))]),
+        ]);
+        expect(await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), child))
+            .toMatchObject({ status: 'accredited', result: 'changes-requested', findingIds: ['F1'] });
+    });
+
+    it('accredits nothing without the exact parent, child and turn', async () => {
+        const attempt = async (parent: (reserved: Reserved) => unknown, child?: (reserved: Reserved) => unknown, parentThreadId = PARENT) => {
+            const reserved = review();
+            const view = await collect(reserved, parent(reserved), child ? child(reserved) : childWith(reserved), parentThreadId);
+            return view.acceptedAsVerdict;
+        };
+        const linked = (reserved: Reserved) => parentWith(spawned(reserved.header, ['child-1']));
+        const results = [
+            await attempt(() => parentWith()),
+            await attempt((r) => parentWith(spawned(r.header, ['child-1'], { status: 'failed' }))),
+            await attempt((r) => parentWith(spawned(r.header, ['child-1'], { senderThreadId: 'thread-other' }))),
+            await attempt((r) => parentWith(spawned(r.header, ['child-1', 'child-2']))),
+            await attempt((r) => parentWith(spawned(r.header, ['child-1']), spawned(r.header, ['child-2']))),
+            await attempt((r) => parentWith(spawned('Please review this slice', ['child-1']), { ...agentItem(r.header) })),
+            await attempt(linked, (r) => ({ thread: { ...childWith(r).thread, parentThreadId: 'thread-other' } })),
+            await attempt(linked, (r) => ({ thread: { ...childWith(r).thread, id: 'child-9' } })),
+            await attempt(linked, (r) => thread('child-1', PARENT, [turn('t1', [userItem('AWM-DISPATCH/1 0b8f6f55-6a43-4f7a-9f55-1c6a0f9a2a11'), agentItem(block(r.dispatchId))])])),
+            await attempt(linked, (r) => thread('child-1', PARENT, [...childWith(r).thread.turns, turn('t2', [userItem(r.header), agentItem(block(r.dispatchId))])])),
+            await attempt(linked, (r) => thread('child-1', PARENT, [{ ...(childWith(r).thread.turns[0] as object), itemsView: 'summary' }])),
+            await attempt(linked, undefined, 'thread-other'),
+        ];
+        expect(results).toEqual(results.map(() => false));
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        // Control: the same setup without any alteration does accredit.
+        expect(await attempt(linked)).toBe(true);
+    });
+
+    it('does not accredit partial or interrupted output, and reads again once the turn completes', async () => {
+        // One child per dispatch: a child already correlated cannot stand for another one.
+        const attempt = async (id: string, reserved: Reserved, items: unknown[], status = 'completed') =>
+            collect(reserved, parentWith(spawned(reserved.header, [id])), childWith(reserved, items, status, id));
+        const partial = review();
+        expect(await attempt('child-a', partial, [agentItem(block(partial.dispatchId), 'partial_answer')])).toMatchObject({ status: 'presence-only', acceptedAsVerdict: false });
+        const commentary = review();
+        expect(await attempt('child-b', commentary, [agentItem(block(commentary.dispatchId), 'commentary')])).toMatchObject({ status: 'presence-only', acceptedAsVerdict: false });
+        const stopped = review();
+        expect(await attempt('child-c', stopped, [agentItem(block(stopped.dispatchId))], 'interrupted')).toMatchObject({ status: 'interrupted', acceptedAsVerdict: false });
+        const slow = review();
+        expect(await attempt('child-d', slow, [agentItem('working', 'commentary')], 'inProgress')).toMatchObject({ status: 'reserved', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        expect(await attempt('child-d', slow, [agentItem(block(slow.dispatchId))])).toMatchObject({ status: 'accredited', acceptedAsVerdict: true });
+    });
+
+    it('registers a delegated implementer and refuses it as its own reviewer', async () => {
+        const implementation = reserve(repo.root, repo.runId, 'codex', PARENT, implementationArgs);
+        expect(await collect(implementation, parentWith(spawned(implementation.header, ['child-1'])), childWith(implementation, [agentItem('status: DONE')])))
+            .toMatchObject({ status: 'implementer-registered', acceptedAsVerdict: false });
+        const reserved = review(implementation.dispatchId);
+        const own = thread('child-1', PARENT, [turn('t2', [userItem(reserved.header), agentItem(block(reserved.dispatchId))])]);
+        expect(await collect(reserved, parentWith(spawned(reserved.header, ['child-1'], { tool: 'sendInput' })), own)).toMatchObject({ acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
+    it('a stop hook message without the parent-child link leaves no receipt', () => {
+        const reserved = review();
+        for (const event of ['start', 'stop']) {
+            const result = runCli(['model-policy', 'hook-event', '--event', event, '--cwd', repo.root], repo.root, JSON.stringify({
+                hook_event_name: event === 'start' ? 'SubagentStart' : 'SubagentStop', session_id: PARENT, agent_id: 'child-1', agent_type: 'general-purpose',
+                last_assistant_message: block(reserved.dispatchId),
+            }));
+            expect(result.status).toBe(0);
+        }
+        expect(verdictOf(repo.root, repo.runId, reserved.dispatchId)).toMatchObject({ status: 'reserved', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
+    it('keeps the role text and the thread ids out of everything it writes', async () => {
+        const reserved = review();
+        await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), childWith(reserved, [agentItem(`PRIVATE-REVIEW-TEXT\n${block(reserved.dispatchId)}`)]));
+        const written = writtenState(repo.root, repo.bound);
+        for (const secret of ['PRIVATE-REVIEW-TEXT', 'child-1', PARENT, 'Review the slice']) expect(written).not.toContain(secret);
+    });
+
+    // A POSIX executable on PATH stands in for `codex`; the collection itself is covered above on every platform.
+    (process.platform === 'win32' ? it.skip : it)('awm cycle verdict collects a pending codex dispatch through `codex app-server`', () => {
+        const reserved = review();
+        const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-fake-codex-'));
+        try {
+            const threads = { [PARENT]: parentWith(spawned(reserved.header, ['child-1'])), 'child-1': childWith(reserved) };
+            fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node\nif (process.argv[2] !== 'app-server') process.exit(15);${serverScript(threads)}`, { mode: 0o755 });
+            const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+            expect(verdictOf(repo.root, repo.runId, reserved.dispatchId, [], env)).toMatchObject({ status: 'reserved' });
+            expect(verdictOf(repo.root, repo.runId, reserved.dispatchId, ['--parent-thread', 'thread-other'], env)).toMatchObject({ acceptedAsVerdict: false });
+            expect(verdictOf(repo.root, repo.runId, reserved.dispatchId, ['--parent-thread', PARENT], env)).toMatchObject({ status: 'accredited', acceptedAsVerdict: true });
+        } finally { fs.rmSync(bin, { recursive: true, force: true }); }
     });
 });

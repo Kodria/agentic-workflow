@@ -13,6 +13,7 @@ import { bindSession } from '../../core/audit/sessions';
 import { AuditError, MAX_EVENT_BYTES, isRunId, sha256, type SessionProvider } from '../../core/audit/schema';
 import { consumeVerdict, reserveDispatch, type DispatchKind } from '../../core/evidence/dispatch-store';
 import { refreshPendingCursor } from '../../core/evidence/cursor-verdict';
+import { collectCodexVerdict } from '../../core/evidence/codex-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
@@ -168,9 +169,12 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .description('read what the controller accredited for one dispatch')
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--dispatch <id>', 'dispatch id returned by reserve')
-        .action((options: { run?: string; dispatch?: string }) => guarded('verdict', () => {
+        .option('--parent-thread <id>', 'codex: controller thread of the reservation, to collect from the app-server')
+        .action((options: { run?: string; dispatch?: string; parentThread?: string }) => guarded('verdict', async () => {
             const id = runId(options.run);
             const dispatch = required(options.dispatch, '--dispatch');
+            const parent = optional(options.parentThread, '--parent-thread');
+            if (parent !== undefined) return emit(await collectCodexVerdict(process.cwd(), id, dispatch, parent));
             refreshPendingCursor(process.cwd(), id, dispatch);
             emit(consumeVerdict(process.cwd(), id, dispatch));
         }));
