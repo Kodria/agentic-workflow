@@ -543,6 +543,32 @@ describe('runSensors scoped vs full cache isolation (RF-2.1, RF-2.2, RF-2.3, RF-
         });
     });
 
+    describe('a repository too large to list says why nothing is cached', () => {
+        /** Index entries without files, past the listing limit. */
+        const trackTooMany = () => {
+            const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: project, input: '', encoding: 'utf8' }).trim();
+            const lines = Array.from({ length: 140_000 }, (_, i) => `100644 ${blob}\tbulk/${String(i).padStart(120, '0')}\n`);
+            execFileSync('git', ['update-index', '--index-info'], { cwd: project, input: lines.join('') });
+        };
+        const slice = async () => byName(await load().runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true })).mutation;
+
+        it('before the run: no measurement, no cache, and the result says it', async () => {
+            trackTooMany();
+            const result = await slice();
+            expect(result.status).toBe('pass');
+            expect(result.measurement).toBeUndefined();
+            expect(result.cacheDiagnostic).toMatch(/16 MiB/);
+            expect(cacheFiles()).toEqual([]);
+        }, 60_000);
+
+        it('after the run: nothing is cached, and the result says it', async () => {
+            mockRunStructuredCommand.mockImplementation(async () => { trackTooMany(); return ok(); });
+            const result = await slice();
+            expect(result.cacheDiagnostic).toMatch(/16 MiB/);
+            expect(cacheFiles()).toEqual([]);
+        }, 60_000);
+    });
+
     describe('the full obligation accepts from the last slice only what ran in full (CAC-04)', () => {
         it('a complete command run by a slice answers the full gate; the reduced one does not', async () => {
             const { runSensors } = load();

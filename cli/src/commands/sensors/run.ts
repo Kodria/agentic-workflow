@@ -43,6 +43,9 @@ import {
     buildAlwaysMeasuredPaths,
     CACHE_DIGEST_BASELINE_REL,
     computeCacheInputDigest,
+    newScanMemo,
+    MAX_LISTING_BYTES,
+    type ScanMemo,
     joinRepoRel,
     toSafeRepoRel,
 } from './inputs-digest';
@@ -92,6 +95,9 @@ export type RunOptions = {
      */
     useCache?: boolean;
 };
+
+const LISTING_TOO_LARGE = `inputs not measured: git's file list exceeds ${MAX_LISTING_BYTES / (1024 * 1024)} MiB; `
+    + 'the result was not cached';
 
 type CachePlan = {
     gitRoot: string;
@@ -204,6 +210,10 @@ function buildCachePlan(args: {
     slicePaths?: string[];
     /** Deleted slice paths for RF-1.8 digest markers (never argv). */
     sliceDeletedPaths?: string[];
+    /** Shared by every plan: they are all built before the first sensor runs. */
+    scan: ScanMemo;
+    /** Sensors whose inputs could not be listed; their results say so. */
+    unlistable: Set<string>;
 }): CachePlan | null {
     const toolVersion = args.liveState?.toolVersion;
     const runtimeVersion = args.liveState?.runtimeVersion;
@@ -254,8 +264,12 @@ function buildCachePlan(args: {
         packageRoot: args.packageRoot,
         inputGlobs: args.inputGlobs,
         alwaysMeasuredRepoRels,
+        scan: args.scan,
     });
-    if (!digest.ok) return null;
+    if (!digest.ok) {
+        if (digest.reason === 'git-listing-too-large') args.unlistable.add(args.sensorId);
+        return null;
+    }
     const projectKey = `sha256:${crypto.createHash('sha256').update(`${args.manifestPath}\0${args.packageRoot}`).digest('hex')}`;
     // Baseline is excluded from the cache digest but required for validate (RF-2.12 / RF-4.5).
     // Derive from the already-safe packageRootRel — do NOT posixJoinRel an absolute path to a
@@ -369,6 +383,7 @@ async function runPreparedSlot(
         };
     }
     const raw = await executePrepared(executionForRun, projectCwd, { readOnly });
+    let cacheDiagnostic: string | undefined;
     // Scoped writes only for slice executions; full writes only for full (RF-2.2 / RF-2.6).
     // Top-level writeCache is already false for --changed.
     if (cacheEnabled && writeCache && cachePlan?.cacheable && !synthetic && canCacheRawResult(raw) && sameModeCache) {
@@ -378,6 +393,7 @@ async function runPreparedSlot(
             inputGlobs: cachePlan.inputGlobs,
             alwaysMeasuredRepoRels: cachePlan.alwaysMeasuredRepoRels,
         });
+        if (!after.ok && after.reason === 'git-listing-too-large') cacheDiagnostic = LISTING_TOO_LARGE;
         if (after.ok && after.digest === cachePlan.inputDigest && after.unobserved.length === 0 && (cachePlan.slicePathsUnchanged?.() ?? true)) {
             const state = gitState(cachePlan.gitRoot, true);
             const originCommit = state.kind === 'ok' ? state.commit : null;
@@ -398,9 +414,10 @@ async function runPreparedSlot(
             }
         }
     }
-    const withMeasurement: SensorResult = cachePlan
+    const measured: SensorResult = cachePlan
         ? { ...raw, measurement: measurementFromPlan(cachePlan) }
         : raw;
+    const withMeasurement: SensorResult = cacheDiagnostic ? { ...measured, cacheDiagnostic } : measured;
     return baseline ? applyBaseline(withMeasurement, baseline[execution.name]) : withMeasurement;
 }
 
@@ -579,6 +596,8 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
     const drift = parsed.kind === 'legacy' ? detectPackDrift(manifestDir, parsed.pack) : undefined;
     const requestedScope = opts.changed ? 'changed' as const : 'full' as const;
     const prepared: PreparedSlot[] = [];
+    const scan = newScanMemo();
+    const unlistable = new Set<string>();
     const cacheEnabled = opts.useCache === true && !opts.ignoreBaseline && !opts.readOnly;
     const writeCache = cacheEnabled && requestedScope === 'full';
     // Lazily resolve slice file scope only when a selected sensor will execute sliceCommand.
@@ -697,6 +716,8 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
                     const deletedForDigest = filterByExtension(deletedPkg, projectSlice.fileInput?.extensions);
                     if (existingPaths.length > 0 || deletedForDigest.length > 0) {
                         projectSlicePlan = buildCachePlan({
+                            scan,
+                            unlistable,
                             gitRoot,
                             packageRoot: projectCwd,
                             manifestPath: configured.manifestPath,
@@ -742,6 +763,8 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
             const projectInputs = effectiveInputs(projectEntry.inputs, undefined);
             if (projectInputs) {
                 projectPlan = buildCachePlan({
+                    scan,
+                    unlistable,
                     gitRoot,
                     packageRoot: projectCwd,
                     manifestPath: configured.manifestPath,
@@ -851,6 +874,8 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
                 const deletedForDigest = filterByExtension(deletedPkg, sliceCmd.fileInput?.extensions);
                 if (existingPaths.length > 0 || deletedForDigest.length > 0) {
                     slicePlan = buildCachePlan({
+                        scan,
+                        unlistable,
                         gitRoot,
                         packageRoot: projectCwd,
                         manifestPath: configured.manifestPath,
@@ -900,6 +925,8 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
             const inputs = effectiveInputs((packBoundSensor as PackBoundManifestSensor).inputs, variant);
             if (inputs) {
                 cachePlan = buildCachePlan({
+                    scan,
+                    unlistable,
                     gitRoot,
                     packageRoot: projectCwd,
                     manifestPath: configured.manifestPath,
@@ -921,7 +948,8 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
         cacheEnabled,
         writeCache,
         opts.readOnly === true,
-    )), resolveConcurrency(activeManifest, prepared.length));
+    )), resolveConcurrency(activeManifest, prepared.length))
+        .then((all) => all.map((result) => (unlistable.has(result.name) ? { ...result, cacheDiagnostic: LISTING_TOO_LARGE } : result)));
 
     let overall = reduceVerdict(results);
     // Legacy commands retain operational compatibility but their shell-backed

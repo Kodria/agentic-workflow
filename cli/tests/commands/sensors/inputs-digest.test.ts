@@ -10,6 +10,7 @@ import {
     PICOMATCH_DIGEST_OPTIONS,
     buildAlwaysMeasuredPaths,
     computeCacheInputDigest,
+    newScanMemo,
     isSafeRepoRel,
     joinRepoRel,
     toSafeRepoRel,
@@ -28,6 +29,8 @@ function initRepo(): string {
     git(root, ['init', '-q', '-b', 'main']);
     return root;
 }
+
+import * as gitEnv from '../../../src/core/changes/git-env';
 
 describe('inputs digest (RF-2.1, RF-2.12, RF-1.6)', () => {
     const roots: string[] = [];
@@ -520,13 +523,97 @@ describe('inputs digest (RF-2.1, RF-2.12, RF-1.6)', () => {
             write(root, 'src/generated/types.ts', 'g');
             write(root, 'src/dev.local.ts', 'l');
             write(root, 'src/generated/readme.md', 'not an input');
-            expect(digestOf(root, ['src/**/*.ts']).unobserved).toEqual(['src/dev.local.ts', 'src/generated/types.ts']);
+            // One is enough to refuse reuse, so the scan stops at the first.
+            expect(digestOf(root, ['src/**/*.ts']).unobserved).toEqual(['src/dev.local.ts']);
             // Installed dependencies are identified by the lockfile; `.awm` is the CLI's own runtime state.
             write(root, 'node_modules/pkg/index.ts', 'n');
             write(root, '.awm/sensors/runs/cache.ts', 'c');
-            expect(digestOf(root, ['**/*.ts']).unobserved).toEqual(['src/dev.local.ts', 'src/generated/types.ts']);
+            expect(digestOf(root, ['**/*.ts']).unobserved).toEqual(['src/dev.local.ts']);
+            expect(digestOf(root, ['src/generated/**']).unobserved).toEqual(['src/generated/readme.md']);
             expect(digestOf(root, ['docs/**']).unobserved).toEqual([]);
         });
+
+        /** Git calls that list what is ignored, made while `run` executes. */
+        const ignoredListings = (run: () => void): number => {
+            const spy = jest.spyOn(gitEnv, 'execGit');
+            try {
+                run();
+                return spy.mock.calls.filter((call) => call[1].includes('-i')).length;
+            } finally {
+                spy.mockRestore();
+            }
+        };
+
+        it('does not scan what git ignores once the digest already proves nothing', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'packages/a/src/a.ts', 'a');
+            write(root, 'src/big.ts', 'x'.repeat(MAX_DIGEST_FILE_BYTES + 1));
+            commitAll(root);
+            expect(ignoredListings(() => digestOf(root, ['src/**'], path.join(root, 'packages', 'a')))).toBe(0);
+            expect(ignoredListings(() => digestOf(root, ['src/**']))).toBe(0);
+        });
+
+        it('one scan serves the digests taken at the same moment', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, '.gitignore', 'out/\n');
+            write(root, 'src/a.ts', 'a');
+            commitAll(root);
+            write(root, 'out/x.map', 'm');
+            const scan = newScanMemo();
+            const digest = (memo?: typeof scan) => computeCacheInputDigest({
+                gitRoot: root, packageRoot: root, inputGlobs: ['**/*.ts'], alwaysMeasuredRepoRels: [], scan: memo,
+            });
+            expect(ignoredListings(() => { digest(scan); digest(scan); })).toBe(1);
+            expect(ignoredListings(() => { digest(); digest(); })).toBe(2);
+        });
+
+        it('checks ignored entries without one stat each, and still sees an ignored link to a directory', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, '.gitignore', 'out/\nsrc/linked\n');
+            write(root, 'src/a.ts', 'a');
+            write(root, 'shared/lib.ts', 'l');
+            commitAll(root);
+            for (let i = 0; i < 20; i++) write(root, `out/f${i}.map`, 'm');
+            const spy = jest.spyOn(fs, 'lstatSync');
+            try {
+                expect(digestOf(root, ['**/*.ts']).unobserved).toEqual([]);
+                expect(spy.mock.calls.filter((call) => String(call[0]).endsWith('.map'))).toEqual([]);
+            } finally {
+                spy.mockRestore();
+            }
+            fs.symlinkSync(path.join('..', 'shared'), path.join(root, 'src', 'linked'), 'dir');
+            expect(digestOf(root, ['src/**/*.ts']).unobserved).toEqual(['src/linked']);
+        });
+
+        /** Index entries without files: a large repository, cheaply. */
+        const trackMany = (root: string, count: number, nameLength: number) => {
+            const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: root, input: '', encoding: 'utf8' }).trim();
+            const lines = Array.from({ length: count }, (_, i) => `100644 ${blob}\tbulk/${String(i).padStart(nameLength - 'bulk/'.length, '0')}\n`);
+            execFileSync('git', ['update-index', '--index-info'], { cwd: root, input: lines.join('') });
+        };
+
+        it('a repository whose file list fits is still measured, whatever else git could print about it', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'src/a.ts', 'a');
+            commitAll(root);
+            // 13 MB of names; the staged listing of the same index would pass 16 MiB.
+            trackMany(root, 130_000, 100);
+            expect(digestOf(root, ['src/**']).unobserved).toEqual([]);
+        }, 60_000);
+
+        it('a file list over the limit says so, apart from a git failure', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'src/a.ts', 'a');
+            commitAll(root);
+            trackMany(root, 140_000, 125);
+            expect(computeCacheInputDigest({ gitRoot: root, packageRoot: root, inputGlobs: ['src/**'], alwaysMeasuredRepoRels: [] }))
+                .toEqual({ ok: false, reason: 'git-listing-too-large' });
+        }, 60_000);
 
         it('an ignored file that is always measured is read, so it stays observed', () => {
             const root = initRepo();

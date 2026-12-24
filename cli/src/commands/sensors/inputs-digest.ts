@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import picomatch from 'picomatch/posix';
-import { runGit } from '../../core/changes/git';
+import { execGit } from '../../core/changes/git-env';
 
 /**
  * Picomatch options for sensor input digests (RF-1.5 / RF-1.6).
@@ -56,15 +56,38 @@ export type CacheInputDigestOk = {
     matchedPaths: string[];
     contributions: DigestContribution[];
     /**
-     * Inputs whose content the digest does not cover (git-ignored, oversize, a link that
-     * leaves the repository, a submodule, an unreadable or undecodable name; `..` for a
-     * package below the repository root). A digest with any of these still identifies the
-     * measurement, but proves no equivalence (CAC-01).
+     * Empty when the digest covers every input. Otherwise it names why not (git-ignored,
+     * oversize, a link that leaves the repository, a submodule, an unreadable or undecodable
+     * name; `..` for a package below the repository root), not every such input: scanning
+     * stops once one is known. The digest still identifies the measurement, but proves no
+     * equivalence (CAC-01).
      */
     unobserved: string[];
 };
 
-export type CacheInputDigestResult = CacheInputDigestOk | { ok: false; reason: 'git-failed' };
+export type CacheInputDigestResult = CacheInputDigestOk | { ok: false; reason: 'git-failed' | 'git-listing-too-large' };
+
+/** The most a git file list may weigh before the inputs are reported as unmeasurable. */
+export const MAX_LISTING_BYTES = 16 * 1024 * 1024;
+
+type ListingFailure = { ok: false; reason: 'git-failed' | 'git-listing-too-large' };
+type GitListing = { ok: true; entries: string[] } | ListingFailure;
+/** What git ignores: its files, and the entries that are (or link to) directories. */
+type IgnoredScan = { ok: true; files: string[]; directories: string[] } | ListingFailure;
+
+/**
+ * What one look at the tree found, for the digests taken at that same moment. Never carry
+ * one past anything that can write files: it would hide what appeared since.
+ */
+export type ScanMemo = {
+    ignored: Map<string, IgnoredScan>;
+    /** Per directory: whether each name in it is a directory, or a link to one. */
+    directories: Map<string, Map<string, boolean>>;
+};
+
+export function newScanMemo(): ScanMemo {
+    return { ignored: new Map(), directories: new Map() };
+}
 
 export type AlwaysMeasuredInput = {
     sensorsJsonRel: string;
@@ -184,10 +207,14 @@ export function buildAlwaysMeasuredPaths(input: AlwaysMeasuredInput): string[] {
     return [...out].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function listGitFiles(gitRoot: string): string[] | null {
-    const out = runGit(gitRoot, ['ls-files', '-co', '--exclude-standard', '-z']);
-    if (out === null) return null;
-    return out.split('\0').filter((p) => p.length > 0);
+function listFiles(gitRoot: string, args: string[]): GitListing {
+    try {
+        const out = execGit(gitRoot, ['ls-files', '-z', ...args], { maxBuffer: MAX_LISTING_BYTES });
+        return { ok: true, entries: out.split('\0').filter((p) => p.length > 0) };
+    } catch (error) {
+        const overflow = (error as NodeJS.ErrnoException).code === 'ENOBUFS';
+        return { ok: false, reason: overflow ? 'git-listing-too-large' : 'git-failed' };
+    }
 }
 
 function matchGlobs(repoRel: string, packageRootRel: string, matchers: Array<(p: string) => boolean>): boolean {
@@ -294,49 +321,74 @@ function hashContribution(gitRootReal: string, repoRel: string): Contribution {
 }
 
 /**
- * Submodules and nested repositories are listed as one entry, never file by file. One
- * that the globs can reach into is an input whose content nobody observed.
+ * Whether the globs can reach into a directory the digest would see as one entry: a
+ * submodule, a nested repository or a linked directory.
  */
-function reachedRepositories(entries: string[], packageRootRel: string, inputGlobs: string[]): string[] {
+function reachOf(inputGlobs: string[]): (entry: string) => boolean {
     const globs = inputGlobs.map((glob) => ({ base: picomatch.scan(glob).base, deep: glob.includes('/') || glob.includes('**') }));
-    const prefix = packageRootRel === '' ? '' : `${packageRootRel}/`;
-    return entries.filter((entry) => {
-        if (!entry.startsWith(prefix)) return false;
-        const relative = entry.slice(prefix.length);
-        return globs.some(({ base, deep }) => (base === ''
-            ? deep
-            : base === relative || base.startsWith(`${relative}/`) || relative.startsWith(`${base}/`)));
-    });
+    return (entry) => globs.some(({ base, deep }) => (base === ''
+        ? deep
+        : base === entry || base.startsWith(`${entry}/`) || entry.startsWith(`${base}/`)));
 }
 
 /**
  * What git ignores is on disk all the same, and a tool reads it. Two trees are left out:
  * installed dependencies, identified by the lockfile, and `.awm`, the CLI's own runtime state.
  */
-function listIgnoredFiles(gitRoot: string): string[] | null {
-    const out = runGit(gitRoot, [
-        'ls-files', '-o', '-i', '--exclude-standard', '-z', '--',
-        '.', ':(exclude,glob)**/node_modules', ':(exclude,glob)**/node_modules/**', ':(exclude,glob)**/.awm/**',
-    ]);
-    if (out === null) return null;
-    return out.split('\0').filter((p) => p.length > 0);
-}
+const IGNORED_LISTING = [
+    '-o', '-i', '--exclude-standard', '--',
+    '.', ':(exclude,glob)**/node_modules', ':(exclude,glob)**/node_modules/**', ':(exclude,glob)**/.awm/**',
+];
 
-/** A link to a directory is one entry too: a tool walks through it into files the digest never lists. */
-function isLinkedDirectory(abs: string): boolean {
+function isDirectoryAt(abs: string): boolean {
     try {
-        return fs.lstatSync(abs).isSymbolicLink() && fs.statSync(abs).isDirectory();
+        return fs.statSync(abs).isDirectory();
     } catch {
         return false;
     }
 }
 
-function listNestedRepositories(gitRoot: string, listed: string[]): string[] | null {
-    const staged = runGit(gitRoot, ['ls-files', '-s', '-z']);
-    if (staged === null) return null;
-    const gitlinks = staged.split('\0').filter((line) => line.startsWith('160000 ')).map((line) => line.slice(line.indexOf('\t') + 1));
-    const untracked = listed.filter((entry) => entry.endsWith('/')).map((entry) => entry.slice(0, -1));
-    return [...new Set([...gitlinks, ...untracked])];
+/** Everything here is independent of the globs, so one scan serves every sensor of a moment. */
+function scanIgnored(gitRoot: string): IgnoredScan {
+    const listing = listFiles(gitRoot, IGNORED_LISTING);
+    if (!listing.ok) return listing;
+    const files = listing.entries.filter((entry) => !entry.endsWith('/'));
+    const directories = listing.entries.filter((entry) => entry.endsWith('/')).map((entry) => entry.slice(0, -1));
+    // A linked directory is listed as a file. Reading each parent once finds them without one stat per file.
+    const links: string[] = [];
+    for (const parent of new Set(files.map((file) => file.slice(0, file.lastIndexOf('/') + 1)))) {
+        try {
+            for (const entry of fs.readdirSync(path.join(gitRoot, parent), { withFileTypes: true })) {
+                if (entry.isSymbolicLink() && isDirectoryAt(path.join(gitRoot, parent, entry.name))) links.push(parent + entry.name);
+            }
+        } catch { /* gone since it was listed */ }
+    }
+    if (links.length > 0) {
+        // NFC on both sides: a file system may spell a name differently from git.
+        const listed = new Set(files.map((file) => file.normalize('NFC')));
+        directories.push(...links.filter((link) => listed.has(link.normalize('NFC'))));
+    }
+    return { ok: true, files, directories };
+}
+
+/** Directory, or link to one. Reads each parent once instead of one stat per entry. */
+function directoryProbe(gitRoot: string, memo: ScanMemo): (repoRel: string) => boolean {
+    return (repoRel) => {
+        const abs = path.join(gitRoot, repoRel);
+        const parent = path.dirname(abs);
+        let names = memo.directories.get(parent);
+        if (!names) {
+            names = new Map();
+            try {
+                for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+                    names.set(entry.name, entry.isSymbolicLink() ? isDirectoryAt(path.join(parent, entry.name)) : entry.isDirectory());
+                }
+            } catch { /* gone or unreadable: each name is asked for on its own */ }
+            memo.directories.set(parent, names);
+        }
+        // A file system may spell a name differently from git; then ask for that one entry.
+        return names.get(path.basename(abs)) ?? isDirectoryAt(abs);
+    };
 }
 
 /**
@@ -348,6 +400,8 @@ export function computeCacheInputDigest(opts: {
     packageRoot: string;
     inputGlobs: string[];
     alwaysMeasuredRepoRels: string[];
+    /** Shared by the digests taken at one moment; omit to look at the tree afresh. */
+    scan?: ScanMemo;
 }): CacheInputDigestResult {
     if (!opts || typeof opts !== 'object') throw new Error('digest options must be an object');
     if (typeof opts.gitRoot !== 'string' || opts.gitRoot.trim() === '') throw new Error('gitRoot must be a nonempty string');
@@ -379,37 +433,31 @@ export function computeCacheInputDigest(opts: {
         throw new Error('packageRoot must be inside gitRoot');
     }
 
-    const listed = listGitFiles(gitRootReal);
-    if (listed === null) return { ok: false, reason: 'git-failed' };
+    const listing = listFiles(gitRootReal, ['-co', '--exclude-standard']);
+    if (!listing.ok) return listing;
 
-    const repositories = listNestedRepositories(gitRootReal, listed);
-    const ignored = listIgnoredFiles(gitRootReal);
-    if (repositories === null || ignored === null) return { ok: false, reason: 'git-failed' };
     const matchers = opts.inputGlobs.map((glob) => picomatch(glob, { ...PICOMATCH_DIGEST_OPTIONS }));
+    const reaches = reachOf(opts.inputGlobs);
     const matched = new Set<string>();
-    const unobserved = new Set<string>(reachedRepositories(repositories, packageRootRel, opts.inputGlobs));
-    for (const repoRel of listed) {
+    const unmatched: string[] = [];
+    // Once one input is unobserved the digest proves nothing, so the later scans are skipped.
+    const unobserved = new Set<string>();
+    // A tool run below the root reads parent configuration and sibling sources the globs cannot name.
+    if (packageRootRel !== '') unobserved.add('..');
+    const nested = listing.entries.find((entry) => entry.endsWith('/') && reaches(entry.slice(0, -1)));
+    if (packageRootRel === '' && nested !== undefined) unobserved.add(nested.slice(0, -1));
+    for (const repoRel of listing.entries) {
+        if (repoRel.endsWith('/')) continue;
         const norm = repoRel.split(path.sep).join('/');
         if (isExcludedFromCacheDigest(norm)) continue;
         if (!matchGlobs(norm, packageRootRel, matchers)) {
-            if (reachedRepositories([norm], packageRootRel, opts.inputGlobs).length > 0 && isLinkedDirectory(path.join(gitRootReal, norm))) unobserved.add(norm);
+            unmatched.push(norm);
             continue;
         }
         // A name git reports but we cannot use as a path (undecodable bytes, odd characters) hides its content.
         if (!isSafeRepoRel(norm) || norm.includes('\uFFFD')) unobserved.add(norm);
         if (isSafeRepoRel(norm)) matched.add(norm);
     }
-    // An ignored file that matches is effective input nobody listed, unless it is read below anyway.
-    const readAnyway = new Set(opts.alwaysMeasuredRepoRels.map((p) => p.split(path.sep).join('/')));
-    for (const entry of ignored) {
-        const norm = entry.replace(/\/$/, '');
-        if (isExcludedFromCacheDigest(norm) || readAnyway.has(norm)) continue;
-        const reachedAsDirectory = (entry.endsWith('/') || isLinkedDirectory(path.join(gitRootReal, norm)))
-            && reachedRepositories([norm], packageRootRel, opts.inputGlobs).length > 0;
-        if (reachedAsDirectory || matchGlobs(norm, packageRootRel, matchers)) unobserved.add(norm);
-    }
-    // A tool run below the root reads parent configuration and sibling sources the globs cannot name.
-    if (packageRootRel !== '') unobserved.add('..');
     for (const always of opts.alwaysMeasuredRepoRels) {
         const norm = always.split(path.sep).join('/');
         if (!isSafeRepoRel(norm)) {
@@ -422,6 +470,23 @@ export function computeCacheInputDigest(opts: {
     const matchedPaths = [...matched].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const hashed = matchedPaths.map((p) => hashContribution(gitRootReal, p));
     for (const { entry, observed } of hashed) if (!observed) unobserved.add(entry.path);
+
+    const memo = opts.scan ?? newScanMemo();
+    const isDirectory = directoryProbe(gitRootReal, memo);
+    if (unobserved.size === 0) {
+        const found = unmatched.find((entry) => reaches(entry) && isDirectory(entry));
+        if (found !== undefined) unobserved.add(found);
+    }
+    if (unobserved.size === 0) {
+        const ignored = memo.ignored.get(gitRootReal) ?? scanIgnored(gitRootReal);
+        memo.ignored.set(gitRootReal, ignored);
+        if (!ignored.ok) return ignored;
+        // An ignored file that matches is effective input nobody listed, unless it is read above anyway.
+        const found = ignored.files.find((file) => matchGlobs(file, packageRootRel, matchers)
+            && !matched.has(file) && !isExcludedFromCacheDigest(file))
+            ?? ignored.directories.find(reaches);
+        if (found !== undefined) unobserved.add(found);
+    }
     const contributions = hashed.map(({ entry }) => entry);
     const canonical = contributions.map((c) => `${c.path}\0${c.kind}\0${c.hash}`).join('\n');
     const digest = `sha256:${crypto.createHash('sha256').update(canonical).digest('hex')}`;

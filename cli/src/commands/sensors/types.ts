@@ -165,6 +165,8 @@ export type SensorResult = {
     cacheProvenance?: SensorCacheProvenance;
     /** Present when the sensor had authored inputs at run time (RF-4.3). */
     measurement?: SensorMeasurement;
+    /** Set when the inputs could not be measured for a reason the operator can act on. */
+    cacheDiagnostic?: string;
     skipReason?: string;
     /**
      * Which tool version produced this verdict: the registry's frozen one
