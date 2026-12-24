@@ -14,6 +14,16 @@ Enmienda de la auditoría de `e987d84` a la base v1.10. Estas decisiones prevale
 3. **Dictamen nativo.** Se admite un recibo local del controlador vinculado al candidato. Se conserva el nivel de garantía por proveedor. Una afirmación del agente o la mera presencia del subagente no prueban el resultado. Un hook con dictamen correlacionado se evalúa según la sección 3.2.
 4. **PRO-03.** Fuera de alcance imponer controles externos en CI. AWM no impide un merge ajeno al CLI. Las pruebas de aceptación del producto en el registry no son una regla de integración para los proyectos usuarios.
 
+### Enmienda · 24-12-2026 · sin reutilización de resultados
+
+Aprobada por el propietario tras S7: **A estricta** y alcance reducido de S8. Prevalece sobre cualquier texto de este diseño que describa reutilización.
+
+- Ningún resultado anterior satisface una obligación: cada solicitud ejecuta su control y registra la causa. Vale para sensores, comandos arbitrarios y recibos.
+- Un recibo de sensores certifica solo el commit que se verificó. Cualquier commit posterior fuera de `docs/changes/` exige ejecutar de nuevo; las mediciones por patrones dejan de relajar esa regla.
+- Causa: patrones de archivos, huella de comando y lockfile no demuestran equivalencia. Se reprodujeron resultados viejos aprobados desde caché, incluso con un paquete en la raíz.
+- No se implementan declaraciones de entradas por proyecto, cierre enumerado por herramienta ni caché incremental. Ampliar esto requiere nueva aprobación.
+- Siguen sin decidir: si la regla alcanza a las cachés internas de las herramientas (ESLint `--cache`), cómo declarar cambios documentales posteriores al sello (S9, S11) y la admisión ligada a generación que aprueba sin ejecutar (S8 no la modifica).
+
 ## 1. Contrato funcional
 
 Cada fila establece un comportamiento observable. Los identificadores VAL de la sección 8 son sus pruebas de aceptación. Los PEN de la sección 7 delimitan decisiones técnicas propuestas y trabajo excluido.
@@ -33,7 +43,7 @@ Cada fila establece un comportamiento observable. Los identificadores VAL de la 
 | EJE-02 | Al despachar, se mantendrá la política de modelos vigente. Se separarán modelo solicitado, observado y desconocido. |
 | EJE-03 | Durante TDD, se exigirá fallo por la causa prevista y éxito tras corregir. Una instalación fallida no acreditará RED. |
 | EJE-04 | En un slice del ciclo completo se exigirán implementación, revisión de especificación y revisión técnica en orden, con identidades distintas. Sin journal, los dictámenes se acreditan según sección 3.2. |
-| EJE-05 | Si el mismo resultado válido satisface la obligación, se reutilizará. Cada revisor podrá justificar evidencia adicional y emitirá su propio juicio. |
+| EJE-05 | La evidencia de otro rol se entregará como información y no satisfará por sí sola una obligación. Cada revisor decidirá qué ejecutar y emitirá su propio juicio. |
 | EJE-06 | Tras una corrección, se revisarán el hallazgo, dependencias y efectos. Si el riesgo supera ese límite se ampliará el examen y se renovarán los dictámenes afectados. |
 | QA-01 | Tras el último slice, la revisión general examinará integración, arquitectura, compatibilidad, instalación, migración, rendimiento pertinente y preparación de entrega. |
 | QA-02 | Al evaluar fidelidad, Track A identificará requisitos o pruebas ausentes y comportamiento ajeno al alcance. |
@@ -53,11 +63,11 @@ Cada fila establece un comportamiento observable. Los identificadores VAL de la 
 | PRO-01 | El cierre mantendrá la versión sellada, su grado de certificación y la entrega elegida sin nuevas pruebas ni sensores. Si cambia una entrada técnica se volverá a ejecución y QA. |
 | PRO-02 | Una ejecución mantendrá el mismo runId desde el checkout inicial hasta el worktree de entrega. Solo la rama de destino versionará el archivo. Una ausencia en retro se informa en el Change Record si aplica. |
 | PRO-03 | AWM solo garantiza el recorrido que controla. No impide un merge externo. Esta entrega no configura protección de ramas. |
-| CAC-01 | Para reutilizar se exigirán entradas, configuración, herramientas, entorno, alcance y garantías equivalentes. Una dependencia desconocida impedirá conceder éxito por caché. |
-| CAC-02 | Si hay dos solicitudes equivalentes reutilizables, el productor se ejecutará una vez aunque cambie el solicitante o el commit documental. |
+| CAC-01 | Ninguna obligación se dará por cumplida con un resultado anterior mientras no pueda demostrarse la equivalencia de todo lo que lo determina. Hoy no puede demostrarse para ningún control. |
+| CAC-02 | Dos solicitudes del mismo control ejecutarán cada una su proceso y quedará registrada la causa de no reutilizar. |
 | CAC-03 | Si el recibo coincide pero registra fallo, interrupción o garantía insuficiente, no satisfará la obligación. |
-| CAC-04 | Cuando QA pida el conjunto completo, se aceptarán del último slice solo ejecuciones completas equivalentes. Las acotadas u omitidas dejarán pendiente la cobertura restante. |
-| CAC-05 | Por cada solicitud se registrará la razón de ejecutar, omitir, invalidar o reutilizar, también en preflight y admisión. |
+| CAC-04 | Cuando QA pida el conjunto completo se ejecutará completo. Las ejecuciones de slices anteriores no lo acreditan. |
+| CAC-05 | Por cada solicitud se registrará la razón de ejecutar u omitir, también en preflight y admisión. |
 | CAC-06 | Si cambia el candidato tras QA, se contrastarán los cambios reales con lo aprobado. Ante una diferencia técnica o aprobación no verificable, se detendrá la entrega sin lanzar sensores. |
 | LED-01 | Por revisión se conservarán ejecución, fase, alcance, rol, lente, ronda, versión y resultado, incluidas revisiones sin hallazgos e interrumpidas. |
 | LED-02 | Al reconciliar hallazgos se preservará cada autoría. Solo se atribuirá coincidencia o exclusividad con causa confirmada y exposición comparable. |
@@ -66,7 +76,7 @@ Cada fila establece un comportamiento observable. Los identificadores VAL de la 
 | LED-05 | Al reanudar o archivar el ledger, cada evento conservará su identidad y aparecerá una vez en el mismo archivo de auditoría hasta el cierre. |
 | OBS-01 | Al empezar se fijarán las expectativas aplicables. Una decisión posterior añadirá su condición y origen sin reescribir el pasado. |
 | OBS-02 | Ante cada resultado se distinguirán hechos observados por el CLI, evidencia del proveedor y declaraciones del agente. La captura no añadirá bloqueos de fase. |
-| OBS-03 | Para cada solicitud se podrá localizar su ejecución real o el resultado original reutilizado y explicar su causa. |
+| OBS-03 | Para cada solicitud se podrá localizar su ejecución real y explicar su causa. |
 | OBS-04 | La captura añadirá cero llamadas al modelo y cero repeticiones de controles. Se medirá su tiempo y se excluirá el registro de los prompts. |
 | OBS-05 | Al persistir se excluirán secretos, texto fuente y conversaciones. El análisis, la presentación y la publicación de informes quedan fuera. |
 | OBS-06 | Cuando cambie un flujo, su índice versionado cambiará con él. Cada archivo permitirá conocer el recorrido entonces aplicable aunque cambien las reglas instaladas. |
@@ -83,7 +93,7 @@ Cada fila establece un comportamiento observable. Los identificadores VAL de la 
 |---|---|
 | `development-process` avisa de versiones y `writing-plans` comprueba tarde | La entrada compartida consulta vigencia. Se mantiene la comprobación estricta de entrega a ejecución. |
 | `core/plan/validate.ts` acepta un riesgo con fallback no vacío | La política de autoría relaciona cada elección con su motivo y la conducta a verificar. |
-| `commands/sensors/run.ts` exige `useCache` y excluye `readOnly` | Un decisor común distingue garantías de lectura y publicación. Nunca basta habilitar una bandera. |
+| `commands/sensors/run.ts` exige `useCache` y excluye `readOnly` | Se retira la caché de resultados. Cada solicitud ejecuta y declara su causa. |
 | `core/admission/registry-contracts.ts` puede pedir `all: true, readOnly: true` | Admisión y preflight consumen prueba equivalente o verifican lo necesario antes de QA. Tras QA consultan la aprobación congelada. |
 | Ledger local por rama y journal opcional | Se mantiene el almacenamiento operativo local. Solo la proyección saneada por ejecución se versiona. El journal sigue siendo opcional donde ya lo era. |
 | El Change Record enlaza un recibo a un commit | Se preserva el commit técnico certificado y se comprueban los cambios posteriores permitidos. Nunca se finge una ejecución en el commit documental. |
@@ -206,18 +216,17 @@ El controlador agrupa eventos observados durante llamadas ya existentes. En cons
 
 Separar el alcance **pedido** del trabajo **realmente ejecutado**. Un comando completo sin variante reducida puede satisfacer QA aunque lo solicitara un slice. Una selección parcial, un sensor reservado al cierre y un éxito sin resultados no lo hacen. El conjunto final debe cubrir todos los controles aplicables del manifiesto y el nivel de garantía requerido.
 
-1. Resolver en la raíz real el contrato del pack y las entradas adicionales del proyecto. Normalizar versión del contrato, herramienta, ejecutable, argumentos efectivos, directorio, runtime, dependencias y lockfiles, configuración, baseline, variables declaradas no sensibles, plataforma cuando aplique y alcance materializado. Si el resultado depende de servicios externos o de una entrada no observable, no es reutilizable sin una versión fiable.
-2. Expandir patrones sobre los archivos efectivos, incluidos nuevos, borrados, renombrados y cambios sin commit. Comparar nombres, tipos y contenido. Rechazar escapes, enlaces inseguros y entradas ambiguas. No usar HEAD, mtime o un hash global como sustituto. Un README consumido sí invalida. No convertir la exclusión del archivo de auditoría en una excepción para archivos que el programa ejecuta.
-3. Buscar la obligación equivalente por huella de entradas y comando. Validar esquema, procedencia, integridad, alcance, salida, terminación normal, veredicto, baseline y garantía. `evidence verify` aporta correspondencia. Se comprueba además que el resultado terminó conforme al contrato. Un RED esperado nunca se reutiliza como GREEN. Conservar diagnósticos de fallos sin acreditarlos como éxitos.
-4. En modo normal, coordinar un productor por clave. Los demás esperan de forma acotada y vuelven a comprobar el recibo. Si el productor falla o las entradas cambian durante la ejecución, no publicar un éxito para esa identidad. Las consultas estrictamente de lectura no crean bloqueos en disco, no escriben caché ni comparten un resultado sin prueba de no mutación. El controlador agrupa solicitudes concurrentes equivalentes del ciclo antes de invocar esas consultas.
-5. Registrar `hit, missing, ineligible, unknown-inputs, inputs-changed, scope-mismatch, guarantee-mismatch, invalid-result, bypass, deferred`, más origen y si hubo proceso. Reutilizar pruebas selectivas con los mismos criterios. Conservar lo medido para el recibo aun cuando una entrada no sea cacheable.
+1. Resolver en la raíz real el contrato del pack y ejecutar cada control solicitado. No existe respuesta desde un resultado anterior (enmienda 24-12-2026).
+2. `evidence verify` aporta correspondencia, sin cambiar el significado de `match`. Se comprueba además que el resultado terminó conforme al contrato. Un fallo, una interrupción o un RED esperado nunca acreditan éxito. Conservar sus diagnósticos.
+3. Registrar por solicitud la causa, el origen y si hubo proceso. La causa de no reutilizar es `unknown-inputs`, con detalle cerrado `arbitrary-command`, `inputs-not-enumerable` o `no-input-contract`; lo no ejecutado conserva `deferred`.
+4. Las consultas estrictamente de lectura ejecutan bajo la observación de no mutación vigente y no escriben caché ni bloqueos.
+5. Los recibos anteriores siguen legibles y no ganan garantías. La opción `--no-cache` se sigue aceptando y no cambia nada.
 
 | Al pedir el control | Antes de aprobar QA | Después de aprobar QA |
 |---|---|---|
-| Éxito completo, misma obligación y garantías | Reutilizar con referencia al productor | Verificar aprobación y delta permitido |
-| Falta prueba de equivalencia | Ejecutar lo exigible en la fase autorizada | Si el sello de QA sigue verificable, conservarlo. Si no, detener entrega |
-| Cambia entrada técnica | Invalidar el conjunto afectado | Impedir la escritura gestionada o detener la entrega y volver a ejecución y QA |
-| Solo cambia documentación permitida no consumida | Conservar resultados equivalentes | Continuar sin procesos de prueba ni sensores |
+| Existe un éxito anterior | Ejecutar de nuevo y registrar la causa | Verificar aprobación y delta permitido, sin procesos |
+| Cambia entrada técnica | Ejecutar lo exigible | Impedir la escritura gestionada o detener la entrega y volver a ejecución y QA |
+| Solo cambia documentación permitida | Ejecutar lo que se pida | Continuar sin procesos de prueba ni sensores; el cambio queda declarado como no re-verificado (pendiente de decisión del propietario) |
 
 ## 6. Última frontera técnica
 
@@ -315,14 +324,14 @@ Los casos se ejecutarán durante la implementación usando repositorios temporal
 | VAL-01 | Probar las entradas directas y el orquestador. Con instrucciones cambiadas rechazar la sesión anterior y el acuse del agente, aceptar el arranque nuevo y verificar cero sensores. |
 | VAL-02 | Quitar una referencia, justificar mal el riesgo y sustituir una prueba por una aserción vacía. El validador detecta lo estructural y el revisor detecta el caso sin poder discriminante. |
 | VAL-03 | Retirar una fuente y cambiar el candidato. Sin journal probar recibo ausente, autoafirmado, del implementador y de otra versión. Por los hooks reales de Claude y Cursor IDE solo aceptar el dictamen independiente vigente. En Claude admitir el final aún no volcado y rechazar el contradictorio, incluido Handback. En Cursor distinguir resumen de respuesta literal, identidad del hijo y despacho. S9 deniega el sello sin garantía suficiente. |
-| VAL-04 | Pedir dos veces el mismo control. El contador marca uno. Confirmar un README ajeno mantiene uno. Si forma parte de las entradas, debe aumentar. |
-| VAL-05 | Añadir, borrar o cambiar una dependencia, herramienta o configuración. Repetir solo lo afectado. Corrupción, salida fallida y cobertura parcial jamás acreditan un éxito completo. |
+| VAL-04 | Pedir dos veces el mismo control. El contador marca dos y cada ejecución registra su causa. |
+| VAL-05 | Añadir, borrar o cambiar una dependencia, herramienta o configuración y pedir de nuevo ejecuta de nuevo. Corrupción, salida fallida y cobertura parcial jamás acreditan un éxito completo. |
 | VAL-06 | Cruzar ambas generaciones del CLI y registry y revertir a mitad de ciclo. Distinguir plan antiguo, sello perdido y ciclo sin QA. Comprobar rutas con y sin plan, excepciones y journal. |
 | VAL-07 | Probar intento de escape, archivo vacío o ausente, fallo real de archivo operativo y reintento. Aviso único en Change Record, ningún marcador falso ni sensor. |
 | VAL-08 | Dos revisores, hallazgos coincidentes y distintos en una línea, revisión limpia e interrumpida, corrección intermedia y reanudación. Procedencia y costo sin duplicados. |
 | VAL-09 | Abrir en el checkout principal, transferir al worktree, interrumpir y reanudar. Desde el checkout original, sin `--cwd`, el hook escribe solo en el destino vinculado. Desde un clon limpio reconstruir una única historia en la rama y distinguir lectura de auditoría de certificación local. |
 | VAL-10 | En la instalación certificada, ejecutar el recorrido de revisión y cierre en un repositorio temporal. Reintroducir admisión empírica tras retro debe romper la prueba. Contrastar integración, seguridad y plan defectuoso en los tres adaptadores sin atribuir sesiones reales. |
-| VAL-11 | Introducir por separado tres errores en copias de prueba. La invalidación global, aceptar una entrada obsoleta y aceptar una salida fallida deben romper su prueba específica. Restaurarlas devuelve el verde. |
+| VAL-11 | Introducir por separado tres errores en copias de prueba. Responder desde un resultado anterior, aceptar una salida fallida y aceptar un alcance parcial como completo deben romper su prueba específica. Restaurarlas devuelve el verde. |
 | VAL-12 | Contar procesos y llamadas del modelo en captura, medir tiempo observado y conservar datos ausentes. Sin metas de ahorro por slice ni otra ejecución real obligatoria. |
 | VAL-13 | Probar cierre permitido con y sin política, pantallas Stitch, hook real y cambio técnico ajeno. Cero procesos de sensores después del sello. El mismo hook sí corre en ejecución ordinaria previa. |
 | VAL-14 | Cambiar el índice instalado y reconstruir la decisión anterior. TDD se espera para la corrección con y sin plan. Diferenciar no aplicable, incierto y previsto sin evento. |
