@@ -256,6 +256,18 @@ describe('after a certified seal', () => {
     afterEach(() => { repo.cleanup(); });
     const spawned = () => (fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').length : 0);
 
+    it('keeps the verdict of a run whose receipt cannot be bound, and says so', () => {
+        const cycle = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId);
+        fs.mkdirSync(cycle, { recursive: true });
+        fs.writeFileSync(path.join(cycle, 'receipts'), 'in the way');
+
+        const run = runCli(['sensors', 'run'], repo.root);
+
+        expect(run.status).toBe(0);
+        expect(JSON.parse(run.stdout).overall).toBe('pass');
+        expect(run.stderr).toContain('not bound');
+    });
+
     it('delivers while the consumed receipt stands, with zero sensor processes', () => {
         expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
         accreditReviews(repo.root, repo.runId);

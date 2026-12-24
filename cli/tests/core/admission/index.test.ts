@@ -3,7 +3,7 @@ import { admitRegistryPlan } from '../../../src/core/admission/registry-contract
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { sealCycle } from '../../../src/core/evidence/approval';
 import { policyAt, writableBy } from '../../../src/core/evidence/write-policy';
-import { accreditReviews, makeNativeRepo, makeSealedRepo, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { accreditReviews, makeNativeRepo, makeSealedRepo, SEALED_PLAN, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { closeRun } from '../../../src/core/audit/binding';
 import fs from 'fs';
 import path from 'path';
@@ -602,6 +602,22 @@ describe('bound approval: declared-limited admission', () => {
 
         it('admits from the verified seal without launching sensors', async () => {
             expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'admitted', sensors: 'not-certified', sensorEvidence: 'declared-limited' } });
+        });
+
+        it('after the close still answers for the sealed plan from the seal, and leaves other work alone', async () => {
+            closeRun(repo.root, repo.runId);
+            fs.writeFileSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'state.json'),
+                JSON.stringify({ schema: 'awm-phase-state/v1', runId: repo.runId, state: 'closed' }));
+            const launched = jest.fn(async () => ({ sensors: [], overall: 'pass' as const }));
+            const of = (planPath: string) => admitRegistryPlan(
+                { plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true, planPath },
+                { listRegistries: () => [], runSensors: launched },
+            );
+
+            expect(await of(SEALED_PLAN)).toMatchObject({ state: 'admitted', sensorEvidence: 'declared-limited' });
+            expect(launched).not.toHaveBeenCalled();
+            await of('docs/plans/next.md');
+            expect(launched).toHaveBeenCalledTimes(1);
         });
 
         it('blocks a lost seal or a technical delta, still without launching sensors', async () => {

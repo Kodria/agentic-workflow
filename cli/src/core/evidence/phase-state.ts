@@ -185,6 +185,12 @@ function sealedPlan(root: string, runId: string): string | null {
     try { return readApproval(root, runId)?.plan?.ref ?? null; } catch { return null; }
 }
 
+/** El ciclo ya cerrado que selló este plan: cerrada la ejecución, es su sello el que responde. */
+export function closedCycleOf(root: string, plan: string): string | null {
+    const states = storedStates(root, new Set());
+    return [...states].find(([runId, state]) => state === 'closed' && sealedPlan(root, runId) === plan)?.[0] ?? null;
+}
+
 /** La punta de la rama base, salvo que se esté en ella: lo que llega mezclando la base ya es de otro ciclo. */
 function baseTip(root: string): string | null {
     const base = resolveBaseCommit(root);

@@ -83,7 +83,11 @@ export function registerSensorsCommand(program: Command): void {
                 const note = finalizeRunReceipt(pre, output);
                 if (note) process.stderr.write(note);
                 // The receipt is keyed by commit; this ties it to the run it was produced under.
-                else if (pre.eligible) bindReceiptToRun(pre.root, pre.commit);
+                // A side effect too: unbound, the seal rejects the receipt, but the verdict stands.
+                else if (pre.eligible) {
+                    try { bindReceiptToRun(pre.root, pre.commit); }
+                    catch (error) { process.stderr.write(`awm: receipt not bound to the run: ${(error as Error).message}\n`); }
+                }
             }
             maybeAdviseTestBaselineRefresh(
                 output.sensors,

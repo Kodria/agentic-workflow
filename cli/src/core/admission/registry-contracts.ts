@@ -26,7 +26,7 @@ import { isRegularFileInside } from '../changes/fs-safe';
 import { declaredLimit } from '../evidence/approval';
 import { readApproval } from '../evidence/approval-record';
 import { verifyDelivery } from '../evidence/delivery';
-import { readPhaseState } from '../evidence/phase-state';
+import { closedCycleOf, readPhaseState } from '../evidence/phase-state';
 import { markersIn } from '../evidence/plan-markers';
 
 const FRAMEWORK_CONTRACTS = ['using-awm', 'writing-plans', 'development-process', 'subagent-driven-development', 'executing-plans', 'post-implementation-qa', 'post-implementation-docs', 'harness-retro', 'finishing-a-development-branch'] as const;
@@ -247,11 +247,13 @@ function sealedSensors(input: AdmissionInput): { sensors: RunOutput; limited: bo
     if (!phase.frozen || phase.state === 'legacy-complete') return null;
     const found = repoRoot(input.cwd);
     const root = found === null ? input.cwd : fs.realpathSync.native(found);
-    const runId = boundRunsAt(root).map(run => run.runId).find(id => {
-        try { return readApproval(root, id) !== null; } catch { return true; }
-    });
     // A closed cycle governs only its own plan: any other admission is new work.
-    if (phase.state === 'closed' && (runId === undefined || readApproval(root, runId)?.plan?.ref !== input.planPath)) return null;
+    const runId = phase.state === 'closed'
+        ? (input.planPath === undefined ? undefined : closedCycleOf(root, input.planPath) ?? undefined)
+        : boundRunsAt(root).map(run => run.runId).find(id => {
+            try { return readApproval(root, id) !== null; } catch { return true; }
+        });
+    if (phase.state === 'closed' && runId === undefined) return null;
     const projectRoot = root;
     const manifestPath = path.join(root, '.awm', 'sensors.json');
     const delivery = runId === undefined ? null : verifyDelivery(root, runId);
