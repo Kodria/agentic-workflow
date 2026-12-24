@@ -362,7 +362,8 @@ describe('process identity (win32, mockeado — sin windows real disponible en e
         // devuelve un startTime real via WMI — lo cual esta bien, porque
         // esta rama de refIsAlive nunca lo consulta de todos modos.
         Object.defineProperty(process, 'platform', { value: 'win32' });
-        const { child, ref } = spawnStructured(['node', '-e', 'setTimeout(()=>{}, 3000)'], process.cwd(), 'n-win32-a');
+        // By path: the Windows PATH rules this test turns on find nothing on the machine it may run on.
+        const { child, ref } = spawnStructured([process.execPath, '-e', 'setTimeout(()=>{}, 3000)'], process.cwd(), 'n-win32-a');
         const cp = require('child_process');
         // Simula EXACTAMENTE el bug real de CI: ps/pgrep "corren" pero
         // devuelven exit 1 (ceguera de MSYS a pids nativos) para un pid que
@@ -462,7 +463,7 @@ describe('process identity (win32, mockeado — sin windows real disponible en e
         // que el unico execFileSync que este camino dispara es taskkill.
         const execSpy = jest.spyOn(cp, 'execFileSync').mockImplementation((...args: unknown[]) => {
             const [cmd] = args as [string, string[]];
-            if (cmd === 'taskkill') {
+            if (cmd.endsWith('\\System32\\taskkill.exe')) {
                 child.kill('SIGKILL');   // simula taskkill matando de verdad al pid real
                 return '';
             }
@@ -470,7 +471,7 @@ describe('process identity (win32, mockeado — sin windows real disponible en e
         });
         const posixKillSpy = jest.spyOn(process, 'kill');
         const dead = await terminateGroupConfirmed(ref, { termGraceMs: 2000, killGraceMs: 500 });
-        expect(execSpy).toHaveBeenCalledWith('taskkill', ['/pid', String(ref.pid), '/T', '/F'], expect.anything());
+        expect(execSpy).toHaveBeenCalledWith(expect.stringMatching(/\\System32\\taskkill\.exe$/), ['/pid', String(ref.pid), '/T', '/F'], expect.anything());
         expect(dead).toBe(true);
         // Nunca la convencion POSIX de pid negativo (grupo) en esta plataforma.
         for (const call of posixKillSpy.mock.calls) {
@@ -505,7 +506,7 @@ describe('process identity (win32, mockeado) — captura de identidad via WMI (R
         const cp = require('child_process');
         jest.spyOn(cp, 'execFileSync').mockImplementation((...args: unknown[]) => {
             const [cmd] = args as [string];
-            if (cmd === 'powershell.exe') return typeof response === 'function' ? response() : response;
+            if (cmd.endsWith('\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')) return typeof response === 'function' ? response() : response;
             throw new Error('llamada inesperada a execFileSync en este test: ' + cmd);
         });
     }

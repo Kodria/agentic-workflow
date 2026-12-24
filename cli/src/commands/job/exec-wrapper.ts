@@ -15,6 +15,7 @@ import { redactText } from '../../core/journal/redact';
 import { writeFileAtomicDurable, fsyncDirSync } from '../../core/atomic-file';
 import { isObservableInode } from '../../core/fs-identity';
 import type { ProcessRef } from '../../core/journal/types';
+import { programPath } from '../../core/program-path';
 
 function validateSidecarIdentity(logsRoot: string, jobId: string, nonce: string): void {
     if (typeof logsRoot !== 'string' || logsRoot.length === 0 || logsRoot.length > 4096 || /[\u0000-\u001F\u007F]/.test(logsRoot)
@@ -125,7 +126,7 @@ export async function runExecWrapper(opts: { logsRoot: string; jobId: string; no
     // argv como array, secretos solo por referencia de entorno).
     const [exe, ...args] = argv;
     started = process.hrtime.bigint();
-    const child = spawn(exe, args, {
+    const child = spawn(programPath(exe), args, {
         cwd: safeCwd, shell: false, detached: true,
         env: { ...process.env, [NONCE_ENV]: nonce },
         stdio: ['ignore', 'pipe', 'pipe'],

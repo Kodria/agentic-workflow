@@ -25,12 +25,13 @@ import { parseJsonNoDuplicate } from '../../core/plan/json';
 import fs from 'fs';
 import { observeNativeRoutingChild } from '../../core/model-policy/native-routing-observe';
 import { secureFs } from '../../core/secure-fs/native-bridge';
+import { programPath } from '../../core/program-path';
 
 function branchOf(cwd: string): string {
     // stdio explicito (ver EXEC_STDIO en journal/process.ts): evita el relay
     // default de execFileSync del stderr de git hacia el stderr del llamante,
     // que EPIPE-crashea si ese fd es un pipe roto.
-    const b = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
+    const b = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
     if (b.length === 0) throw new Error('no hay rama actual (HEAD detached): el journal es por rama');
     return b;
 }

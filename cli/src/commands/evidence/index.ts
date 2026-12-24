@@ -24,6 +24,7 @@ import type { JournalState } from '../../core/journal/types';
 import { classifyPlanState, type PlanState } from '../../core/dashboard/plan-state';
 import type { CycleEvidencePlanState } from '../../core/evidence/types';
 import { isWindowsNative } from '../../core/paths';
+import { programPath } from '../../core/program-path';
 
 function assertRepoRelativePlan(value: unknown): string {
   if (typeof value !== 'string' || !value || value.startsWith('--') || path.isAbsolute(value)
@@ -162,7 +163,7 @@ function repositoryIdentity(root: string, supplied: unknown): string {
     return supplied;
   }
   try {
-    const remote = execFileSync('git', ['config', '--get', 'remote.origin.url'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
+    const remote = execFileSync(programPath('git'), ['config', '--get', 'remote.origin.url'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
     if (!remote || remote.length > 4096 || /[\r\n]/.test(remote)) throw new Error('invalid');
     return remote;
   } catch { throw new Error('repository identity unavailable: configure remote.origin.url'); }
@@ -202,7 +203,7 @@ function resolveRunCwd(root: string, cwdOption: string | undefined): string {
 /** Kill the whole process tree (align with sensors/exec.ts::killTree). */
 function killTree(pid: number, signal: NodeJS.Signals): void {
   if (isWindowsNative()) {
-    try { execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => { /* best effort */ }); } catch { /* ignore */ }
+    try { execFile(programPath('taskkill'), ['/pid', String(pid), '/T', '/F'], () => { /* best effort */ }); } catch { /* ignore */ }
     return;
   }
   try {
@@ -227,7 +228,7 @@ function captureChild(
     // treat that like the async 'error' path (exit 127) so callers still seal.
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(exe!, args, {
+      child = spawn(programPath(exe!), args, {
         cwd,
         shell: false,
         env: process.env,

@@ -1,11 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 import { randomBytes } from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { LEDGER_RESOLVE_KIND, parseLedgerEntry, parseLedgerResolveRecord } from './types';
 import type { LedgerEntry, LedgerResolveRecord, ResolvedHow } from './types';
 import { clusterEntries } from './cluster';
 import type { RecurringCluster } from './cluster';
+import { programPath } from '../program-path';
 
 const LEDGER_DIR = path.join('.awm', 'ledger');
 
@@ -118,7 +119,7 @@ export function appendLedgerLine(cwd: string, file: string, line: string): void 
 
 export function detectBranch(cwd: string): string {
     try {
-        const b = execSync('git rev-parse --abbrev-ref HEAD', {
+        const b = execFileSync(programPath('git'), ['rev-parse', '--abbrev-ref', 'HEAD'], {
             cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
         }).trim();
         return b && b !== 'HEAD' ? b : '_no-branch';

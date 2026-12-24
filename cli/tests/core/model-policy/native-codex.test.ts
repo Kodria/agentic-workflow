@@ -334,21 +334,18 @@ describe('launching the Codex app-server', () => {
         pid: 4242, kill: jest.fn(), stdin: Object.assign(new EventEmitter(), { write: jest.fn() }),
         stdout: Object.assign(new EventEmitter(), { setEncoding: jest.fn() }),
     });
-    const host = (platform: NodeJS.Platform) => ({ platform, spawn: jest.fn(() => silent()), execFileSync: jest.fn() });
+    const host = (platform: NodeJS.Platform) => ({
+        platform, spawn: jest.fn(() => silent()), execFileSync: jest.fn(),
+        env: { PATH: 'C:\\npm', SystemRoot: 'D:\\Windows' },
+        isFile: (file: string) => file.toLowerCase() === 'c:\\npm\\codex.cmd',
+    });
 
     it('goes through the shell on Windows to reach the npm shim, resolving nothing from the checkout', async () => {
         const windows = host('win32');
-        const systemRoot = process.env.SystemRoot;
-        process.env.SystemRoot = 'D:\\Windows';
-        try {
-            await expect(queryCodexDispatchReturn({ ...base, command: 'codex', args: ['app-server', '--stdio'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
-        } finally {
-            if (systemRoot === undefined) delete process.env.SystemRoot;
-            else process.env.SystemRoot = systemRoot;
-        }
+        await expect(queryCodexDispatchReturn({ ...base, command: 'codex', args: ['app-server', '--stdio'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
         // cmd.exe looks in the current directory before PATH: neither there nor anywhere a repository can write.
-        expect(windows.spawn).toHaveBeenCalledWith('codex app-server --stdio', [], expect.objectContaining({
-            shell: true, cwd: os.homedir(), env: expect.objectContaining({ NoDefaultCurrentDirectoryInExePath: '1' }),
+        expect(windows.spawn).toHaveBeenCalledWith('"C:\\npm\\codex.cmd" app-server --stdio', [], expect.objectContaining({
+            shell: 'D:\\Windows\\System32\\cmd.exe', cwd: os.homedir(), env: expect.objectContaining({ NoDefaultCurrentDirectoryInExePath: '1' }),
         }));
         expect(windows.execFileSync).toHaveBeenCalledWith('D:\\Windows\\System32\\taskkill.exe', ['/pid', '4242', '/T', '/F'], expect.anything());
     });
@@ -365,6 +362,27 @@ describe('launching the Codex app-server', () => {
         const windows = host('win32');
         await expect(queryCodexDispatchReturn({ ...base, command: process.execPath, args: ['-e', '1'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
         expect(windows.spawn).toHaveBeenCalledWith(process.execPath, ['-e', '1'], expect.objectContaining({ shell: false }));
+    });
+
+    it('launches the catalog and child queries the same way, and ends their whole tree', async () => {
+        const catalog = host('win32');
+        const child = host('win32');
+        const query = { command: 'codex', args: ['app-server', '--stdio'], timeoutMs: 50 };
+        await expect(queryCodexModelCatalog({ ...query, host: catalog as unknown as ProcessHost })).rejects.toThrow(/timed out/);
+        await expect(queryCodexChildThreadObservation({ ...query, parentThreadId: 'p', childThreadId: 'c', host: child as unknown as ProcessHost })).rejects.toThrow(/timed out/);
+        for (const windows of [catalog, child]) {
+            expect(windows.spawn).toHaveBeenCalledWith('"C:\\npm\\codex.cmd" app-server --stdio', [], expect.objectContaining({
+                cwd: os.homedir(), env: expect.objectContaining({ NoDefaultCurrentDirectoryInExePath: '1' }),
+            }));
+            expect(windows.execFileSync).toHaveBeenCalledWith('D:\\Windows\\System32\\taskkill.exe', ['/pid', '4242', '/T', '/F'], expect.anything());
+        }
+    });
+
+    it('keeps the direct queries in the caller\'s process group on POSIX', async () => {
+        const posix = host('linux');
+        await expect(queryCodexModelCatalog({ command: 'codex', args: ['app-server', '--stdio'], timeoutMs: 50, host: posix as unknown as ProcessHost })).rejects.toThrow(/timed out/);
+        expect(posix.spawn).toHaveBeenCalledWith('codex', ['app-server', '--stdio'], expect.objectContaining({ shell: false, detached: false }));
+        expect(posix.execFileSync).not.toHaveBeenCalled();
     });
 
     posixOnly('leaves no grandchild behind when it times out', async () => {

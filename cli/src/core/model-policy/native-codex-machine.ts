@@ -1,6 +1,7 @@
 import { createHmac } from 'crypto';
 import { spawn } from 'child_process';
 import path from 'path';
+import { programPath } from '../program-path';
 
 export type CodexMachineFacts = {
     provenance: 'codex-app-server-config-account';
@@ -32,7 +33,7 @@ export function queryCodexMachineFacts(input: CodexMachineQuery): Promise<CodexM
         || !Number.isInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30000
         || typeof input.cwd !== 'string' || !path.isAbsolute(input.cwd) || !Buffer.isBuffer(input.key) || input.key.length !== 32) throw new Error('Codex machine query is invalid');
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, cwd: input.cwd });
+        const child = spawn(programPath(input.command), input.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, cwd: input.cwd });
         let settled = false;
         let buffer = '';
         let expectedId = 1;

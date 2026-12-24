@@ -11,12 +11,13 @@ import { assessDeclaredIndependence } from '../../core/tracks/ownership';
 import { gitCheckTrackId } from '../../core/tracks/git';
 import { readDescriptor } from '../../core/tracks/descriptor';
 import { runSupervisorWrapper } from './supervisor-wrapper';
+import { programPath } from '../../core/program-path';
 
 // Mismo patron que cli/src/commands/job/index.ts (branchOf/assertAuthenticatedCwd):
 // duplicado deliberadamente en vez de exportado desde job/index.ts, que no
 // expone esos helpers y no forma parte del alcance de esta task.
 function branchOf(cwd: string): string {
-    const b = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
+    const b = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
     if (b.length === 0) throw new Error('no hay rama actual (HEAD detached): el journal es por rama');
     return b;
 }

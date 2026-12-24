@@ -9,6 +9,7 @@ import { computeFingerprint, type FingerprintResult } from '../journal/fingerpri
 import { secureFs } from '../secure-fs/native-bridge';
 import { hasIssue148ReviewProvenance, type HistoricalReviewRecord } from './historical-provenance';
 import type { VerificationItem } from '../journal/types';
+import { programPath } from '../program-path';
 
 export type MigrationState = 'supported-completion' | 'planning-required' | 'blocked';
 export type MigrationTask = Readonly<{ id: string; state: 'completed' | 'pending' | 'unstarted'; missing: string[] }>;
@@ -73,7 +74,7 @@ function declaredCommit(text: string, taskId: string, cwd: string): string | und
     const end = text.indexOf('\n### Task ', start + 1); const section = text.slice(start, end < 0 ? text.length : end);
     const sha = /^Commit:\s*([a-f0-9]{7,40})\s*$/mi.exec(section)?.[1]; if (!sha) return undefined;
     const files = taskFiles(text, taskId);
-    try { const full = execFileSync('git', ['rev-parse', '--verify', `${sha}^{commit}`], { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).trim(); execFileSync('git', ['merge-base', '--is-ancestor', full, 'HEAD'], { cwd, stdio: 'pipe', timeout: 2000 }); const changed = execFileSync('git', ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', full], { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).split(/\r?\n/).filter(Boolean); return files.length > 0 && changed.length > 0 && files.every(file => changed.includes(file)) ? full : undefined; } catch { return undefined; }
+    try { const full = execFileSync(programPath('git'), ['rev-parse', '--verify', `${sha}^{commit}`], { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).trim(); execFileSync(programPath('git'), ['merge-base', '--is-ancestor', full, 'HEAD'], { cwd, stdio: 'pipe', timeout: 2000 }); const changed = execFileSync(programPath('git'), ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', full], { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).split(/\r?\n/).filter(Boolean); return files.length > 0 && changed.length > 0 && files.every(file => changed.includes(file)) ? full : undefined; } catch { return undefined; }
 }
 function readContainedRegularFile(root: string, relative: string, maximum: number, label: string): Buffer {
     if (path.isAbsolute(relative) || path.win32.isAbsolute(relative)) throw new Error(`${label} must be relative`);
@@ -100,7 +101,7 @@ export function collectMigrationFacts(planPath: string, cwd: string, issueLinks:
     // Git can prove ancestry for a SHA only when the durable task obligation
     // names that SHA. The current journal schema has no task commit field, so
     // history is deliberately not borrowed across tasks.
-    try { execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }); } catch { /* no Git fact */ }
+    try { execFileSync(programPath('git'), ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }); } catch { /* no Git fact */ }
     let journal; try { journal = readJournal(root, detectBranch(root)); } catch { journal = { state: null, corrupt: true }; }
     const diagnostics: string[] = [];
     if (!journal.state || journal.corrupt) diagnostics.push('journal-missing-or-corrupt');
@@ -185,7 +186,7 @@ export function collectIssue148HistoricalFacts(historicalRoot: string, issueLink
     const root = fs.realpathSync(historicalRoot);
     const expected = path.join(path.dirname(fs.realpathSync(process.cwd())), 'codex-issue-148-awm-facts');
     if (root !== expected) throw new Error('historical root is not the admitted issue-148 sibling worktree');
-    const branch = execFileSync('git', ['branch', '--show-current'], { cwd: root, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).trim();
+    const branch = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd: root, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).trim();
     if (branch !== 'codex/issue-148-awm-facts') throw new Error('historical root is not the admitted issue-148 branch');
     const issue126 = issueLinks.find(link => ISSUE_126.test(link));
     if (!issue126 || !safeIssue(issue126) || !issueLinks.some(link => safeIssue(link) && ISSUE_148.test(link))) throw new Error('issue-148 migration requires durable #126 and #148 links');
@@ -203,7 +204,7 @@ export function collectIssue148HistoricalFacts(historicalRoot: string, issueLink
     } catch { ledgerEntries = []; }
     const checkpoint = '81c008c5f681e6ecfe30a3fc73bf7b79d094c094';
     const ancestor = (() => { try {
-        for (const commit of ['91047f5041a447b85243ea25b91652aef41151bd', '1207e61c5b206ad8693f5c5d6b9ab5ab19cd8a6f', checkpoint]) execFileSync('git', ['merge-base', '--is-ancestor', commit, 'HEAD'], { cwd: root, stdio: 'pipe', timeout: 2000 });
+        for (const commit of ['91047f5041a447b85243ea25b91652aef41151bd', '1207e61c5b206ad8693f5c5d6b9ab5ab19cd8a6f', checkpoint]) execFileSync(programPath('git'), ['merge-base', '--is-ancestor', commit, 'HEAD'], { cwd: root, stdio: 'pipe', timeout: 2000 });
         return true;
     } catch { return false; } })();
     const taskOneStart = text.search(/^### Task 1:/m);
@@ -214,10 +215,10 @@ export function collectIssue148HistoricalFacts(historicalRoot: string, issueLink
     const currentTaskOneFiles = (() => {
         if (taskOneFiles.size === 0) return false;
         try {
-            const checkpointFiles = execFileSync('git', ['ls-tree', '--name-only', '-r', checkpoint, '--', ...taskOneFiles], { cwd: root, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).trim().split('\n');
+            const checkpointFiles = execFileSync(programPath('git'), ['ls-tree', '--name-only', '-r', checkpoint, '--', ...taskOneFiles], { cwd: root, encoding: 'utf8', stdio: 'pipe', timeout: 2000 }).trim().split('\n');
             if ([...taskOneFiles].some(file => !checkpointFiles.includes(file))) return false;
-            execFileSync('git', ['diff', '--quiet', checkpoint, '--', ...taskOneFiles], { cwd: root, stdio: 'pipe', timeout: 2000 });
-            execFileSync('git', ['diff', '--cached', '--quiet', checkpoint, '--', ...taskOneFiles], { cwd: root, stdio: 'pipe', timeout: 2000 });
+            execFileSync(programPath('git'), ['diff', '--quiet', checkpoint, '--', ...taskOneFiles], { cwd: root, stdio: 'pipe', timeout: 2000 });
+            execFileSync(programPath('git'), ['diff', '--cached', '--quiet', checkpoint, '--', ...taskOneFiles], { cwd: root, stdio: 'pipe', timeout: 2000 });
             return true;
         } catch { return false; }
     })();

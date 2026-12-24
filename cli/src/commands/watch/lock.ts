@@ -7,6 +7,7 @@ import { supervisorLockPath } from '../../core/journal/paths';
 import { captureSelfRef, refIsAlive, EXEC_STDIO } from '../../core/journal/process';
 import { isWellFormedProcessRef, ProcessRef } from '../../core/journal/types';
 import { fsyncDirSync } from '../../core/atomic-file';
+import { programPath } from '../../core/program-path';
 
 /** Identidad indemostrable en el lock: BLOQUEAR con error DISTINTO — el
  *  operador decide con evidencia; el codigo jamas reclama lo que no puede
@@ -70,7 +71,7 @@ export function verifyBranchInvariant(repoRoot: string, journalBranch: string): 
     // relayea el stderr del subproceso git al stderr DEL SUPERVISOR — si ese fd es
     // un pipe roto, el relay dispara un EPIPE no catcheable que crashea el proceso
     // ENTERO (verifyBranchInvariant corre en cada tick, via supervisor.ts).
-    const current = execFileSync('git', ['branch', '--show-current'], { cwd: repoRoot, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
+    const current = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd: repoRoot, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
     if (current !== journalBranch) {
         throw new Error(`BLOCKED: rama actual (${current}) != rama del journal (${journalBranch}) — cambio de rama con journal activo (R1.1)`);
     }

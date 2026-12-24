@@ -7,6 +7,7 @@ import type { JournalState, PlanBinding } from './types';
 import { attributableAuditFiles } from '../audit/read';
 import { AUDIT_DIR } from '../audit/schema';
 import { readJournal } from './store';
+import { programPath } from '../program-path';
 
 function sha(parts: string[]): string {
     return crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
@@ -24,7 +25,7 @@ const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 function git(cwd: string, args: string[]): string {
     try {
-        return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: MAX_GIT_OUTPUT_BYTES, stdio: EXEC_STDIO });
+        return execFileSync(programPath('git'), args, { cwd, encoding: 'utf8', maxBuffer: MAX_GIT_OUTPUT_BYTES, stdio: EXEC_STDIO });
     } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOBUFS' || (error as Error).message.includes('maxBuffer')) {

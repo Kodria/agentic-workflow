@@ -30,6 +30,8 @@ function restoreEnvironment(name: 'PATH' | 'PATHEXT', value: string | undefined)
 
 describe('runCommand — win32', () => {
     const originalPlatform = process.platform;
+    // Only a drive or a share is searched on Windows; elsewhere a doubled slash reads as one to that rule.
+    const pathEntry = (dir: string) => originalPlatform === 'win32' ? dir : `/${dir}`;
 
     beforeEach(() => {
         Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
@@ -61,7 +63,7 @@ describe('runCommand — win32', () => {
         const savedPathExt = process.env.PATHEXT;
         try {
             fs.writeFileSync(path.join(dir, 'tool.exe'), 'fixture');
-            process.env.PATH = dir;
+            process.env.PATH = pathEntry(dir);
             process.env.PATHEXT = '.CMD;.EXE';
             const child = fakeChild();
             mockSpawn.mockReturnValue(child);
@@ -83,7 +85,7 @@ describe('runCommand — win32', () => {
         const savedPathExt = process.env.PATHEXT;
         try {
             fs.writeFileSync(path.join(dir, 'tool.exe'), 'fixture');
-            process.env.PATH = dir;
+            process.env.PATH = pathEntry(dir);
             process.env.PATHEXT = '.EXE';
             const child = fakeChild();
             mockSpawn.mockReturnValue(child);
@@ -220,7 +222,7 @@ describe('runCommand — win32', () => {
         jest.advanceTimersByTime(1000);
 
         expect(mockExecFile).toHaveBeenCalledWith(
-            'taskkill', ['/pid', '4242', '/T', '/F'], expect.any(Function),
+            expect.stringMatching(/\\System32\\taskkill\.exe$/), ['/pid', '4242', '/T', '/F'], expect.any(Function),
         );
         // The win32 branch returns before ever reaching the POSIX fallback.
         expect(posixKillSpy).not.toHaveBeenCalled();
@@ -228,7 +230,7 @@ describe('runCommand — win32', () => {
         // Escalation to SIGKILL, then the post-kill grace that resolves regardless.
         jest.advanceTimersByTime(500);
         expect(mockExecFile).toHaveBeenCalledWith(
-            'taskkill', ['/pid', '4242', '/T', '/F'], expect.any(Function),
+            expect.stringMatching(/\\System32\\taskkill\.exe$/), ['/pid', '4242', '/T', '/F'], expect.any(Function),
         );
         expect(mockExecFile).toHaveBeenCalledTimes(2);
         expect(posixKillSpy).not.toHaveBeenCalled();

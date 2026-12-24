@@ -17,6 +17,7 @@ import type { CurrentnessReport } from '../../core/currentness/types';
 import { readEffectivePolicy } from '../../core/model-policy/store';
 import { routingSetupGuidance } from '../../core/model-policy/setup-readiness';
 import { evaluateAwmGitignorePolicy } from '../../core/awm-gitignore';
+import { programPath } from '../../core/program-path';
 
 /**
  * Preflight: can this project be gated at all?
@@ -548,7 +549,7 @@ function checkAwmGitignore(cwd: string): PreflightCheck {
 function checkHost(cwd: string): PreflightCheck {
     let remote: string;
     try {
-        remote = execFileSync('git', ['remote', 'get-url', 'origin'], {
+        remote = execFileSync(programPath('git'), ['remote', 'get-url', 'origin'], {
             cwd,
             encoding: 'utf-8',
             stdio: ['ignore', 'pipe', 'ignore'], // no origin / not a repo prints to stderr — keep it off the operator's screen

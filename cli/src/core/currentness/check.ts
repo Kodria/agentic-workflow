@@ -4,6 +4,7 @@ import { CLI_PACKAGE_NAME, cliVersion } from '../cli-version';
 import { listRegistries, type RegistrySource } from '../registries';
 import { readPreferences } from '../../utils/config';
 import type { CurrentnessComponent, CurrentnessDeps, CurrentnessReport, GitTransport } from './types';
+import { programPath } from '../program-path';
 
 const execFileAsync = promisify(execFile);
 const TIMEOUT_MS = 2_000;
@@ -89,7 +90,7 @@ function iso(now: () => number): string {
 }
 
 const defaultGit: GitTransport = async (cwd, args, options) => {
-    const result = await execFileAsync('git', args, {
+    const result = await execFileAsync(programPath('git'), args, {
         cwd,
         timeout: options.timeoutMs,
         maxBuffer: options.maxOutputBytes,

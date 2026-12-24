@@ -23,6 +23,7 @@ import { queryLocalCodexScope } from '../../core/model-policy/local-codex-scope'
 import { queryLocalEventScope } from '../../core/model-policy/local-event-scope';
 import type { EventReceipt, EventScope } from '../../core/model-policy/capabilities-v2';
 import type { ImplementerProfile, RoutingRole } from '../../core/model-policy/types';
+import { programPath } from '../../core/program-path';
 
 const SUPPORTED_SCHEMA = 'compact-slices/v1, compact-slices/v2';
 const MAX_PATH_LENGTH = 4096;
@@ -47,7 +48,7 @@ export interface PlanCommandDependencies {
 
 function journalObservation(cwd: string): { journalState: ReturnType<typeof readJournal>['state']; journalCorrupt: boolean } {
     try {
-        const branch = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+        const branch = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
         if (!branch) return { journalState: null, journalCorrupt: true };
         const journal = readJournal(cwd, branch);
         return { journalState: journal.state, journalCorrupt: journal.corrupt };

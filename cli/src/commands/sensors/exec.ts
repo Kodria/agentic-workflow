@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { isWindowsNative } from '../../core/paths';
+import { programPath, searchDirectories, unresolvedProgram } from '../../core/program-path';
 import type { StructuredCommand } from './compatibility/types';
 
 /** Outcome of a sensor command. Never throws — every failure mode is a field. */
@@ -81,7 +82,7 @@ function decodeBoundedOutput(buffer: Buffer): string {
 function killTree(pid: number, signal: NodeJS.Signals): void {
     if (isWindowsNative()) {
         // Windows has no process groups in the POSIX sense; taskkill /T walks the tree.
-        try { execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => { /* best effort */ }); } catch { /* ignore */ }
+        try { execFile(programPath('taskkill'), ['/pid', String(pid), '/T', '/F'], () => { /* best effort */ }); } catch { /* ignore */ }
         return;
     }
     try {
@@ -183,7 +184,8 @@ function collectSpawn(input: SpawnInput, opts: ExecOptions): Promise<ExecResult>
 
         const child = input.shell
             ? spawn(input.executable, {
-                shell: true,
+                // Node would start `%ComSpec%`, or a bare `cmd.exe` without it.
+                shell: isWindowsNative() ? programPath('cmd.exe') : true,
                 cwd: opts.cwd,
                 detached: !isWindowsNative(),
                 env: sensorEnvironment(input.environment),
@@ -423,7 +425,7 @@ function resolveStructuredExecutable(command: StructuredCommand, cwd: string): s
         throw new Error('python environment executable is not a contained local regular file');
     } else if (path.isAbsolute(command.executable)) candidates.push(command.executable);
     else {
-        for (const entry of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) candidates.push(path.join(entry, command.executable));
+        for (const entry of searchDirectories()) candidates.push(path.join(entry, command.executable));
     }
     if (!isWindowsNative()) {
         const found = candidates.find(regularFile);
@@ -438,7 +440,7 @@ function resolveStructuredExecutable(command: StructuredCommand, cwd: string): s
         if (regularFile(candidate) && extensions.some(ext => lower.endsWith(ext))) return candidate;
         for (const extension of extensions) if (regularFile(candidate + extension)) return candidate + extension;
     }
-    return command.executable;
+    return unresolvedProgram(command.executable);
 }
 
 /** Execute a v2 command as an executable plus literal argv; it never starts a shell. */

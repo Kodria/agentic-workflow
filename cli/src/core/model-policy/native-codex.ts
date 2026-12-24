@@ -1,7 +1,7 @@
 import type { Selection } from './types';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import os from 'os';
-import path from 'path';
+import { programLaunch, programPath, type ProgramHost } from '../program-path';
 import { readCodexRolloutSelection } from './native-codex-rollout';
 import type { ObservedContext } from '../audit/events';
 import { assessReturn, dispatchIdOf, observedContext } from '../evidence/native-verdict';
@@ -98,7 +98,7 @@ export function normalizeCodexModelCatalog(value: unknown): CodexCatalogDiscover
     return { provenance: 'native-catalog', selections, nativeDispatchVerified: false, actualModelVerified: false };
 }
 
-export type CodexCatalogQuery = { command: string; args: string[]; timeoutMs: number };
+export type CodexCatalogQuery = { command: string; args: string[]; timeoutMs: number; host?: ProcessHost };
 
 export type CodexChildThreadQuery = CodexCatalogQuery & { parentThreadId: string; childThreadId: string; codexHome?: string };
 
@@ -112,7 +112,7 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
     const childThreadId = boundedText(input.childThreadId, 'child thread id');
     if (parentThreadId === childThreadId) throw new Error('Codex child and parent thread ids must differ');
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+        const { child, end } = launcher(input.command, input.args, input.host ?? thisHost(), DIRECT)();
         let settled = false;
         let buffer = '';
         let expectedId = 1;
@@ -120,7 +120,7 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            child.kill();
+            end();
             if (error) reject(error);
             else { nativeChildObservations.set(observed!, JSON.stringify(observed!)); resolve(observed!); }
         };
@@ -178,10 +178,12 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
 /** A controller thread carries its whole history; a child turn does not. */
 const MAX_THREAD_RESPONSE = 32 * 1024 * 1024;
 
-/** How processes are started and ended; injected to exercise another platform. */
-export interface ProcessHost { platform: NodeJS.Platform; spawn: typeof spawn; execFileSync: typeof execFileSync; }
+/** How processes are started and ended, and on what machine; injected to exercise another platform. */
+export interface ProcessHost extends ProgramHost { platform: NodeJS.Platform; spawn: typeof spawn; execFileSync: typeof execFileSync; }
 
-export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string; host?: ProcessHost };
+const thisHost = (): ProcessHost => ({ platform: os.platform(), spawn, execFileSync });
+
+export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string };
 
 export type CodexDispatchReturn =
     /** No single parent-child-turn relation can be established for the dispatch. */
@@ -277,40 +279,27 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
     return observed('final', origin, answer(turn), ran);
 }
 
-/** What `cmd.exe` passes through as written. */
-const SHELL_WORD = /^[A-Za-z0-9._=-]+$/;
-
-/** `taskkill` by its full name: a bare one is looked up in the current directory first. */
-function taskkillPath(): string {
-    const root = process.env.SystemRoot;
-    return path.win32.join(root && path.win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'taskkill.exe');
-}
+/** `ownGroup`: on POSIX, end its descendants with it. `stderr`: what becomes of the child's. */
+type LaunchMode = { ownGroup: boolean; stderr: 'pipe' | 'ignore' };
+const DIRECT: LaunchMode = { ownGroup: false, stderr: 'pipe' };
 
 /**
- * Starts the app-server and knows how to end everything it started. On Windows a
- * command looked up on PATH may be the npm `.cmd` shim, which only a shell can run:
- * it then gets nothing but plain words. `cmd.exe`, and the shim looking for `node`,
- * would search the current directory before PATH, and that is a checkout anyone can
- * commit a `codex.cmd` to: the shell starts elsewhere and is told not to look there.
- * The app-server reads threads from its own home and needs no checkout.
+ * Starts the app-server and knows how to end everything it started. On Windows programLaunch decides what runs
+ * (maybe the npm `.cmd` shim through `cmd.exe`), so the whole tree is ended with `taskkill`. The app-server reads
+ * threads from its own home and needs no checkout.
  */
-function launcher(command: string, args: string[], host: ProcessHost): () => { child: ChildProcessWithoutNullStreams; end: () => void } {
+function launcher(command: string, args: string[], host: ProcessHost, mode: LaunchMode): () => { child: ChildProcessWithoutNullStreams; end: () => void } {
     const windows = host.platform === 'win32';
-    const shell = windows && !/[\\/]/.test(command);
-    if (shell && ![command, ...args].every((word) => SHELL_WORD.test(word))) throw new Error('Codex dispatch query is invalid');
+    const launch = programLaunch(command, args, host);
     return () => {
-        // Its own process group on POSIX, so that ending it reaches its descendants.
-        const child = (shell
-            ? host.spawn([command, ...args].join(' '), [], {
-                stdio: ['pipe', 'pipe', 'ignore'], shell: true, windowsHide: true,
-                cwd: os.homedir(), env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' },
-            })
-            : host.spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false, windowsHide: true, detached: !windows })) as unknown as ChildProcessWithoutNullStreams;
+        const child = host.spawn(launch.file, launch.args, {
+            stdio: ['pipe', 'pipe', mode.stderr], shell: false, windowsHide: true, detached: !windows && mode.ownGroup, ...launch.options,
+        }) as ChildProcessWithoutNullStreams;
         const end = (): void => {
             try {
                 if (child.pid !== undefined) {
-                    if (windows) host.execFileSync(taskkillPath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-                    else process.kill(-child.pid, 'SIGKILL');
+                    if (windows) host.execFileSync(programPath('taskkill', host), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+                    else if (mode.ownGroup) process.kill(-child.pid, 'SIGKILL');
                 }
             } catch { /* already gone */ }
             child.kill();
@@ -326,7 +315,7 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
         || !Number.isInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30000) throw new Error('Codex dispatch query is invalid');
     const parentThreadId = boundedText(input.parentThreadId, 'parent thread id');
     const dispatchId = boundedText(input.dispatchId, 'dispatch id');
-    const launch = launcher(input.command, input.args, input.host ?? { platform: os.platform(), spawn, execFileSync });
+    const launch = launcher(input.command, input.args, input.host ?? thisHost(), { ownGroup: true, stderr: 'ignore' });
     return new Promise((resolve, reject) => {
         const { child, end } = launch();
         let settled = false;
@@ -398,7 +387,7 @@ export function queryCodexModelCatalog(input: CodexCatalogQuery): Promise<CodexC
         throw new Error('Codex catalog query is invalid');
     }
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+        const { child, end: stop } = launcher(input.command, input.args, input.host ?? thisHost(), DIRECT)();
         let settled = false;
         let buffer = '';
         let nextRequestId = 2;
@@ -409,7 +398,7 @@ export function queryCodexModelCatalog(input: CodexCatalogQuery): Promise<CodexC
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            child.kill();
+            stop();
             if (error) reject(error);
             else resolve(result!);
         };

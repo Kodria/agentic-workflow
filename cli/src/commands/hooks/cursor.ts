@@ -17,6 +17,7 @@ import { listRegistries } from '../../core/registries';
 import { compareSemver, machineVersionOpts, normalizePin } from '../../core/versioning';
 import { isSessionId, type HostEventOutcome } from '../../core/currentness/entry';
 import type { InstallOptions, InstallResult, UninstallResult, HookStatus, CheckResult } from './shared';
+import { programPath } from '../../core/program-path';
 
 /** Entrada `subagentStop` que captura dictámenes: comando directo, sin script del registry. */
 export const CURSOR_SUBAGENT_STOP_COMMAND = 'awm hooks cursor-subagent-stop';
@@ -93,7 +94,7 @@ export function assertCursorRegistryFloor(version: string | null): void {
 
 function syncDescribeExactTag(repoDir: string): string | null {
     try {
-        const out = execFileSync('git', ['describe', '--tags', '--exact-match', 'HEAD'], {
+        const out = execFileSync(programPath('git'), ['describe', '--tags', '--exact-match', 'HEAD'], {
             cwd: repoDir,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
