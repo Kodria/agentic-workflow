@@ -628,6 +628,63 @@ describe('ledger reviews, exposure and causes (LED-01, LED-02, LED-04)', () => {
         expect(listEntries(cwd, 'feat-x').find((item) => item.id === unconfirmed)?.resolved).toBeUndefined();
     });
 
+    const attributed = (cause: string) => groups().filter((group) => group.cause === cause);
+    const completed = (reviewId: string, over: Record<string, unknown> = {}, result = 'changes-requested') => {
+        start(reviewId, over);
+        end(reviewId, result);
+    };
+
+    test('unknown exposure yields unknown: a same-cause finding without it forbids claiming exclusivity', () => {
+        completed('R-a');
+        completed('R-b', {}, 'clean');
+        confirm(found('R-a', 'race'), 'missing-lock');
+        expect(attributed('missing-lock')).toEqual([expect.objectContaining({ kind: 'exclusive', reviewIds: ['R-a'] })]);
+        // R-c reported the same cause but nobody recorded what it saw.
+        addEntry(cwd, entry({ signature: 'also', reviewId: 'R-c', findingId: 'F-also' }));
+        confirm(listEntries(cwd, 'feat-x').slice(-1)[0].id!, 'missing-lock');
+        expect(attributed('missing-lock').map((group) => group.kind)).toEqual(['unattributed', 'unattributed']);
+    });
+
+    test('a same-cause finding without a reviewer also forbids claiming exclusivity', () => {
+        completed('R-a');
+        completed('R-b', {}, 'clean');
+        confirm(found('R-a', 'race'), 'missing-lock');
+        addEntry(cwd, entry({ signature: 'anonymous', exposure: V1 }));
+        confirm(listEntries(cwd, 'feat-x').slice(-1)[0].id!, 'missing-lock');
+        expect(attributed('missing-lock').map((group) => group.kind)).toEqual(['unattributed']);
+    });
+
+    test('coincidence needs a version both reviews recorded, in the same scope', () => {
+        completed('R-a');
+        completed('R-other-version', { version: V2 });
+        completed('R-other-scope', { scope: 'S6' });
+        // Both findings claim exposure V1, but the other review saw V2.
+        confirm(found('R-a', 'race'), 'missing-lock');
+        confirm(found('R-other-version', 'race-too'), 'missing-lock');
+        expect(attributed('missing-lock')).toEqual([expect.objectContaining({ kind: 'unattributed', reviewIds: ['R-a', 'R-other-version'] })]);
+        confirm(found('R-a', 'leak'), 'open-handle');
+        confirm(found('R-other-scope', 'leak-too'), 'open-handle');
+        expect(attributed('open-handle')).toEqual([expect.objectContaining({ kind: 'unattributed' })]);
+        confirm(found('R-a', 'drift'), 'stale-cache');
+        confirm(found('R-unrecorded', 'drift-too'), 'stale-cache');
+        expect(attributed('stale-cache')).toEqual([expect.objectContaining({ kind: 'unattributed' })]);
+        completed('R-b');
+        confirm(found('R-b', 'race-again'), 'missing-lock');
+        expect(attributed('missing-lock')).toEqual([expect.objectContaining({ kind: 'coincident', reviewIds: ['R-a', 'R-b', 'R-other-version'] })]);
+    });
+
+    test('a review whose own findings are unrecorded or unconfirmed is not proof of silence', () => {
+        completed('R-a');
+        completed('R-b');
+        confirm(found('R-a', 'race'), 'missing-lock');
+        // R-b asked for changes and nothing says which.
+        expect(attributed('missing-lock')).toEqual([expect.objectContaining({ kind: 'unattributed' })]);
+        const other = found('R-b', 'something');
+        expect(attributed('missing-lock')).toEqual([expect.objectContaining({ kind: 'unattributed' })]);
+        confirm(other, 'open-handle');
+        expect(attributed('missing-lock')).toEqual([expect.objectContaining({ kind: 'exclusive', reviewIds: ['R-a'] })]);
+    });
+
     test('an entry without a deferral is only resolved when its cause is being confirmed', () => {
         const id = found('R-a', 'race');
         expect(() => resolveById(cwd, 'feat-x', id, 'fixed')).toThrow(/not deferred/);

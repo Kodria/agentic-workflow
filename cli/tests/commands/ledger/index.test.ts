@@ -6,6 +6,7 @@ import { registerLedgerCommand } from '../../../src/commands/ledger';
 import { listEntries } from '../../../src/core/ledger/store';
 import { bindRun, openRun } from '../../../src/core/audit/binding';
 import { readRun } from '../../../src/core/audit/read';
+import { runCli } from '../../helpers/native-fixture';
 import { auditFile, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 
 function mkTmp(): string {
@@ -107,7 +108,7 @@ describe('awm ledger review timeline (LED-01)', () => {
 
     const ledger = (...argv: string[]) => run(argv, repo.root);
     const start = (id: string, role: string, round: number, digit: string, ...more: string[]) => ledger('review', 'start', '--branch', 'main',
-        '--review', id, '--phase', 'build', '--scope', 'S5', '--role', role, '--lens', 'robustness', '--round', String(round), '--version', version(digit), ...more);
+        '--review', id, '--phase', 'build', '--scope', 'S5', '--role', role, '--lens', 'robustness', '--round', String(round), '--reviewed-version', version(digit), ...more);
     const end = (id: string, result: string, ...more: string[]) => ledger('review', 'end', '--branch', 'main', '--review', id, '--result', result, ...more);
 
     test('all rounds: clean, incomplete and finding states keep role, version and round, and reach the run record', () => {
@@ -136,6 +137,19 @@ describe('awm ledger review timeline (LED-01)', () => {
         expect(events[4].data).toMatchObject({ reviewId: 'R3', findingId: 'F1' });
         expect(events[6].data).toMatchObject({ findingId: 'F1', how: 'fixed', causeRef: expect.stringMatching(/^sha256:/) });
         expect(fs.readFileSync(auditFile(repo.root, runId), 'utf8')).not.toContain('two writers');
+    });
+
+    test('the compiled binary records the reviewed version and the phase reaches the run record', () => {
+        const cli = (...argv: string[]) => runCli(['ledger', ...argv, '--branch', 'main'], repo.root);
+        const started = cli('review', 'start', '--review', 'R9', '--phase', 'build', '--scope', 'S5', '--role', 'code-quality',
+            '--reviewed-version', version('9'), '--run', runId);
+        expect(started).toMatchObject({ status: 0, stdout: '' });
+        const ended = cli('review', 'end', '--review', 'R9', '--result', 'clean');
+        expect(ended).toMatchObject({ status: 0, stdout: '' });
+        expect(JSON.parse(cli('reviews').stdout)).toEqual([expect.objectContaining({ reviewId: 'R9', version: version('9'), status: 'clean' })]);
+        const events = readRun(repo.root, runId).events.filter((event) => event.type.startsWith('review.'));
+        expect(events.map((event) => [event.type, event.phase])).toEqual([['review.start', 'build'], ['review.end', 'build']]);
+        expect(events[0].data).toMatchObject({ candidateDigest: version('9') });
     });
 
     test('a failing audit sink leaves the ledger written and the exit code untouched', () => {

@@ -93,28 +93,48 @@ export interface Attribution {
 
 const COMPLETED: readonly ReviewStatus[] = ['clean', 'changes-requested'];
 
+/** Whether a review recorded that it saw `exposure`, without contradicting itself. */
+const saw = (review: LedgerReview, exposure: string): boolean =>
+    review.version === exposure && review.scope !== null && review.status !== 'conflicting';
+
 /**
- * Agrupa los hallazgos con causa confirmada por causa y versión expuesta. Dos
- * revisiones con la misma causa sobre la misma versión coinciden; una sola es
- * exclusiva solo si otra revisión completada del mismo alcance vio esa versión y
- * no la reportó. Una línea de archivo compartida no dice nada.
+ * Whether a completed review is known not to have reported `cause`: it was clean, or
+ * every finding it asked for is recorded here with a confirmed cause, none of them this one.
+ */
+function silentOn(cause: string, review: LedgerReview, findings: readonly LedgerEntry[]): boolean {
+    if (!COMPLETED.includes(review.status)) return false;
+    const own = findings.filter((entry) => entry.reviewId === review.reviewId);
+    if (own.some((entry) => !entry.resolved?.cause || entry.resolved.cause === cause)) return false;
+    return review.status === 'clean' || (own.length > 0 && own.length >= (review.findingCount ?? 0));
+}
+
+/**
+ * Agrupa los hallazgos con causa confirmada por causa y versión expuesta. Coinciden
+ * dos revisiones que reportaron la misma causa y que además registraron haber visto
+ * esa versión en el mismo alcance. Una es exclusiva solo si todo reporte de la causa
+ * dice quién y sobre qué versión, y otra revisión completada del mismo alcance vio la
+ * versión y consta que no la reportó. Lo que no consta queda sin atribuir. Una línea
+ * de archivo compartida no dice nada.
  */
 export function attribute(entries: readonly LedgerEntry[], reviews: readonly LedgerReview[]): Attribution[] {
+    const findings = entries.filter((entry) => entry.polarity === 'finding');
     const groups = new Map<string, LedgerEntry[]>();
-    for (const entry of entries) {
-        if (entry.polarity !== 'finding' || !entry.resolved?.cause) continue;
+    for (const entry of findings) {
+        if (!entry.resolved?.cause) continue;
         const key = JSON.stringify([entry.resolved.cause, entry.exposure ?? null]);
         groups.set(key, [...(groups.get(key) ?? []), entry]);
     }
+    const unplaced = new Set(findings.filter((entry) => entry.resolved?.cause && (!entry.reviewId || !entry.exposure)).map((entry) => entry.resolved!.cause!));
     return [...groups.values()].map((group) => {
         const cause = group[0].resolved!.cause!;
         const exposure = group[0].exposure ?? null;
         const reviewIds = [...new Set(group.flatMap((entry) => (entry.reviewId ? [entry.reviewId] : [])))].sort();
-        const scopes = new Set(reviews.filter((review) => reviewIds.includes(review.reviewId)).map((review) => review.scope));
-        const silent = exposure !== null && reviews.some((review) => !reviewIds.includes(review.reviewId) && review.version === exposure
-            && scopes.has(review.scope) && COMPLETED.includes(review.status));
-        const kind = exposure === null || reviewIds.length === 0 ? 'unattributed' as const
-            : reviewIds.length > 1 ? 'coincident' as const : silent ? 'exclusive' as const : 'unattributed' as const;
+        const witnesses = exposure === null ? [] : reviews.filter((review) => reviewIds.includes(review.reviewId) && saw(review, exposure));
+        const scopes = witnesses.map((review) => review.scope);
+        const coincident = new Set(scopes).size < scopes.length;
+        const exclusive = reviewIds.length === 1 && witnesses.length === 1 && !unplaced.has(cause)
+            && reviews.some((review) => review.reviewId !== reviewIds[0] && saw(review, exposure!) && review.scope === scopes[0] && silentOn(cause, review, findings));
+        const kind = coincident ? 'coincident' as const : exclusive ? 'exclusive' as const : 'unattributed' as const;
         return { cause, exposure, kind, reviewIds, entryIds: group.flatMap((entry) => (entry.id ? [entry.id] : [])) };
     });
 }

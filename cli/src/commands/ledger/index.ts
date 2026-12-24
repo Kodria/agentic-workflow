@@ -6,7 +6,7 @@ import {
 import { addReviewRecord, attribute, listReviews } from '../../core/ledger/reviews';
 import { DEFECT_CLASS, DEFERRED_REASONS, LEDGER_REF, RESOLVED_HOWS, REVIEW_RESULTS } from '../../core/ledger/types';
 import { observeEvent } from '../../core/audit/binding';
-import { isModelId, opaqueRef } from '../../core/audit/schema';
+import { isModelId, isPhaseRef, opaqueRef } from '../../core/audit/schema';
 import { operationOf } from '../../core/audit/events';
 import type {
     LedgerEntry, Polarity, LedgerClass, Severity, DeferredReason, ResolvedHow,
@@ -21,7 +21,7 @@ interface AddOpts {
 
 interface ReviewOpts {
     branch?: string; review: string; run?: string; phase?: string; scope?: string; role?: string; lens?: string; round?: string;
-    version?: string; requestedModel?: string; result?: string; findingCount?: string; observedModel?: string;
+    reviewedVersion?: string; requestedModel?: string; result?: string; findingCount?: string; observedModel?: string;
 }
 
 interface ResolveOpts {
@@ -77,10 +77,11 @@ const within = (allowed: string[], value: string | undefined): string | undefine
  * Declaración del agente en el registro de la ejecución. De mejor esfuerzo: el
  * ledger ya quedó escrito y un sumidero que falla no cambia la salida (OBS-02).
  */
-function declare(cwd: string, runId: string | undefined, type: string, operationId: string, data: Record<string, unknown>): void {
+function declare(cwd: string, runId: string | undefined, type: string, operationId: string, data: Record<string, unknown>, phase?: string): void {
     if (runId === undefined) return;
     try {
-        observeEvent(cwd, runId, { type, operationId: operationOf(`ledger ${type}`, operationId), data });
+        // A phase the record's vocabulary does not admit is left out rather than losing the fact.
+        observeEvent(cwd, runId, { type, operationId: operationOf(`ledger ${type}`, operationId), phase: isPhaseRef(phase) ? phase : undefined, data });
     } catch {
         process.stderr.write('awm ledger: the run record was not updated\n');
     }
@@ -99,7 +100,8 @@ function registerReviewCommands(ledger: Command): void {
         .requiredOption('--role <role>', 'reviewer role')
         .option('--lens <lens>', 'quality lens')
         .option('--round <n>', 'review round', '1')
-        .option('--version <digest>', 'candidate digest (sha256:...) or commit reviewed')
+        // Not `--version`: the program's own version flag swallows it before this command sees it.
+        .option('--reviewed-version <digest>', 'candidate digest (sha256:...) or commit reviewed')
         .option('--requested-model <id>', 'model the review was requested with')
         .option('--run <id>', 'also declare it in the run record')
         .option('--branch <branch>', 'override branch (default: git current branch)')
@@ -108,14 +110,14 @@ function registerReviewCommands(ledger: Command): void {
             const record = addReviewRecord(cwd, branchOf(opts), {
                 event: 'start', reviewId: flag(opts.review, '--review'), at: new Date().toISOString(), runId: flag(opts.run, '--run'),
                 phase: flag(opts.phase, '--phase'), scope: flag(opts.scope, '--scope'), role: flag(opts.role, '--role'),
-                lens: flag(opts.lens, '--lens'), round: integer(opts.round, '--round'), version: flag(opts.version, '--version'),
+                lens: flag(opts.lens, '--lens'), round: integer(opts.round, '--round'), version: flag(opts.reviewedVersion, '--reviewed-version'),
                 requestedModel: flag(opts.requestedModel, '--requested-model'),
             });
             declare(cwd, record.runId, 'review.start', record.reviewId, {
                 reviewId: record.reviewId, role: within(AUDIT_ROLES, record.role), lens: within(AUDIT_LENSES, record.lens), round: record.round,
                 candidateDigest: record.version?.startsWith('sha256:') ? record.version : undefined, scope: record.scope,
                 requestedModel: isModelId(record.requestedModel) ? record.requestedModel : undefined,
-            });
+            }, record.phase);
         });
 
     review
@@ -133,7 +135,8 @@ function registerReviewCommands(ledger: Command): void {
             const cwd = process.cwd();
             const branch = branchOf(opts);
             const reviewId = flag(opts.review, '--review')!;
-            const runId = flag(opts.run, '--run') ?? listReviews(cwd, branch).find((item) => item.reviewId === reviewId)?.runId ?? undefined;
+            const started = listReviews(cwd, branch).find((item) => item.reviewId === reviewId);
+            const runId = flag(opts.run, '--run') ?? started?.runId ?? undefined;
             const record = addReviewRecord(cwd, branch, {
                 event: 'end', reviewId, at: new Date().toISOString(), runId, result,
                 findingCount: integer(opts.findingCount, '--finding-count'), observedModel: flag(opts.observedModel, '--observed-model'),
@@ -141,7 +144,7 @@ function registerReviewCommands(ledger: Command): void {
             declare(cwd, record.runId, 'review.end', record.reviewId, {
                 reviewId: record.reviewId, outcome: record.result, findingCount: record.findingCount ?? (record.result === 'clean' ? 0 : undefined),
                 observedModel: isModelId(record.observedModel) ? record.observedModel : undefined,
-            });
+            }, started?.phase ?? undefined);
         });
 
     ledger

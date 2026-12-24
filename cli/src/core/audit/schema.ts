@@ -177,9 +177,16 @@ const label = when((value) => isDigest(value) || isLabel(value));
 const planPath = when(isPlanRef);
 const findingId: Check = (value) => (typeof value === 'string' && FINDING_ID.test(value) ? findingRef(value) : undefined);
 /** Fase y paso del sobre: slug de flujo y además forma de ID. */
-const flowRef = when((value) => isFlowStepId(value) && isSafeId(value));
+const flowRef = when((value) => isPhaseRef(value));
+/** Whether `value` can stand as the phase or step of an event. */
+export function isPhaseRef(value: unknown): value is string {
+    return isFlowStepId(value) && isSafeId(value);
+}
 const matching = (pattern: RegExp): Check => when((value) => typeof value === 'string' && value.length <= MAX_ID && pattern.test(value) && !looksSecret(value));
-const sourceId = when((value) => isDigest(value) || (typeof value === 'string' && value.length <= MAX_ID && SOURCE_ID.test(value) && !looksSecret(value)));
+/** `CTX-…` or `SRC-…` as the plan and the constitution name a source. */
+export const isSourceId = (value: unknown): value is string =>
+    typeof value === 'string' && value.length <= MAX_ID && SOURCE_ID.test(value) && !looksSecret(value);
+const sourceId = when((value) => isDigest(value) || isSourceId(value));
 const defectClass = when((value) => isSafeId(value) && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value));
 const branchName = when((value) => typeof value === 'string' && sanitizeBranch(value) === value);
 const list = (item: Check, max = MAX_LIST): Check => (value) => {
@@ -302,6 +309,7 @@ const SHAPES = {
     'review.end': {
         reviewId: req(id), outcome: req(oneOf('clean', 'changes-requested', 'interrupted', 'no-response', 'unknown')),
         findingCount: added(count), findingIds: added(list(findingId, 32)), observedModel: added(model), captureMs: added(count),
+        hostVersion: added(when(isCliVersion)),
     },
     finding: { reviewId: req(id), findingId: req(findingId), severity: req(severity), defectClass: opt(defectClass), evidenceRef: opt(digest) },
     resolution: { findingId: req(findingId), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(digest) },
