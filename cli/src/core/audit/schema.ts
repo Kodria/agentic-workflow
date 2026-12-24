@@ -264,6 +264,8 @@ const flowHeader = nested({
 const severity = oneOf('blocker', 'important', 'minor', 'info');
 const reasonCode = oneOf(
     'not-applicable', 'cached', 'timeout', 'missing-tool', 'not-configured', 'user-skip', 'policy', 'dependency-failed', 'interrupted', 'error', 'unknown',
+    // Por qué se volvió a entregar contexto a un rol.
+    'needs-context', 'repair',
 );
 const signalName = oneOf('SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGABRT', 'SIGKILL', 'SIGSEGV', 'SIGPIPE', 'SIGTERM', 'other');
 /** Identificador de modelo de forma conocida; lo demás se desconoce, no se persiste. */

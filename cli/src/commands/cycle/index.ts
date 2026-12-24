@@ -1,6 +1,6 @@
 // cli/src/commands/cycle/index.ts
 //
-// `awm cycle open|bind|resume|observe|reserve|verdict`. La custodia la decide el checkout desde el
+// `awm cycle open|bind|resume|observe|reserve|capsule|verdict`. La custodia la decide el checkout desde el
 // que se invoca (no hay `--cwd`) y los diagnósticos nunca repiten entrada ni rutas.
 import { Command } from 'commander';
 import type { Readable } from 'stream';
@@ -16,6 +16,12 @@ import { refreshPendingCursor } from '../../core/evidence/cursor-verdict';
 import { computeHookStatus } from '../hooks/status';
 import { collectCodexVerdict } from '../../core/evidence/codex-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
+import { buildCapsule, type CapsuleRequest, type JournalRepair } from '../../core/evidence/capsule';
+import { boundRun } from '../../core/evidence/dispatch-record';
+import { currentBranch } from '../../core/changes/git';
+import { computeFingerprint } from '../../core/journal/fingerprint';
+import { readJournal } from '../../core/journal/store';
+import { affectedEvidence } from '../job/reconcile';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
 function registerSession(run: RunHandle): void {
@@ -49,6 +55,30 @@ const collect = (value: string, previous: string[]): string[] => [...previous, v
 interface ReserveOptions {
     run?: string; kind?: string; provider?: string; session?: string; scope?: string; phase?: string; role?: string; lens?: string; round?: string;
     implementer: string[]; plan?: string; requestedModel?: string;
+}
+
+/**
+ * The journal side of a correction: the finding's obligation and every obligation whose
+ * evidence has to be renewed. A journal verdict is what the controller declared; it only
+ * widens what gets examined, and never becomes a provider verdict.
+ */
+function journalRepair(run: string, verdictId: string): JournalRepair {
+    const { root } = boundRun(process.cwd(), run);
+    const branch = currentBranch(root);
+    const state = branch === null ? null : readJournal(root, branch).state;
+    const verdict = state?.verdicts.find((item) => item.id === verdictId);
+    const task = state?.tasks.find((item) => item.reviewObligations.some((obligation) => obligation.id === verdict?.obligationId));
+    const obligation = task?.reviewObligations.find((item) => item.id === verdict?.obligationId);
+    if (!state || !verdict || !task || !obligation || verdict.result === 'pass') {
+        throw new AuditError('invalid-event', '--repairs must name an adverse verdict of this journal or a review dispatch of this run');
+    }
+    const affected = affectedEvidence(state, (argv, paths, cwd) => {
+        try { return computeFingerprint(root, argv, paths, cwd).fingerprint; } catch { return null; }
+    });
+    return {
+        verdictId, obligationId: obligation.id, reviewer: obligation.kind === 'spec' ? 'specification' : 'code-quality',
+        renew: affected.map((item) => item.obligationId), beyondTask: affected.some((item) => item.taskId !== task.id),
+    };
 }
 
 /** La sesión que hará el despacho: la declarada o la que Claude Code expone a sus comandos. */
@@ -181,6 +211,33 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             });
             // Antes de despachar: sin captura el encargo puede hacerse, pero quedará pendiente.
             emit({ ...reservation, capture: captureCapability(provider) });
+        }));
+
+    cycle
+        .command('capsule')
+        .description('print the ephemeral Evidence Capsule v1 of one role for the current candidate')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--role <role>', 'implementer | specification | code-quality | fidelity | quality-lens | design-fidelity')
+        .option('--slice <id>', 'slice the capsule is about')
+        .option('--branch', 'branch-level scope (integration and QA)')
+        .option('--plan <path>', 'verified plan (default: the plan bound to the run)')
+        .option('--base <sha>', 'commit the diff starts from (default: base of the run)')
+        .option('--lens <lens>', 'review lens')
+        .option('--dispatch <id>', 'reservation this capsule accompanies')
+        .option('--report <path>', 'implementer report (specification only)')
+        .option('--design <path>', 'design artifact (repeatable)', collect, [] as string[])
+        .option('--context <id>', 'selective CTX card that applies, or none (repeatable)', collect, [] as string[])
+        .option('--retrieve <ref>', 'id or path a NEEDS_CONTEXT asked for; all of them in one call (repeatable)', collect, [] as string[])
+        .option('--repairs <id>', 'review dispatch, or adverse journal verdict, that a correction answers')
+        .action((options: CapsuleRequest & { run?: string }) => guarded('capsule', () => {
+            const id = runId(options.run);
+            const repairs = optional(options.repairs, '--repairs');
+            const journal = repairs?.startsWith('verd-') ? journalRepair(id, repairs) : undefined;
+            emit(buildCapsule(process.cwd(), id, {
+                ...options, role: required(options.role, '--role'), repairs: journal ? undefined : repairs, journal,
+                slice: optional(options.slice, '--slice'), plan: optional(options.plan, '--plan'), base: optional(options.base, '--base'),
+                lens: optional(options.lens, '--lens'), dispatch: optional(options.dispatch, '--dispatch'), report: optional(options.report, '--report'),
+            }));
         }));
 
     cycle

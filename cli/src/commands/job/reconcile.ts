@@ -1,7 +1,8 @@
 // LA UNICA matriz de recuperacion (design R3.3 = R1.8, sin excepciones).
 import fs from 'fs';
 import crypto from 'crypto';
-import type { Job, JobResult, JournalState } from '../../core/journal/types';
+import type { Job, JobResult, JournalState, ReviewObligation } from '../../core/journal/types';
+import type { FingerprintNow } from './gate';
 import { refIsAlive } from '../../core/journal/process';
 import { replayVerdict, resultPath } from './exec-wrapper';
 
@@ -101,4 +102,32 @@ export function materializeRetry(state: JournalState, jobId: string): Job {
         if (item.satisfiedBy === old.id) item.satisfiedBy = fresh.id;
     }
     return fresh;
+}
+
+export interface AffectedEvidence {
+    obligationId: string; taskId: string; kind: ReviewObligation['kind']; verdictId: string;
+    /** `adverse`: the finding itself. `stale`: what it was decided on has changed since. */
+    reason: 'adverse' | 'stale';
+}
+
+/**
+ * The review obligations whose verdict no longer satisfies them after a correction (EJE-06),
+ * across every task of the journal: a changed dependency renews evidence of tasks that did
+ * not own the finding. An obligation without a verdict is simply still open and not listed.
+ */
+export function affectedEvidence(state: JournalState, fingerprintNow: FingerprintNow): AffectedEvidence[] {
+    const affected: AffectedEvidence[] = [];
+    for (const task of state.tasks) {
+        for (const obligation of task.reviewObligations) {
+            const verdict = state.verdicts.find((item) => item.id === obligation.verdictId);
+            if (verdict === undefined) continue;
+            const now = verdict.result === 'pass' ? fingerprintNow(verdict.argv, verdict.paths, verdict.cwd) : null;
+            if (verdict.result === 'pass' && now === verdict.fingerprint) continue;
+            affected.push({
+                obligationId: obligation.id, taskId: task.id, kind: obligation.kind, verdictId: verdict.id,
+                reason: verdict.result === 'pass' ? 'stale' : 'adverse',
+            });
+        }
+    }
+    return affected;
 }

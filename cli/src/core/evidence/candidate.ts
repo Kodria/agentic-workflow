@@ -7,6 +7,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { AUDIT_DIR } from '../audit/schema';
 import { execGit } from '../changes/git-env';
 import { RUNTIME_STATE_EXCLUDES } from '../changes/worktree';
 
@@ -44,6 +45,31 @@ function worktreeEntry(root: string, file: string): string {
         return `module:${git(full, ['rev-parse', 'HEAD']).trim()}:${crypto.createHash('sha256').update(git(full, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD'])).update(git(full, ['status', '--porcelain', '-z'])).digest('hex')}`;
     }
     return `other:${stats.isDirectory() ? 'directory' : 'special'}`;
+}
+
+/**
+ * What the candidate changes against `base` (staged, unstaged and new files), each path with a
+ * digest of its index entry and worktree content, so two candidates can be compared file by
+ * file. The record of a run is never an input.
+ */
+export function candidateChanges(root: string, base: string): Record<string, string> {
+    if (!/^[0-9a-f]{40,64}$/.test(base)) throw new Error('candidate base must be a commit id');
+    const diff = ['-c', 'diff.relative=false', 'diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z'];
+    const names = [
+        ...git(root, [...diff, base, '--']).split('\0'),
+        ...git(root, [...diff, '--cached', base, '--']).split('\0'),
+        ...git(root, ['ls-files', '-o', '--exclude-standard', '-z', '--full-name']).split('\0'),
+    ].filter((file) => file && !excluded(file, null) && !file.startsWith(`${AUDIT_DIR}/`));
+    const index = new Map<string, string>();
+    for (const record of git(root, ['ls-files', '-s', '-z', '--full-name']).split('\0')) {
+        const tab = record.indexOf('\t');
+        if (tab >= 0) index.set(record.slice(tab + 1), `${index.get(record.slice(tab + 1)) ?? ''}${record.slice(0, tab)};`);
+    }
+    const changes: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const file of [...new Set(names)].sort()) {
+        changes[file] = crypto.createHash('sha256').update(`${index.get(file) ?? ''}\0${worktreeEntry(root, file)}`).digest('hex');
+    }
+    return changes;
 }
 
 /** Huella `sha256:` del candidato en `root`. Lanza si git no puede enumerarlo: nunca adivina. */

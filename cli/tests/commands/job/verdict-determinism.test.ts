@@ -8,6 +8,16 @@ import { initJournal, readJournal } from '../../../src/core/journal/store';
 import { emitRequest, listPendingRequests } from '../../../src/core/journal/requests';
 import { consumePendingRequests } from '../../../src/commands/watch/apply';
 import { computeGate } from '../../../src/commands/job/gate';
+import { repairDelta } from '../../../src/core/evidence/capsule-repair';
+import { affectedEvidence } from '../../../src/commands/job/reconcile';
+import { computeFingerprint } from '../../../src/core/journal/fingerprint';
+import type { Capsule } from '../../../src/core/evidence/capsule';
+import { childIdentity } from '../../../src/core/evidence/dispatch-record';
+import { reserveDispatch } from '../../../src/core/evidence/dispatch-store';
+import { assessReturn, messageDigest } from '../../../src/core/evidence/native-verdict';
+import { settleReturn } from '../../../src/core/evidence/settlement';
+import { field, makeCapsuleRepo, PLAN, type CapsuleRepo } from '../../helpers/capsule-fixture';
+import { block, runCli } from '../../helpers/native-fixture';
 
 // Fix 3 (post-implementation-qa): `job verdict`'s verdictId era
 // Date.now()+random en cada invocacion aunque idempotencyKey ya era
@@ -148,5 +158,116 @@ describe('verdict idempotencyKey alineada en scope con verdictId (regresion adve
         const s = readJournal(repo, 'rama').state!;
         expect(s.fixes.find((f) => f.verdictId === verdictIdFail)!.closed).toBe(true);
         expect(computeGate(s, false, fpNull).reasons.some((r) => r.category === 'open-fix')).toBe(false);
+    });
+});
+
+// EJE-06: after a correction, evidence bound to a dependency that changed is renewed and the
+// examined scope widens. Journal path here; the native path is exercised alongside it.
+describe('repair delta (EJE-06)', () => {
+    let repo: CapsuleRepo;
+    let branch: string;
+
+    beforeEach(() => {
+        repo = makeCapsuleRepo();
+        branch = repo.git('rev-parse', '--abbrev-ref', 'HEAD');
+    });
+    afterEach(() => { repo.cleanup(); });
+
+    const fingerprintNow = (argv: string[], paths: string[], cwd: string): string => computeFingerprint(repo.root, argv, paths, cwd).fingerprint;
+    const capsuleCli = (args: string[]) => {
+        const result = runCli(['cycle', 'capsule', '--run', repo.runId, '--plan', PLAN, '--context', 'none', ...args], repo.root);
+        if (result.status !== 0) throw new Error(result.stderr);
+        return JSON.parse(result.stdout) as Capsule;
+    };
+    const verdict = async (generation: string, obligation: string, result: 'pass' | 'fail'): Promise<string> => {
+        const out = await run(['verdict', '--generation', generation, '--obligation', obligation, '--result', result, '--detail', 'd'], repo.root);
+        expect(out.error).toBeNull();
+        consumePendingRequests(repo.root, branch, generation);
+        return (JSON.parse(out.out) as { verdictId: string }).verdictId;
+    };
+    const register = (taskId: string): void => {
+        emitRequest(repo.root, branch, {
+            kind: 'register-entity', generationToken: 'g0', idempotencyKey: `reg-${taskId}`,
+            payload: { entity: 'task', taskId, title: 't', verificationPlan: [], reviewObligations: [{ id: `${taskId}-spec`, kind: 'spec' }, { id: `${taskId}-quality`, kind: 'quality' }] },
+        });
+        consumePendingRequests(repo.root, branch, 'g0');
+    };
+
+    it('a changed dependency invalidates the other task verdict and widens the examined scope', async () => {
+        initJournal(repo.root, branch);
+        register('S1');
+        register('S2');
+        repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 1;\n");
+        const first = capsuleCli(['--slice', 'S1', '--role', 'code-quality']);
+        await verdict('g1', 'S2-quality', 'pass');
+        const failed = await verdict('g1', 'S1-quality', 'fail');
+        expect(affectedEvidence(readJournal(repo.root, branch).state!, fingerprintNow).map((item) => [item.obligationId, item.reason]))
+            .toEqual([['S1-quality', 'adverse']]);
+
+        repo.write('src/dep.ts', 'export const dep = 2;\n');
+        expect(affectedEvidence(readJournal(repo.root, branch).state!, fingerprintNow).map((item) => [item.obligationId, item.reason]))
+            .toEqual([['S1-quality', 'adverse'], ['S2-quality', 'stale']]);
+
+        const repair = capsuleCli(['--slice', 'S1', '--role', 'code-quality', '--repairs', failed]);
+        expect(repair.candidate).not.toBe(first.candidate);
+        expect(repair.renew).toEqual(['S1-quality', 'S2-quality']);
+        expect(repair.fallback).toBe('full-context: uncertain-cross-cutting-impact');
+        const evidence = field(repair.capsule, 'evidence');
+        expect(evidence).toContain(`cause: ${failed} | S1-quality`);
+        expect(evidence).toMatch(/delta: src\/dep\.ts$/m);
+        expect(evidence).toMatch(/consumer: src\/consumer\.ts$/m);
+        // Ids of the obligations to renew go to the controller, not into another reviewer's premise.
+        expect(repair.capsule).not.toContain('S2-quality');
+
+        // Asking again, even after an ordinary delivery of the corrected candidate, keeps the same delta.
+        capsuleCli(['--slice', 'S1', '--role', 'code-quality']);
+        const again = capsuleCli(['--slice', 'S1', '--role', 'code-quality', '--repairs', failed]);
+        expect(field(again.capsule, 'evidence')).toMatch(/delta: src\/dep\.ts$/m);
+        expect(field(again.capsule, 'evidence')).toMatch(/consumer: src\/consumer\.ts$/m);
+    });
+
+    it('widens when consumers cannot be resolved from relative imports alone', () => {
+        const base = repo.git('rev-parse', 'HEAD');
+        const widen = (): boolean => repairDelta({
+            root: repo.root, base, current: { 'src/feature.ts': 'b' }, previous: { base, changes: { 'src/feature.ts': 'a' } },
+            scope: 'S1', slices: [], sources: [],
+        }).widen;
+        expect(widen()).toBe(false);
+        repo.write('tsconfig.json', '{ "compilerOptions": { "paths": { "@/*": ["src/*"] } } }\n');
+        expect(widen()).toBe(true);
+    });
+
+    it('a correction inside the reviewed surface stays bounded; one outside it widens', () => {
+        const reserve = (): string => reserveDispatch(repo.root, repo.runId, {
+            kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'S1', phase: 'build', role: 'code-quality', implementers: ['parent'],
+        }).dispatchId;
+        const reject = (dispatchId: string): void => {
+            const message = block(dispatchId, 'changes-requested', ['F1']);
+            expect(settleReturn(repo.root, repo.runId, {
+                provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
+                source: 'codex-thread-read', returned: assessReturn(message), fingerprint: messageDigest(message), conflict: false, interrupted: false,
+            }).acceptedAsVerdict).toBe(true);
+        };
+        repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 1;\n");
+        const first = capsuleCli(['--slice', 'S1', '--role', 'code-quality']);
+        const reviewed = reserve();
+        reject(reviewed);
+
+        // The fix touches what was reviewed and adds its own test: nothing beyond that limit.
+        repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 2;\n");
+        repo.write('src/feature.test.ts', "import { feature } from './feature';\nexport const check = feature;\n");
+        const bounded = capsuleCli(['--slice', 'S1', '--role', 'code-quality', '--repairs', reviewed]);
+        expect(bounded.candidate).not.toBe(first.candidate);
+        expect(bounded.fallback).toBe('selective');
+        expect(field(bounded.capsule, 'evidence')).toContain(`cause: ${reviewed} | F1`);
+        expect(field(bounded.capsule, 'evidence')).toContain('delta: src/feature.test.ts');
+        expect(bounded.renew).toEqual([reviewed]);
+
+        // Another reviewer does not receive that finding as a premise.
+        expect(() => capsuleCli(['--slice', 'S1', '--role', 'specification', '--repairs', reviewed])).toThrow(/invalid-event/);
+
+        repo.write('docs/design.md', '# Design\n\n## 1. Contract\n\n| EJE-01 | changed |\n| VAL-03 | changed |\n');
+        const widened = capsuleCli(['--slice', 'S1', '--role', 'code-quality', '--repairs', reviewed]);
+        expect(widened.fallback).toBe('full-context: uncertain-cross-cutting-impact');
     });
 });

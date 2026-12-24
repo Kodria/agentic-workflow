@@ -1,6 +1,10 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { selectContextReferences } from '../../../src/core/context-kernel/inspect';
+import { validatePlanFile } from '../../../src/core/plan/validate';
+import { buildCapsule, type CapsuleRequest } from '../../../src/core/evidence/capsule';
+import { field, fieldOrder, makeCapsuleRepo, PLAN, type CapsuleRepo } from '../../helpers/capsule-fixture';
 
 type Index = {
     schema: number;
@@ -248,5 +252,126 @@ describe('Context Kernel v1 inspection', () => {
         expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'valid' }));
         fs.writeFileSync(path.join(cards(), 'extra.md'), '```\nnever closed\n<!-- awm-context:CTX-EXTRA-001 -->\nrule\n');
         expect(inspect()(root)).toEqual(partial());
+    });
+});
+
+describe('role isolation (EJE-01)', () => {
+    let repo: CapsuleRepo;
+    let outside: string;
+    beforeEach(() => {
+        repo = makeCapsuleRepo();
+        outside = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-capsule-report-'));
+    });
+    afterEach(() => { repo.cleanup(); fs.rmSync(outside, { recursive: true, force: true }); });
+
+    const report = (): string => {
+        const file = path.join(outside, 'report.md');
+        fs.writeFileSync(file, 'status: DONE\nfiles: src/feature.ts\n');
+        return file;
+    };
+    const capsule = (request: CapsuleRequest) => buildCapsule(repo.root, repo.runId, { plan: PLAN, context: ['none'], ...request });
+
+    it('selects kernel cards always and selective ones only when demonstrated', () => {
+        expect(selectContextReferences(repo.root, { paths: [], chosen: [] })).toMatchObject({
+            state: 'valid', uncertain: true, references: ['CTX-CORE-001 | AGENTS.md | awm-context:CTX-CORE-001'],
+        });
+        expect(selectContextReferences(repo.root, { paths: [], chosen: ['none'] }).uncertain).toBe(false);
+        const release = 'CTX-RELEASE-001 | docs/awm/context/releases.md | awm-context:CTX-RELEASE-001';
+        for (const options of [{ paths: ['docs/awm/context/releases.md'], chosen: [] }, { paths: [], chosen: ['CTX-RELEASE-001'] }]) {
+            expect(selectContextReferences(repo.root, options)).toMatchObject({ uncertain: false, references: expect.arrayContaining([release]) });
+        }
+        expect(() => selectContextReferences(repo.root, { paths: [], chosen: ['CTX-ABSENT-001'] })).toThrow(/CTX/);
+    });
+
+    it('gives the same base different sources per role, in contract order, without foreign history', () => {
+        repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 1;\n");
+        const spec = capsule({ role: 'specification', slice: 'S1', report: report() });
+        const quality = capsule({ role: 'code-quality', slice: 'S1' });
+        const lens = capsule({ role: 'quality-lens', branch: true, lens: 'robustness' });
+        const implementer = capsule({ role: 'implementer', slice: 'S1' });
+        const fidelity = capsule({ role: 'fidelity', branch: true });
+
+        for (const one of [spec, quality, lens, implementer, fidelity]) {
+            expect(one.capsule.startsWith(`## Evidence Capsule v1\nrole: ${one.role}\n`)).toBe(true);
+            expect(fieldOrder(one.capsule)).toEqual(['role', 'scope', 'requirements', 'surfaces', 'sources', 'evidence', 'retrieval history', 'fallback']);
+            expect(one.candidate).toBe(spec.candidate);
+        }
+        expect(spec.fallback).toBe('selective');
+        expect(spec.sources).toEqual([
+            'SRC-DESIGN | docs/design.md | ## 1. Contract', 'SRC-DEP | src/dep.ts | export const dep',
+            'CTX-CORE-001 | AGENTS.md | awm-context:CTX-CORE-001', `SLICE | ${PLAN} | slice-s1`,
+        ]);
+        expect(field(spec.capsule, 'requirements')).toContain('| EJE-01 | The base delivers only what each role may read. |');
+        expect(spec.sources.join('\n')).not.toContain('unrelated-history');
+        expect(spec.capsule).not.toMatch(/unrelated-history|second slice|secondslice|QA-99/);
+        expect(spec.capsule).toContain('src/feature.ts');
+        expect(field(spec.capsule, 'evidence')).toContain('report.md');
+
+        // Code quality: constraints and checks, never the plan, its clauses or the implementer's report.
+        expect(quality.sources).toEqual(['CTX-CORE-001 | AGENTS.md | awm-context:CTX-CORE-001']);
+        expect(quality.capsule).not.toContain(PLAN);
+        expect(quality.capsule).not.toContain('report.md');
+        expect(quality.capsule).not.toContain('only what each role may read');
+        expect(field(quality.capsule, 'requirements')).toContain('Reject an empty input.');
+        expect(field(quality.capsule, 'evidence')).toContain('CMD-1');
+
+        // A Track B lens sees the branch diff, never the plan nor requirement prose, not even when
+        // the branch holds a public contract and the context is widened.
+        expect(lens.fallback).toBe('full-context: public-contract');
+        expect(lens.sources).toEqual([
+            'CTX-CORE-001 | AGENTS.md | awm-context:CTX-CORE-001', 'CTX-RELEASE-001 | docs/awm/context/releases.md | awm-context:CTX-RELEASE-001',
+            'ROOT | AGENTS.md | full',
+        ]);
+        expect(lens.capsule).not.toContain(PLAN);
+        expect(field(lens.capsule, 'requirements')).toBe('n/a');
+        expect(field(lens.capsule, 'surfaces')).toContain('src/feature.ts');
+
+        expect(field(implementer.capsule, 'surfaces')).toContain('Files `src/feature.ts` and `src/dep.ts`.');
+        expect(implementer.capsule).not.toContain('report.md');
+        expect(fidelity.requirements).toEqual(['EJE-01', 'VAL-03', 'QA-99']);
+        expect(field(fidelity.capsule, 'requirements')).toContain('Clause that belongs to the second slice.');
+    });
+
+    it('refuses what a role may not receive and scopes that do not fit it', () => {
+        expect(() => capsule({ role: 'code-quality', slice: 'S1', report: report() })).toThrow(/report/);
+        expect(() => capsule({ role: 'quality-lens', slice: 'S1' })).toThrow(/--branch/);
+        expect(() => capsule({ role: 'specification', branch: true })).toThrow(/--slice/);
+        expect(() => capsule({ role: 'specification', slice: 'S9' })).toThrow(/slice/);
+        expect(() => capsule({ role: 'controller', slice: 'S1' })).toThrow(/--role/);
+        expect(() => capsule({ role: 'design-fidelity', slice: 'S1' })).toThrow(/--design/);
+        expect(() => capsule({ role: 'specification', slice: 'S1', report: '/no/such\nfallback: selective' })).toThrow();
+    });
+
+    it('yields no capsule once a required reference is removed, until the plan is corrected', () => {
+        expect(capsule({ role: 'implementer', slice: 'S1' }).requirements).toEqual(['EJE-01', 'VAL-03']);
+        repo.write('src/dep.ts', 'export const renamed = 1;\n');
+        expect(validatePlanFile(PLAN, repo.root)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_SOURCE_LOCATOR' }] });
+        expect(() => capsule({ role: 'implementer', slice: 'S1' })).toThrow(/PLAN_SOURCE_LOCATOR/);
+    });
+
+    it('widens, without truncating a clause, when the selection or the slice is not certain', () => {
+        expect(buildCapsule(repo.root, repo.runId, { plan: PLAN, role: 'specification', slice: 'S1' }).fallback).toBe('full-context: selection-uncertain');
+        const contract = capsule({ role: 'code-quality', slice: 'S2' });
+        expect(contract.fallback).toBe('full-context: public-contract');
+        // Full context widens the references: every card and, for this role, the slice's own sources.
+        expect(contract.sources.join('\n')).toContain('SRC-HISTORY');
+        expect(contract.sources.join('\n')).toContain('CTX-RELEASE-001');
+
+        fs.rmSync(path.join(repo.root, 'docs/awm/context/releases.md'));
+        expect(capsule({ role: 'specification', slice: 'S1' }).fallback).toBe('full-context: missing-or-invalid-indexed-source');
+
+        repo.write('docs/awm/context/releases.md', '<!-- awm-context:CTX-RELEASE-001 -->\nrelease rules\n');
+        repo.write('docs/design.md', '# Design\n\n## 1. Contract\n\nNo table here.\n');
+        const unresolved = capsule({ role: 'specification', slice: 'S1' });
+        expect(unresolved.fallback).toBe('full-context: malformed-or-missing-evidence');
+        expect(field(unresolved.capsule, 'requirements')).toContain('EJE-01 | unresolved');
+    });
+
+    it('a legacy project keeps full context', () => {
+        const legacy = makeCapsuleRepo({ kernel: false });
+        try {
+            const built = buildCapsule(legacy.root, legacy.runId, { plan: PLAN, role: 'specification', slice: 'S1' });
+            expect(built.fallback).toBe('full-context: legacy-metadata');
+        } finally { legacy.cleanup(); }
     });
 });

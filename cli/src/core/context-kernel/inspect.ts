@@ -317,3 +317,33 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
     if (missing) return invalid(`partial index: ${missing}`);
     return { state: 'valid', schema: 1, index, fixedBytes };
 }
+
+export interface ContextSelection {
+    state: ContextKernelInspection['state'];
+    /** `CTX-ID | path | anchor` of the entries that demonstrably apply, in index order. */
+    references: string[];
+    /** Every reference of a valid index, for full context. */
+    all: string[];
+    /** A selective card was neither shown to apply nor declared not to. */
+    uncertain: boolean;
+}
+
+const referenceLine = (entry: ContextEntryV1): string => `${entry.id} | ${entry.path} | ${entry.anchor}`;
+
+/**
+ * Compact references for a role capsule. Kernel entries always apply. A selective one applies
+ * only when `paths` (the plan's own sources) names its card or the controller chose it; `none`
+ * declares that no other card applies. A choice that the index does not hold is an error.
+ */
+export function selectContextReferences(cwd: string, options: { paths: readonly string[]; chosen: readonly string[] }): ContextSelection {
+    const inspection = inspectContextKernel(cwd);
+    if (inspection.state !== 'valid') return { state: inspection.state, references: [], all: [], uncertain: false };
+    const { entries } = inspection.index;
+    const chosen = options.chosen.filter((id) => id !== 'none');
+    if (chosen.some((id) => !entries.some((entry) => entry.id === id))) throw new Error('a chosen CTX id is not in the Context Kernel index');
+    const applies = entries.filter((entry) => entry.tier === 'kernel' || chosen.includes(entry.id) || options.paths.includes(entry.path));
+    return {
+        state: 'valid', references: applies.map(referenceLine), all: entries.map(referenceLine),
+        uncertain: options.chosen.length === 0 && applies.length < entries.length,
+    };
+}

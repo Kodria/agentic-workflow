@@ -196,7 +196,7 @@ function writeFacts(cwd: string, { record: dispatch, effects }: Settled, observa
     const { sessionId } = observation;
     const observedModel = observation.observedModel ?? null;
     if (effects.context) contextDelivered(cwd, dispatch, sessionId, observation.context!, observedModel, captureMs);
-    if (effects.request !== null) contextRequested(cwd, dispatch, sessionId, observation.returned?.missingSource ?? null, effects.request, captureMs);
+    if (effects.request !== null) contextRequested(cwd, dispatch, sessionId, observation.returned?.missingSources ?? [], effects.request, captureMs);
     if (effects.end) reviewEnded(cwd, dispatch, sessionId, { ...effects.end, observedModel, hostVersion: dispatch.hostVersion, captureMs });
     if (effects.usage !== null) roleUsage(cwd, dispatch, sessionId, observation.usage!, { ordinal: effects.usage, observedModel, captureMs });
 }

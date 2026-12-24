@@ -13,6 +13,7 @@ export const VERDICT_TAG = 'AWM-VERDICT/1';
 export const DISPATCH_TAG = 'AWM-DISPATCH/1';
 export const MAX_VERDICT_LINE_BYTES = 4096;
 export const MAX_VERDICT_FINDINGS = 32;
+const MAX_REQUESTED_SOURCES = 64;
 /** Cota del mensaje examinado: un informe de revisión es compacto. */
 export const MAX_RETURN_BYTES = 1024 * 1024;
 
@@ -28,14 +29,20 @@ export type NativeReturn =
     | { kind: 'invalid'; body: string; reason: InvalidReason };
 export type BodyIssue = 'contradiction' | 'needs-context' | null;
 
+/** Todos los ID de fuente de las líneas `missing-source:`, separados por coma o espacio; el resto es texto libre. */
+function requestedSources(body: string): string[] {
+    const named = [...body.matchAll(/^[ \t]*missing-source:(.*)$/gm)].flatMap((match) => match[1].split(/[\s,]+/));
+    return [...new Set(named.filter(isSourceId))].slice(0, MAX_REQUESTED_SOURCES);
+}
+
 /** Lo único del retorno que se conserva: campos cerrados y una huella. */
 export interface ReturnSummary {
     kind: NativeReturn['kind'];
     verdict: Verdict | null;
     reason: InvalidReason | null;
     issue: BodyIssue;
-    /** La fuente que pide un `NEEDS_CONTEXT`, solo si es un ID de fuente. */
-    missingSource: string | null;
+    /** Las fuentes que pide un `NEEDS_CONTEXT`, en un único lote; solo las que son ID de fuente. */
+    missingSources: string[];
 }
 
 export const dispatchHeader = (dispatchId: string): string => `${DISPATCH_TAG} ${dispatchId}`;
@@ -149,8 +156,7 @@ export function assessReturn(message: unknown): ReturnSummary {
     if (claim.needsContext) issue = 'needs-context';
     else if (verdict && verdict.result !== 'interrupted'
         && (claim.broken || (claim.approves !== null && claim.approves !== (verdict.result === 'clean')))) issue = 'contradiction';
-    const requested = issue === 'needs-context' ? /^[ \t]*missing-source:[ \t]*(\S+)[ \t]*$/m.exec(parsed.body)?.[1] : undefined;
-    return { kind: parsed.kind, verdict, reason: parsed.kind === 'invalid' ? parsed.reason : null, issue, missingSource: isSourceId(requested) ? requested : null };
+    return { kind: parsed.kind, verdict, reason: parsed.kind === 'invalid' ? parsed.reason : null, issue, missingSources: issue === 'needs-context' ? requestedSources(parsed.body) : [] };
 }
 
 export const sameVerdict = (left: Verdict | null, right: Verdict | null): boolean =>

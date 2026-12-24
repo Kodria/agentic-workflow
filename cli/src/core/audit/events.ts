@@ -3,11 +3,12 @@
 // Productores tipados del archivo de auditoría. Todos son de mejor esfuerzo: un
 // sumidero que falla devuelve `false` y nunca cambia la salida ni el código de la
 // operación que observa (OBS-02). No añaden llamadas a modelos ni controles (OBS-04).
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import { journalDeclaresAuditRecord } from '../journal/fingerprint';
 import { appendRunEvents } from './binding';
-import { isModelId, opaqueRef, sha256, type AuditOrigin, type SessionProvider } from './schema';
+import { isModelId, isSafeId, opaqueRef, sha256, type AuditOrigin, type SessionProvider } from './schema';
 import { appendSessionEvents, resolveSession } from './sessions';
 
 /** Calls of one role recorded one by one; past this the role states how many and its totals stay unknown. */
@@ -138,11 +139,28 @@ export function contextDelivered(
     })]);
 }
 
-/** El rol pidió más contexto. Solo entra el ID de la fuente, si lo es; su motivo es texto libre. */
-export function contextRequested(cwd: string, review: ReviewRef, sessionId: string, sourceId: string | null, ordinal: number, captureMs: number): boolean {
+/** El rol pidió más contexto. Solo entran los ID de fuente; su explicación es texto libre. */
+export function contextRequested(cwd: string, review: ReviewRef, sessionId: string, sourceIds: string[], ordinal: number, captureMs: number): boolean {
     return emit(cwd, review.provider, sessionId, 'provider', [fact(review, sessionId, 'context', operationOf('context request', review.dispatchId), ordinal, {
-        sourceIds: sourceId === null ? undefined : [sourceId], expansions: ordinal + 1, captureMs,
+        sourceIds: sourceIds.length === 0 ? undefined : sourceIds, expansions: ordinal + 1, reason: 'needs-context', captureMs,
     })]);
+}
+
+/** Una cápsula entregada a un rol: identidades y decisiones, nunca su texto (diseño §9). */
+export interface CapsuleFact {
+    slice: string | null; dispatchId: string | null; candidateDigest: string;
+    /** ID de fuente entregados de entrada y por recuperación; una ruta solo entra como huella. */
+    sourceIds: string[]; retrievedIds: string[];
+    bytes: number; expansions: number; policy: string; reused: boolean; reason: 'needs-context' | 'repair' | 'cached' | null; captureMs: number;
+}
+
+export function capsuleDelivered(cwd: string, runId: string, delivered: CapsuleFact): boolean {
+    const { slice, dispatchId, candidateDigest, sourceIds, retrievedIds, reason, ...data } = delivered;
+    return recordLocalFacts(cwd, () => [{
+        type: 'context', operationId: crypto.randomUUID(), candidate: candidateDigest,
+        ids: { slice: slice !== null && isSafeId(slice) ? slice : null, dispatch: dispatchId },
+        data: { ...data, sourceIds: sourceIds.slice(0, 64), retrievedIds: retrievedIds.slice(0, 64), reason: reason ?? undefined },
+    }], { env: { AWM_RUN_ID: runId } });
 }
 
 export interface LocalFactsOptions {
