@@ -3,6 +3,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { launchBlock, type FrozenState } from '../../core/evidence/phase-state';
 import { readJournal, writeJournal } from '../../core/journal/store';
 import { logsDir } from '../../core/journal/paths';
 import { spawnStructured, argvDigest } from '../../core/journal/process';
@@ -156,7 +157,11 @@ export function collectAndReconcile(repoRoot: string, branch: string, opts: { re
     return { advanced, decisions: out.decisions };
 }
 
-export interface RunnerTickOutput { spawned: number; advanced: number; decisions: ReconcileDecision[]; }
+export interface RunnerTickOutput {
+    spawned: number; advanced: number; decisions: ReconcileDecision[];
+    /** The phase that kept this tick from launching any job, new or retried. */
+    omitted?: FrozenState;
+}
 
 /** `dispatch:false` (R5.2/R6.3, Task 10 — "el supervisor del track deja de
  *  despachar" durante un freeze): el drenaje de jobs YA vivos sigue intacto
@@ -185,12 +190,14 @@ export function runnerTick(
     // habia decidido antes del freeze — reemitir el MISMO spawn es
     // progresar/drenar ese job, no arrancar algo nuevo. Corre SIEMPRE,
     // incluso con `dispatch:false`.
-    for (const decision of collected.decisions) {
+    // Un ciclo sellando, sellado o por diagnosticar no lanza nada, tampoco un reintento (diseño §6.2).
+    const blocked = launchBlock(repoRoot);
+    for (const decision of blocked === null ? collected.decisions : []) {
         if (decision.action !== 'retry-same-intent') continue;
         const job = r.state.jobs[decision.jobId];
         if (job?.executionState !== 'spawn-intent' || job.spawnNonce === undefined) continue;
         try { spawner(job, job.spawnNonce, logs, repoRoot); } catch { /* el mismo intent durable se reintentara en otro tick */ }
     }
-    const spawned = dispatch ? spawnPendingWrappers(repoRoot, branch, spawner) : 0;
-    return { spawned, advanced: collected.advanced, decisions: collected.decisions };
+    const spawned = dispatch && blocked === null ? spawnPendingWrappers(repoRoot, branch, spawner) : 0;
+    return { spawned, advanced: collected.advanced, decisions: collected.decisions, ...(blocked === null ? {} : { omitted: blocked }) };
 }

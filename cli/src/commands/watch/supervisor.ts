@@ -286,6 +286,7 @@ export class Supervisor {
     private relaunchNotBefore = 0;
     private lastActivity: { key: string; changedAt: number } | null = null;
     private lastGenerationToken: string | null = null;
+    private omissionReported = false;
 
     private trackRuntime: TrackRuntime;
 
@@ -632,10 +633,15 @@ export class Supervisor {
         // replacement before runnerTick can launch received jobs.
         const supervision = await this.superviseController();
         if (supervision === 'custody') return 'custody';
-        runnerTick(this.repoRoot, this.branch, this.spawner, {
+        const ran = runnerTick(this.repoRoot, this.branch, this.spawner, {
             reconcileGraceMs: this.cfg.reconcileGraceMs, stallObservationMs: this.cfg.jobStallObservationMs,
             dispatch: !freezing && supervision === 'ok',
         });
+        if (ran.omitted !== undefined && !this.omissionReported) {
+            this.omissionReported = true;
+            appendEvent(this.repoRoot, this.branch, { kind: 'launch-omitted', phase: ran.omitted });
+            process.stderr.write(`awm watch: omitted: the quality cycle is ${ran.omitted}; no job is launched\n`);
+        }
         if (freezing) return this.attemptFreeze();
         const r = readJournal(this.repoRoot, this.branch);
         const gate = computeGate(r.state, r.corrupt, this.fingerprintNow, r.absent);

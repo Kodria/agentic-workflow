@@ -2,7 +2,9 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { initWatch, rebindWatchPlan } from '../../../src/commands/watch/init';
-import { readJournal, writeJournal } from '../../../src/core/journal/store';
+import { runnerTick } from '../../../src/commands/watch/runner';
+import type { Job } from '../../../src/core/journal/types';
+import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import { journalDir, requestsDir, statePath, supervisorLockPath } from '../../../src/core/journal/paths';
 import { validatePlanFile } from '../../../src/core/plan/validate';
 import { initRepo, commitFile } from '../../helpers/git-fixture';
@@ -258,5 +260,52 @@ describe('compact lifecycle proof and unused bootstrap archival', () => {
         finally { rename.mockRestore(); }
         expect(readJournal(repo, 'main').raw).toBe(before);
         expect(fs.existsSync(supervisorLockPath(repo))).toBe(false);
+    });
+});
+
+// S9 (design 6.2): from the seal on, the supervisor's runner launches no journal job, new or retried.
+describe('the runner after the QA seal', () => {
+    const RUN = '11111111-1111-4111-8111-111111111111';
+    let repo: string;
+    beforeEach(() => {
+        repo = initRepo();
+        commitFile(repo, 'source.md', 'source\n');
+        initJournal(repo, 'main');
+        const state = readJournal(repo, 'main').state!;
+        const job = (partial: Partial<Job> & { id: string }): Job => ({
+            fingerprint: 'fp', commandDigest: 'cd', argv: ['node', '-e', ''], cwd: '.', paths: [], expandedPaths: [],
+            executionState: 'received', observationState: 'progressing', phaseTimestamps: { received: new Date().toISOString() }, ...partial,
+        });
+        state.jobs.fresh = job({ id: 'fresh' });
+        state.jobs.stuck = job({
+            id: 'stuck', executionState: 'spawn-intent', spawnNonce: 'stuck-nonce',
+            phaseTimestamps: { 'spawn-intent': new Date(Date.now() - 60000).toISOString() },
+        });
+        writeJournal(repo, 'main', state);
+    });
+    afterEach(() => { fs.rmSync(repo, { recursive: true, force: true }); });
+
+    const phase = (name: string): void => {
+        const directory = path.join(repo, '.awm', 'evidence', 'cycles', RUN);
+        fs.mkdirSync(directory, { recursive: true });
+        fs.writeFileSync(path.join(directory, 'state.json'), JSON.stringify({ schema: 'awm-phase-state/v1', runId: RUN, state: name }));
+    };
+    const tick = (): { launched: string[]; omitted?: string } => {
+        const launched: string[] = [];
+        const out = runnerTick(repo, 'main', (job) => { launched.push(job.id); }, { reconcileGraceMs: 1000 });
+        return { launched: launched.sort(), omitted: out.omitted };
+    };
+
+    test.each(['sealing', 'sealed'])('nothing is launched while %s, and the omission is explicit', (name) => {
+        phase(name);
+
+        expect(tick()).toEqual({ launched: [], omitted: name });
+        expect(readJournal(repo, 'main').state!.jobs.fresh.executionState).toBe('received');
+    });
+
+    test('before QA the same journal launches both', () => {
+        phase('active');
+
+        expect(tick()).toEqual({ launched: ['fresh', 'stuck'], omitted: undefined });
     });
 });
