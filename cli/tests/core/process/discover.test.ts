@@ -255,6 +255,35 @@ describe('flow index instalado', () => {
         expect(JSON.stringify(restored.snapshot)).toBe(stored);
     });
 
+    it('historic replay: pasos opcionales e indeterminados tampoco se reinterpretan', () => {  // verifies VAL-14
+        const flow = (revision: number, ...steps: unknown[]) => ({ flowId: 'development-process', revision, steps });
+        install('baseline', { 'development-process': flow(1,
+            flowStep('spec', []),
+            flowStep('design-review', ['spec'], { when: 'ui.changed', kind: 'optional' }),
+            flowStep('docs-note', ['spec'], { when: 'docs.required', kind: 'optional' }),
+            flowStep('qa', ['spec'], { when: 'qa.required', kind: 'conditional' }),
+        ) });
+        configure('baseline');
+        const opened = decide(openFlowSelection(collectFlowIndex(), 'development-process'), { 'ui.changed': true });
+        const expected = { spec: 'required', 'design-review': 'optional', 'docs-note': 'unknown', qa: 'unknown' };
+        expect(statuses(opened)).toEqual(expected);
+        const stored = JSON.stringify(opened);
+        const before = projectFlow(opened);
+
+        install('baseline', { 'development-process': flow(2,
+            flowStep('spec', []),
+            flowStep('design-review', ['spec']),
+            flowStep('docs-note', ['spec']),
+        ) });
+        expect(statuses(openFlowSelection(collectFlowIndex(), 'development-process')))
+            .toEqual({ spec: 'required', 'design-review': 'required', 'docs-note': 'required' });
+
+        const restored = parseFlowSnapshot(JSON.parse(stored)).snapshot!;
+        expect(statuses(restored)).toEqual(expected);
+        expect(projectFlow(restored)).toEqual(before);
+        expect(flowStepStatus(projectFlow(restored), 'qa')).toMatchObject({ reason: 'condition-unknown', unknownFacts: ['qa.required'] });
+    });
+
     it.each<[string, Record<string, boolean>, string, string]>([
         ['corrección con plan', { 'change.required': true, 'plan.required': true, 'plan.present': true }, 'required', 'required'],
         ['corrección directa', { 'change.required': true, 'plan.required': false }, 'not-applicable', 'required'],
@@ -280,6 +309,42 @@ describe('flow index instalado', () => {
             ['change.required', true, 'agent'], ['plan.required', false, 'cli'], ['plan.required', true, 'cli'],
         ]);
         expect(flowStepStatus(projectFlow(planned), 'ghost')).toEqual({ id: 'ghost', status: 'unknown', reason: 'step-not-declared' });
+    });
+
+    describe('autoridad del origen de cada decisión', () => {
+        type Decision = [string, boolean, 'cli' | 'provider' | 'agent'];
+        const tdd = (...decisions: Decision[]) => {
+            installBoth();
+            const snapshot = decisions.reduce((acc, [fact, value, origin]) => addFlowDecision(acc, { fact, value, origin }),
+                openFlowSelection(collectFlowIndex(), 'systematic-debugging'));
+            expect(snapshot.decisions.map((d) => [d.fact, d.value, d.origin])).toEqual(decisions);
+            const step = flowStepStatus(projectFlow(snapshot), 'tdd') as { status: string; decidedBy?: string[] };
+            return [step.status, step.decidedBy];
+        };
+
+        it.each<[string, Decision[], string, string[]]>([
+            ['agent no sustituye a cli', [['change.required', true, 'cli'], ['change.required', false, 'agent']], 'required', ['cli']],
+            ['agent no sustituye a provider', [['change.required', false, 'provider'], ['change.required', true, 'agent']], 'not-applicable', ['provider']],
+            ['agent previo cede ante cli', [['change.required', true, 'agent'], ['change.required', false, 'cli']], 'not-applicable', ['cli']],
+            ['cli posterior puede relajar', [['change.required', true, 'cli'], ['change.required', false, 'cli']], 'not-applicable', ['cli']],
+            ['agent solo puede exigir', [['change.required', true, 'agent']], 'required', ['agent']],
+            ['agent no relaja lo que él declaró', [['change.required', true, 'agent'], ['change.required', false, 'agent']], 'required', ['agent']],
+            ['un hecho ajeno posterior no reabre la relajación', [['change.required', true, 'agent'], ['change.required', false, 'agent'], ['qa.required', true, 'cli']], 'required', ['agent']],
+            ['agent solo no descarta un paso', [['change.required', false, 'agent']], 'unknown', []],
+        ])('%s', (_label, decisions, status, decidedBy) => {
+            expect(tdd(...decisions)).toEqual([status, decidedBy]);
+        });
+
+        it('tampoco relaja a través de una condición negada', () => {
+            install('baseline', { 'systematic-debugging': { flowId: 'systematic-debugging', revision: 1, steps: [
+                flowStep('record', [], { when: { not: 'journal.present' }, kind: 'conditional' }),
+            ] } });
+            configure('baseline');
+            const open = openFlowSelection(collectFlowIndex(), 'systematic-debugging', {
+                facts: [{ fact: 'journal.present', value: true, origin: 'agent' }],
+            });
+            expect(statuses(open)).toEqual({ record: 'unknown' });
+        });
     });
 
     it('excepciones: solo la revisión declarada excluye; otra versión deja unknown', () => {
@@ -339,6 +404,24 @@ describe('flow index instalado', () => {
         expect(linked.flows).toEqual([]);
         expect(openFlowSelection(linked, 'systematic-debugging').reason).toBe('source-unavailable');
         expect(linked.diagnostics.length).toBeGreaterThan(0);
+    });
+
+    it.each<[string, (file: string) => void]>([
+        ['sobredimensionado', (file) => fs.appendFileSync(file, 'x'.repeat(1024 * 1024))],
+        ['no UTF-8', (file) => fs.appendFileSync(file, Buffer.from([0xff, 0xfe, 0xfd]))],
+        ['con marcador casi correcto', (file) => fs.writeFileSync(file, skillDoc('systematic-debugging', debugging).replace('AWM:FLOW v1', 'AWM:FLOW  v1'))],
+        ['con JSON roto', (file) => fs.writeFileSync(file, skillDoc('systematic-debugging', debugging).replace('"steps"', 'steps'))],
+    ])('SKILL.md %s: fuente no disponible y no se elige otra revisión', (_label, damage) => {
+        install('baseline', { 'older-copy': { ...debugging, revision: 1 }, 'systematic-debugging': debugging });
+        configure('baseline');
+        damage(path.join(process.env.AWM_HOME!, 'registries', 'baseline', 'skills', 'systematic-debugging', 'SKILL.md'));
+        const index = collectFlowIndex();
+        expect(index.unavailable).toBe(true);
+        expect(index.diagnostics.length).toBeGreaterThan(0);
+        for (const flowId of ['systematic-debugging', 'development-process']) {
+            const snapshot = openFlowSelection(index, flowId);
+            expect([snapshot.state, snapshot.reason, snapshot.revision, snapshot.steps.length]).toEqual(['unknown', 'source-unavailable', undefined, 0]);
+        }
     });
 
     it('un registry presente pero no admisible no deja elegir la revisión que podría sobrescribir', () => {

@@ -56,7 +56,7 @@ export type FlowRejection = 'invalid-flow' | 'duplicate-flow';
 export interface FlowIndex {
     readonly flows: readonly FlowEntry[];
     readonly rejected: readonly { readonly flowId: string; readonly reason: FlowRejection }[];
-    /** Alguna fuente presente no se pudo admitir: no se sabe qué revisión rige. */
+    /** Alguna fuente presente no se pudo leer, admitir o interpretar: no se sabe qué revisión rige. */
     readonly unavailable: boolean;
     readonly diagnostics: readonly string[];
 }
@@ -267,7 +267,9 @@ function blockJson(body: string): string {
 
 /**
  * Compone el índice. Un `flowId` roto o declarado con contenidos distintos queda
- * rechazado; un bloque ilegible o sin `flowId` descarta todo su documento.
+ * rechazado. Un delimitador anómalo, o un bloque ilegible o sin `flowId`, descarta
+ * su documento y deja el índice entero como no disponible: no se puede saber qué
+ * flujo declaraba.
  */
 export function composeFlowIndex(sources: readonly FlowSource[], initialDiagnostics: readonly string[] = [], unavailable = false): FlowIndex {
     const diagnostics: string[] = [];
@@ -277,9 +279,11 @@ export function composeFlowIndex(sources: readonly FlowSource[], initialDiagnost
     initialDiagnostics.forEach(note);
     const flows = new Map<string, FlowEntry>();
     const rejected = new Map<string, FlowRejection>();
+    let broken = unavailable;
     for (const { source, text } of sources) {
         const extracted = extractFlowBlocks(text);
         for (const message of extracted.problems) note(`${source}: ${message}`);
+        if (extracted.problems.length > 0) broken = true;
         const declared: FlowEntry[] = [];
         let unattributable = false;
         for (const body of extracted.blocks) {
@@ -300,7 +304,10 @@ export function composeFlowIndex(sources: readonly FlowSource[], initialDiagnost
             }
             declared.push({ ...flow, digest: flowDigest(flow), source });
         }
-        if (unattributable) continue;
+        if (unattributable) {
+            broken = true;
+            continue;
+        }
         for (const entry of declared) {
             const known = flows.get(entry.flowId);
             if (!known) flows.set(entry.flowId, entry);
@@ -313,7 +320,7 @@ export function composeFlowIndex(sources: readonly FlowSource[], initialDiagnost
     return deepFreeze({
         flows: Array.from(flows.values()).filter((flow) => !rejected.has(flow.flowId)),
         rejected: Array.from(rejected, ([flowId, reason]) => ({ flowId, reason })),
-        unavailable,
+        unavailable: broken,
         diagnostics,
     });
 }

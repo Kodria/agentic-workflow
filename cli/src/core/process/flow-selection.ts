@@ -2,12 +2,13 @@
 // Resolución de un flujo como función pura: sin disco, sin almacenamiento y sin
 // bloquear fases. El snapshot conserva la definición completa (ramas incluidas),
 // así que una revisión posterior del índice instalado no reinterpreta el pasado.
-// Las decisiones solo se añaden; la proyección usa la última de cada hecho.
+// Las decisiones solo se añaden. La proyección usa la última de `cli` o `provider`
+// para cada hecho; una declaración de `agent` nunca la sustituye ni relaja un paso.
 //
 // Lo que no se sabe es `unknown`: ni se inventa una ruta ni se impone el ciclo largo.
 // Ningún hecho se deduce de otro (p. ej. `plan.present` no implica `plan.required`).
 import {
-    boundedDiagnostic, deepFreeze, flowDigest, hasExactKeys, isFlowFact, isFlowId, isFlowStepId, validateFlowDefinition,
+    FLOW_FACTS, boundedDiagnostic, deepFreeze, flowDigest, hasExactKeys, isFlowFact, isFlowId, isFlowStepId, validateFlowDefinition,
     type FlowCondition, type FlowFact, type FlowIndex, type FlowKind, type FlowRejection, type FlowRepeat, type FlowStep,
 } from './flow-index';
 
@@ -55,6 +56,8 @@ export interface FlowStepProjection {
     readonly repeat: FlowRepeat;
     readonly status: FlowStepStatus;
     readonly reason?: FlowStepReason;
+    /** Orígenes de los hechos que decidieron la condición; vacío si ninguno. */
+    readonly decidedBy: readonly FlowDecisionOrigin[];
     /** Hechos de la condición aún sin observar. */
     readonly unknownFacts?: readonly FlowFact[];
     readonly exception?: FlowException;
@@ -88,6 +91,32 @@ function referencedFacts(when: FlowCondition, into: Set<FlowFact>): Set<FlowFact
     else if ('not' in when) referencedFacts(when.not, into);
     else for (const operand of 'all' in when ? when.all : when.any) referencedFacts(operand, into);
     return into;
+}
+
+type FlowView = ReadonlyMap<string, FlowDecision>;
+const STRICTNESS = (truth: FlowTruth): number => (truth === false ? 0 : truth === 'unknown' ? 1 : 2);
+
+/**
+ * Lecturas posibles de los hechos. La primera solo tiene lo que decidieron `cli` o
+ * `provider`; las demás añaden, prefijo a prefijo, lo que el agente declaró sobre
+ * hechos que nadie más decidió. Cada paso toma la más exigente, así que el agente
+ * puede añadir obligaciones pero nunca retirarlas, ni siquiera las que él añadió.
+ */
+function factViews(decisions: readonly FlowDecision[]): FlowView[] {
+    const authoritative = new Map(decisions.filter((d) => d.origin !== 'agent').map((d) => [d.fact as string, d]));
+    const views: FlowView[] = [authoritative];
+    const current = new Map(authoritative);
+    const seen = new Set<string>();
+    for (const decision of decisions) {
+        if (decision.origin !== 'agent' || authoritative.has(decision.fact)) continue;
+        current.set(decision.fact, decision);
+        const key = FLOW_FACTS.map((fact) => current.get(fact)?.value ?? '').join('|');
+        if (!seen.has(key)) {
+            seen.add(key);
+            views.push(new Map(current));
+        }
+    }
+    return views;
 }
 
 function parseDecision(raw: unknown): FlowDecision | undefined {
@@ -162,9 +191,19 @@ export function openFlowSelection(index: FlowIndex, flowId: string, options: Ope
 }
 
 export function projectFlow(snapshot: FlowSnapshot): FlowProjection {
-    const facts = new Map<string, boolean>(snapshot.decisions.map((decision) => [decision.fact, decision.value]));
+    const views = factViews(snapshot.decisions).map((decided) => ({
+        decided,
+        values: new Map(Array.from(decided, ([fact, decision]) => [fact, decision.value])),
+    }));
     const resolved = snapshot.steps.map((step) => {
-        const truth = evaluateFlowCondition(step.when, facts);
+        let chosen = views[0];
+        let truth = evaluateFlowCondition(step.when, chosen.values);
+        for (const view of views.slice(1)) {
+            const candidate = evaluateFlowCondition(step.when, view.values);
+            if (STRICTNESS(candidate) > STRICTNESS(truth)) [chosen, truth] = [view, candidate];
+        }
+        const referenced = [...referencedFacts(step.when, new Set())].filter((fact) => fact !== 'always');
+        const decidedBy = [...new Set(referenced.flatMap((fact) => chosen.decided.get(fact)?.origin ?? []))];
         const matching = snapshot.exceptions.filter((exception) => exception.stepId === step.id);
         const exact = matching.find((exception) => exception.revision === snapshot.revision);
         let status: FlowStepStatus = step.kind === 'optional' ? 'optional' : 'required';
@@ -180,9 +219,9 @@ export function projectFlow(snapshot: FlowSnapshot): FlowProjection {
             extra = { reason: 'exception-revision-mismatch', exception: matching[0] };
         } else if (truth === 'unknown') {
             status = 'unknown';
-            extra = { reason: 'condition-unknown', unknownFacts: [...referencedFacts(step.when, new Set())].filter((fact) => fact !== 'always' && !facts.has(fact)) };
+            extra = { reason: 'condition-unknown', unknownFacts: referenced.filter((fact) => !chosen.values.has(fact)) };
         }
-        return { step, status, extra };
+        return { step, status, decidedBy, extra };
     });
     const offRoute = new Set(resolved.filter((r) => r.status === 'not-applicable' || r.status === 'excepted').map((r) => r.step.id));
     return deepFreeze({
@@ -190,8 +229,8 @@ export function projectFlow(snapshot: FlowSnapshot): FlowProjection {
         state: snapshot.state,
         ...(snapshot.reason ? { reason: snapshot.reason } : {}),
         ...(snapshot.revision !== undefined ? { revision: snapshot.revision, digest: snapshot.digest } : {}),
-        steps: resolved.map(({ step, status, extra }) => ({
-            id: step.id, phase: step.phase, kind: step.kind, repeat: step.repeat, status, ...extra,
+        steps: resolved.map(({ step, status, decidedBy, extra }) => ({
+            id: step.id, phase: step.phase, kind: step.kind, repeat: step.repeat, status, decidedBy, ...extra,
             predecessors: step.after.filter((id) => !offRoute.has(id)),
         })),
     });

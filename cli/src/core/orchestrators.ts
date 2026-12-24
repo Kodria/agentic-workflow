@@ -63,8 +63,8 @@ function discoverInstalledSkills(purpose: string): { skills: SkillArtifact[]; di
 export function collectFlowIndex(): FlowIndex {
     const sources: FlowSource[] = [];
     const diagnostics: string[] = [];
-    // Un registry presente pero no admitido podría sobrescribir un flujo; uno no
-    // clonado no instaló nada.
+    // Una fuente presente que no se puede leer o admitir podría declarar otra
+    // revisión de cualquier flujo; un registry no clonado no instaló nada.
     let unavailable = false;
     try {
         for (const registry of listRegistries()) {
@@ -82,6 +82,7 @@ export function collectFlowIndex(): FlowIndex {
                 sources.push({ source: sanitizeDiagnosticText(label).slice(0, 256), text: readRegistryDocument(path.join(skill.path, 'SKILL.md')) });
             } catch (e) {
                 diagnostics.push(`${label}: flow source unavailable (${e instanceof Error ? e.message : String(e)})`);
+                unavailable = true;
             }
         }
     } catch (e) {
