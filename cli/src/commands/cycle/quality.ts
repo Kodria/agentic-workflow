@@ -1,11 +1,12 @@
 // cli/src/commands/cycle/quality.ts
 //
-// `awm cycle policy propose|accept`: los verbos que definen dónde puede escribirse después de QA
-// (diseño §6.1). Proponer no escribe ni concede nada; aceptar exige la huella que el dueño vio.
+// Los verbos de la frontera técnica (diseño §6): `policy propose|accept` define dónde puede escribirse
+// después de QA; `seal` sella con lo que ya existe, sin ejecutar nada; `reopen` vuelve a ejecución.
 import fs from 'fs';
 import { TextDecoder } from 'util';
 import { Command } from 'commander';
-import { AuditError } from '../../core/audit/schema';
+import { AuditError, isRunId } from '../../core/audit/schema';
+import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/approval';
 import { readPhaseState } from '../../core/evidence/phase-state';
 import { MAX_POLICY_BYTES, acceptPolicy, proposePolicy } from '../../core/evidence/write-policy';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
@@ -59,5 +60,46 @@ export function registerPolicyVerbs(cycle: Command, { guarded, required, emit }:
             const file = required(options.file, '--file');
             const approve = required(options.approve, '--approve');
             emit(policyFailure(() => acceptPolicy(process.cwd(), readDocument(file, MAX_POLICY_BYTES), approve)));
+        }));
+}
+
+/** Lo que se publica de un sello: identidades y nivel. El detalle queda en el registro local. */
+function sealReport(outcome: Extract<SealOutcome, { status: 'sealed' }>): Record<string, unknown> {
+    const { approval, warnings, recovered } = outcome;
+    return {
+        status: 'sealed', level: approval.level, commit: approval.commit, overall: approval.sensors.overall,
+        receipt: approval.sensors.receiptDigest, plan: approval.plan?.ref ?? null, recovered, warnings,
+    };
+}
+
+export function registerSealVerbs(cycle: Command, { guarded, required, emit }: VerbTools): void {
+    const run = (value: string | undefined): string => {
+        const id = required(value, '--run');
+        if (!isRunId(id)) throw new AuditError('invalid-run', '--run must be a lowercase UUID v4');
+        return id;
+    };
+
+    cycle
+        .command('seal')
+        .description('seal QA with the verdicts and receipt that already exist; runs no sensor or test')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .option('--plan <path>', 'plan of this run, when the run does not name one yet')
+        .action((options: { run?: string; plan?: string }) => guarded('seal', () => {
+            const outcome = sealCycle(process.cwd(), run(options.run), options.plan === undefined ? {} : { plan: required(options.plan, '--plan') });
+            if (outcome.status === 'rejected') {
+                emit({ status: 'rejected', reasons: outcome.reasons });
+                process.exitCode = 1;
+                return;
+            }
+            for (const warning of outcome.warnings) process.stderr.write(`awm cycle seal: warning: ${warning}\n`);
+            emit(sealReport(outcome));
+        }));
+
+    cycle
+        .command('reopen')
+        .description('set the seal aside and return explicitly to execution and QA')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .action((options: { run?: string }) => guarded('reopen', () => {
+            emit(reopenCycle(process.cwd(), run(options.run)));
         }));
 }

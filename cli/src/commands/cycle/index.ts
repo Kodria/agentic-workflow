@@ -22,7 +22,7 @@ import { currentBranch } from '../../core/changes/git';
 import { computeFingerprint } from '../../core/journal/fingerprint';
 import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
-import { registerPolicyVerbs } from './quality';
+import { registerPolicyVerbs, registerSealVerbs } from './quality';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
 function registerSession(run: RunHandle): void {
@@ -142,6 +142,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
     const cycle = program.command('cycle').description('execution record of one run: open, move its custody and observe facts');
 
     registerPolicyVerbs(cycle, { guarded, required, emit });
+    registerSealVerbs(cycle, { guarded, required, emit });
 
     cycle
         .command('open')

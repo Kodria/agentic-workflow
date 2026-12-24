@@ -6,6 +6,8 @@ import { writeCycleEvidence } from '../../../src/core/evidence/store';
 import { posixOnly } from '../../helpers/platform';
 import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
 import { childIdentity } from '../../../src/core/evidence/dispatch-record';
+import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
+import { readPhaseState } from '../../../src/core/evidence/phase-state';
 import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
 import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
 import * as auditStore from '../../../src/core/audit/store';
@@ -440,5 +442,178 @@ describe('stale verdict (VAL-03)', () => {
   it('records every source id a single NEEDS_CONTEXT asks for', () => {
     const assessed = assessReturn('status: NEEDS_CONTEXT\nmissing-source: SRC-DEP, CTX-RELEASE-001\nmissing-source: SRC-DESIGN\nmissing-source: a private phrase\nreason: y');
     expect(assessed).toMatchObject({ issue: 'needs-context', missingSources: ['SRC-DEP', 'CTX-RELEASE-001', 'SRC-DESIGN'] });
+  });
+});
+
+// S9 (design 6.1, no journal): the seal consumes the S5 receipts through the real path and runs nothing.
+describe('native seal', () => {
+  const PLAN_FILE = 'docs/plans/feature.md';
+  const SENSORS = '.awm/sensors.json';
+  let repo: NativeRepo;
+  beforeEach(() => {
+    repo = makeNativeRepo();
+    write(PLAN_FILE, '# Feature\n\n- [x] work\n');
+    write(SENSORS, JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    write('src/app.ts', 'export const app = 1;\n');
+    repo.git('add', '-f', SENSORS);
+    commit('feat: candidate');
+  });
+  afterEach(() => { repo.cleanup(); });
+
+  const write = (file: string, content: string): void => {
+    fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo.root, file), content);
+  };
+  const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
+  const read = (file: string): string => fs.readFileSync(path.join(repo.root, file), 'utf8');
+  const reserve = (role: string, round = 1): string => reserveDispatch(repo.root, repo.runId, {
+    kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'S9', phase: 'qa', role, implementers: ['parent'], round,
+  }).dispatchId;
+  const deliver = (dispatchId: string, over: Partial<ReturnObservation> & { result?: 'clean' | 'changes-requested' } = {}) => {
+    const { result = 'clean', ...rest } = over;
+    const message = verdictBlock(dispatchId, result, result === 'clean' ? [] : ['F1']);
+    return settleReturn(repo.root, repo.runId, {
+      provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
+      source: 'codex-thread-read', returned: assessReturn(message), fingerprint: messageDigest(message), conflict: false, interrupted: false, ...rest,
+    });
+  };
+  const review = (role: string, over: Parameters<typeof deliver>[1] = {}, round = 1): string => {
+    const dispatchId = reserve(role, round);
+    deliver(dispatchId, over);
+    return dispatchId;
+  };
+  const bothReviews = (): string[] => [review('specification'), review('code-quality')];
+  const seal = (options: { plan?: string } = { plan: PLAN_FILE }) => sealCycle(repo.root, repo.runId, options);
+  const rejected = (...reasons: string[]) => ({ status: 'rejected', reasons: expect.arrayContaining(reasons) });
+  const phaseIs = () => readPhaseState(repo.root);
+
+  test('without any accredited return there is no seal, and nothing freezes', () => {
+    expect(seal()).toEqual(rejected('verdicts-missing'));
+    reserve('specification');
+    expect(seal()).toEqual(rejected('verdict-pending'));
+    expect(phaseIs()).toEqual({ frozen: false });
+    expect(read(PLAN_FILE)).not.toContain('awm-qa-complete');
+  });
+
+  test('a claimed receipt, or presence without a verdict, does not accredit', () => {
+    review('specification');
+    const claimed = reserve('code-quality');
+    const forged = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts', `${claimed}.json`);
+    fs.mkdirSync(path.dirname(forged), { recursive: true });
+    fs.writeFileSync(forged, JSON.stringify({ schema: 'awm-verdict-receipt/v1', runId: repo.runId, dispatchId: claimed, result: 'clean' }));
+    expect(seal()).toEqual(rejected('verdict-pending'));
+    deliver(claimed, { returned: null, fingerprint: null });
+    expect(seal()).toEqual(rejected('verdict-pending'));
+  });
+
+  test('the implementer, or one identity for both reviews, does not count', () => {
+    const own = reserveDispatch(repo.root, repo.runId, { kind: 'implementation', provider: 'codex', sessionId: 'controller', scope: 'S9' }).dispatchId;
+    const implementer = childIdentity('codex', 'implementer');
+    settleReturn(repo.root, repo.runId, {
+      provider: 'codex', sessionId: 'controller', dispatchId: own, identity: implementer, physical: null,
+      source: 'codex-thread-read', returned: assessReturn('status: DONE'), fingerprint: messageDigest('status: DONE'), conflict: false, interrupted: false,
+    });
+    review('specification');
+    const second = reserve('code-quality');
+    deliver(second, { identity: implementer });
+    expect(seal().status).toBe('rejected');
+
+    const shared = childIdentity('codex', 'one-reviewer');
+    review('specification', { identity: shared }, 2);
+    review('code-quality', { identity: shared }, 2);
+    expect(seal().status).toBe('rejected');
+  });
+
+  test('an open blocker prevents the seal until a later round of the same obligation is clean', () => {
+    review('specification');
+    review('code-quality', { result: 'changes-requested' });
+    expect(seal()).toEqual(rejected('verdict-blocker'));
+    review('code-quality', {}, 2);
+    expect(seal().status).toBe('sealed');
+  });
+
+  test('a conflict observed after accreditation and before the seal denies it', () => {
+    const [specification] = bothReviews();
+    deliver(specification, { conflict: true, result: 'changes-requested' });
+    expect(seal()).toEqual(rejected('verdict-pending'));
+  });
+
+  test('verdicts of an earlier candidate do not seal the current one', () => {
+    bothReviews();
+    write('src/app.ts', 'export const app = 2;\n');
+    commit('fix: after review');
+    expect(seal()).toEqual(rejected('verdict-stale'));
+  });
+
+  test('a dirty tree, or a QA marker no seal wrote, is refused', () => {
+    bothReviews();
+    write('src/app.ts', 'export const app = 3;\n');
+    expect(seal()).toEqual({ status: 'rejected', reasons: ['tree-dirty'] });
+    write('src/app.ts', 'export const app = 1;\n');
+    write(PLAN_FILE, `${read(PLAN_FILE)}\n<!-- awm-qa-complete: 2026-12-24 -->\n`);
+    commit('docs: self marked');
+    review('specification', {}, 2);
+    review('code-quality', {}, 2);
+    expect(seal()).toEqual(rejected('plan-marker-unsealed'));
+  });
+
+  test('two valid identities seal a declared limitation: linked to run and plan, marked once, not certified', () => {
+    bothReviews();
+    const commitBefore = repo.git('rev-parse', 'HEAD');
+    const outcome = seal();
+    if (outcome.status !== 'sealed') throw new Error(JSON.stringify(outcome));
+    const limited = outcome.approval.sensors;
+    expect(limited.overall).toBe('not_certified');
+    expect(limited.receiptDigest).toBeNull();
+    expect(limited).toMatchObject({ level: 'limited', mode: 'opt-out', reason: 'documentation only' });
+    expect(outcome.approval).toMatchObject({ commit: commitBefore, plan: { ref: PLAN_FILE, marked: false }, runId: repo.runId });
+    expect(outcome.approval.verdicts.map((verdict) => verdict.role).sort()).toEqual(['code-quality', 'specification']);
+    expect(outcome.warnings.join(' ')).toMatch(/not certified/);
+    expect(phaseIs()).toEqual({ frozen: true, state: 'sealed' });
+    expect(read(PLAN_FILE).match(/awm-qa-complete/g)).toHaveLength(1);
+    const events = auditLines(repo.root, repo.runId);
+    expect(events.filter((event) => event.type === 'plan.bound')).toHaveLength(1);
+    expect(events.find((event) => event.type === 'qa.approved')).toMatchObject({ data: { identity: commitBefore, result: 'limited' } });
+
+    // Running it again resumes the same seal: no second approval, marker or event.
+    expect(seal({})).toMatchObject({ status: 'sealed', recovered: true });
+    expect(read(PLAN_FILE).match(/awm-qa-complete/g)).toHaveLength(1);
+    expect(auditLines(repo.root, repo.runId).filter((event) => event.type === 'qa.approved')).toHaveLength(1);
+  });
+
+  test('an interruption after the approval was published is recovered without judging again', () => {
+    bothReviews();
+    const outcome = seal();
+    if (outcome.status !== 'sealed') throw new Error('not sealed');
+    // The process died between publishing the approval and recording the phase and the marker.
+    const state = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'state.json');
+    fs.writeFileSync(state, JSON.stringify({ schema: 'awm-phase-state/v1', runId: repo.runId, state: 'sealing' }));
+    write(PLAN_FILE, '# Feature\n\n- [x] work\n');
+    expect(phaseIs()).toEqual({ frozen: true, state: 'sealing' });
+    expect(seal({})).toMatchObject({ status: 'sealed', recovered: true, approval: { digest: outcome.approval.digest } });
+    expect(phaseIs()).toEqual({ frozen: true, state: 'sealed' });
+    expect(read(PLAN_FILE)).toContain('awm-qa-complete');
+  });
+
+  test('a lost approval is not remade from the marker: it takes an explicit reopen and a new QA', () => {
+    bothReviews();
+    expect(seal().status).toBe('sealed');
+    fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
+    expect(seal({})).toEqual({ status: 'rejected', reasons: ['seal-lost'] });
+    expect(reopenCycle(repo.root, repo.runId)).toEqual({ state: 'active', markerRemoved: true });
+    expect(read(PLAN_FILE)).not.toContain('awm-qa-complete');
+    expect(phaseIs()).toEqual({ frozen: false });
+  });
+
+  test('without a plan no marker is written, and the CLI reports a rejection with a non-zero exit', () => {
+    const rejectedRun = runCli(['cycle', 'seal', '--run', repo.runId], repo.root);
+    expect(rejectedRun.status).toBe(1);
+    expect(JSON.parse(rejectedRun.stdout)).toMatchObject({ status: 'rejected' });
+    bothReviews();
+    const sealed = runCli(['cycle', 'seal', '--run', repo.runId], repo.root);
+    expect(sealed.status).toBe(0);
+    expect(JSON.parse(sealed.stdout)).toMatchObject({ status: 'sealed', level: 'limited', plan: null, receipt: null, overall: 'not_certified' });
+    expect(sealed.stderr).toMatch(/not certified/);
+    expect(read(PLAN_FILE)).not.toContain('awm-qa-complete');
   });
 });

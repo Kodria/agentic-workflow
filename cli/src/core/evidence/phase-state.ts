@@ -12,6 +12,7 @@ import { isRunId } from '../audit/schema';
 import { leafStat, readBounded, safeDirectory } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { headSha, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
+import { markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
 export type PhaseReading = { frozen: false } | { frozen: true; state: FrozenState };
@@ -24,9 +25,6 @@ const CYCLES = ['.awm', 'evidence', 'cycles'];
 const PLANS = 'docs/plans';
 const MAX_STATE_BYTES = 4096;
 const MAX_PLAN_BYTES = 1024 * 1024;
-const QA_MARKER = /^\s*<!--\s*awm-qa-complete(?:\s*-->\s*$|\s*:[^\r\n]*?-->\s*$)/;
-const PROTOCOL_MARKER = /^\s*<!--\s*AWM:PROTOCOL quality-evidence\/v1\s*-->\s*$/;
-
 const frozen = (state: FrozenState): PhaseReading => ({ frozen: true, state });
 
 /** La raíz real por Git, sin depender de que el hook herede la ejecución; sin repositorio, la carpeta con `.awm`. */
@@ -116,19 +114,6 @@ function currentRun(root: string, states: Map<string, StoredState>): (OpenRun & 
     const opened = (run: OpenRun): string => String(readRun(root, run.runId).events[0]?.ts);
     const run = open.find((one) => !one.pending) ?? [...open].sort((left, right) => opened(right).localeCompare(opened(left)))[0];
     return { ...run, plan: namedPlan(root, run.runId) };
-}
-
-/** Las líneas de un plan que no están citadas dentro de un bloque de código. */
-function markersIn(text: string): { qa: boolean; protocol: boolean } {
-    let fenced = false;
-    const found = { qa: false, protocol: false };
-    for (const line of text.split(/\r?\n/)) {
-        if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue; }
-        if (fenced) continue;
-        found.qa ||= QA_MARKER.test(line);
-        found.protocol ||= PROTOCOL_MARKER.test(line);
-    }
-    return found;
 }
 
 /** Las marcas de un plan en el árbol, o `null` si no es un archivo legible dentro del checkout. */

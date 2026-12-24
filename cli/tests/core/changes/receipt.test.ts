@@ -14,7 +14,9 @@ import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, type TestRepo } fr
 import { buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
-import { appendRunEvents, bindRun, openRun } from '../../../src/core/audit/binding';
+import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
+import { sealCycle } from '../../../src/core/evidence/approval';
+import { accreditReviews, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
 import { check, openOptions } from '../../helpers/audit-fixture';
 import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
@@ -1190,5 +1192,64 @@ describe('the appends of the current run do not withhold a receipt', () => {
         const runId = run();
         fs.appendFileSync(path.join(root, 'docs', 'awm', 'audit', `${runId}.jsonl`), '{"foreign":true}\n');
         expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false });
+    });
+});
+
+// S9 (design 6.1): a certified seal consumes the complete receipt of this commit, produced under this run.
+describe('bound approval: the certified seal consumes the receipt of its own run', () => {
+    let native: NativeRepo;
+    const manifest = (args: string[]) => JSON.stringify({
+        schemaVersion: 3, mode: 'project-sensors',
+        sensors: { check: { source: 'project', enabled: true, command: { executable: 'node', resolution: 'path', args }, fast: true } },
+    });
+    const commitManifest = (command: string[]): void => {
+        fs.mkdirSync(path.join(native.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(native.root, '.awm', 'sensors.json'), manifest(command));
+        native.git('add', '-f', '.awm/sensors.json');
+        native.git('add', '-A');
+        native.git('commit', '-q', '--allow-empty', '-m', 'chore: sensors');
+    };
+    const sensors = () => runCli(['sensors', 'run'], native.root);
+    const seal = () => sealCycle(native.root, native.runId);
+    beforeEach(() => { native = makeNativeRepo(); commitManifest(['--version']); });
+    afterEach(() => { native.cleanup(); });
+
+    test('no receipt for this commit, no seal', () => {
+        accreditReviews(native.root, native.runId);
+        expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-missing'] });
+    });
+
+    test('a passing receipt produced by this run certifies it', () => {
+        expect(sensors().status).toBe(0);
+        accreditReviews(native.root, native.runId);
+        const head = native.git('rev-parse', 'HEAD');
+        const receipt = readReceipt(native.root, head);
+        if (!receipt.ok) throw new Error(receipt.code);
+        expect(seal()).toMatchObject({
+            status: 'sealed', approval: { level: 'certified', commit: head, sensors: { overall: 'pass', receiptDigest: receipt.receipt.digest } },
+        });
+    });
+
+    test('a receipt that another run produced, or that was never bound, cannot seal', () => {
+        expect(sensors().status).toBe(0);
+        closeRun(native.root, native.runId);
+        const second = openRun(native.root, openOptions()).runId;
+        bindRun(native.root, second, '.');
+        native.git('add', '-A');
+        native.git('commit', '-q', '-m', 'docs: audit');
+        // The first run's receipt answers for the earlier commit only; rewrite one for this commit without this run.
+        const head = native.git('rev-parse', 'HEAD');
+        writeReceipt(native.root, buildReceipt({ commit: head, ranAt: '2026-12-24T00:00:00.000Z', cliVersion: '1.0.0', output: { overall: 'pass', sensors: [{ name: 'check', status: 'pass', errors: [] }] } }));
+        accreditReviews(native.root, second);
+        expect(sealCycle(native.root, second)).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'] });
+    });
+
+    test('a failing verdict denies the seal instead of degrading it to limited', () => {
+        commitManifest(['-e', 'process.exit(1)']);
+        expect(sensors().status).not.toBe(0);
+        accreditReviews(native.root, native.runId);
+        const outcome = seal();
+        expect(outcome.status).toBe('rejected');
+        expect((outcome as { reasons: string[] }).reasons[0]).toMatch(/^sensors-receipt-(failed|missing)$/);
     });
 });

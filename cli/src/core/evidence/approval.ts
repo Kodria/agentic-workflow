@@ -1,0 +1,337 @@
+// cli/src/core/evidence/approval.ts
+//
+// El sello de QA (diseño §6.1 y §6.2). Comprueba obligaciones ya cumplidas y nunca ejecuta un
+// sensor ni una prueba. La fase pasa por `sealing`, publica la aprobación y queda `sealed`; solo
+// entonces se marca el plan. Una interrupción se retoma desde la aprobación publicada, no desde el
+// comentario del plan.
+import fs from 'fs';
+import path from 'path';
+import { appendRunEvents } from '../audit/binding';
+import { assertCustody, checkoutAt, lockedRun } from '../audit/custody';
+import { boundRunsAt, ownAuditDelta, readRun } from '../audit/read';
+import { flowFromEvents } from '../audit/flow-events';
+import { operationOf } from '../audit/events';
+import { AuditError, sha256 } from '../audit/schema';
+import { readBounded, replaceFile, toLf, withLock } from '../audit/store';
+import { isRegularFileInside } from '../changes/fs-safe';
+import { currentBranch, headSha, runGit, runGitBytes } from '../changes/git';
+import { readReceipt } from '../changes/receipt';
+import { gitState } from '../changes/worktree';
+import { computeFingerprint } from '../journal/fingerprint';
+import { readJournal } from '../journal/store';
+import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
+import { computeGate } from '../../commands/job/gate';
+import { resolveSensorProject } from '../../commands/sensors/project';
+import {
+    APPROVAL_SCHEMA, SEAL_PROTOCOL, BINDING_SCHEMA, approvalDigest, cycleDir, publishApproval, readApproval, readPhaseName, readReceiptBinding,
+    rootDigest, writePhase, writeReceiptBinding, type Approval, type SealedPlan, type SealedSensors, type SealedVerdict,
+} from './approval-record';
+import { reviewCandidateDigest } from './candidate';
+import { consumeVerdict } from './dispatch-store';
+import { boundRun, listRecords, recordDir, type DispatchRecord } from './dispatch-record';
+import { QA_MARKER, markersIn } from './plan-markers';
+import { policyAt } from './write-policy';
+
+export interface SealOptions { plan?: string; now?: () => Date; }
+
+export type SealOutcome =
+    | { status: 'sealed'; approval: Approval; warnings: string[]; recovered: boolean }
+    | { status: 'rejected'; reasons: string[] };
+
+const PLAN_REF = /^docs\/plans\/[A-Za-z0-9._/-]{1,200}\.md$/;
+const MAX_PLAN_BYTES = 1024 * 1024;
+const CONFORMANCE = ['specification', 'fidelity'];
+const QUALITY = ['code-quality', 'quality-lens', 'security'];
+
+export const LIMITED_WARNING = 'sensors are not certified for this change: the seal is limited by the declared sensor policy';
+
+/** El contenido versionado en `revision`, o `null` si ahí no existe. */
+export function contentAt(root: string, revision: string, file: string): string | null {
+    const content = runGitBytes(root, ['show', '--no-show-signature', `${revision}:${file}`]);
+    return content === null ? null : toLf(content).toString('utf8');
+}
+
+function custodyRoot(cwd: string, runId: string): { root: string; base: string } {
+    const checkout = checkoutAt(cwd);
+    lockedRun(checkout, runId, ({ owner }) => assertCustody(owner, checkout));
+    const bound = boundRun(cwd, runId);
+    return { root: bound.root, base: bound.base };
+}
+
+// ---------------------------------------------------------------------------
+// Obligaciones
+
+function reviewsOf(root: string, runId: string): DispatchRecord[] {
+    const checkout = checkoutAt(root);
+    return lockedRun(checkout, runId, () => {
+        const directory = recordDir(checkout, runId, false);
+        return directory === null ? [] : listRecords(directory, runId).filter((record) => record.kind === 'review');
+    });
+}
+
+/** La última reserva de cada obligación (rol, perspectiva y alcance): una ronda posterior sustituye a la anterior. */
+function latestByObligation(records: readonly DispatchRecord[]): DispatchRecord[] {
+    const latest = new Map<string, DispatchRecord>();
+    for (const record of [...records].sort((a, b) => a.round - b.round || a.createdAt.localeCompare(b.createdAt))) {
+        latest.set(`${record.role}\0${record.lens ?? ''}\0${record.scope}`, record);
+    }
+    return [...latest.values()];
+}
+
+/** Sin journal rigen los recibos nativos (diseño §3.2): dos familias de revisión, identidades distintas y ningún bloqueo. */
+function nativeVerdicts(root: string, runId: string): { reasons: string[]; verdicts: SealedVerdict[] } {
+    const records = reviewsOf(root, runId);
+    const reasons = new Set<string>();
+    const current: DispatchRecord[] = [];
+    let stale = false;
+    for (const record of latestByObligation(records)) {
+        if (record.state !== 'accredited') { reasons.add('verdict-pending'); continue; }
+        if (record.result !== 'clean') { reasons.add('verdict-blocker'); continue; }
+        const status = consumeVerdict(root, runId, record.dispatchId).status;
+        if (status === 'accredited') current.push(record);
+        else if (status === 'stale-candidate') stale = true;
+        else reasons.add('verdict-pending');
+    }
+    const implementers = new Set(records.flatMap((record) => record.implementers));
+    const conformance = current.filter((record) => CONFORMANCE.includes(record.role));
+    const quality = current.filter((record) => QUALITY.includes(record.role));
+    if (current.some((record) => record.identity === null || implementers.has(record.identity))) reasons.add('identity-not-distinct');
+    if (conformance.length === 0 || quality.length === 0) reasons.add(stale ? 'verdict-stale' : 'verdicts-missing');
+    else {
+        const distinct = conformance.flatMap((first) => quality.filter((second) => second.identity !== first.identity).map((second) => ({ first, second })));
+        if (distinct.length === 0) reasons.add('identity-not-distinct');
+        // En un slice la especificación se revisa antes que la calidad; las pistas de QA pueden ir en paralelo.
+        else if (!distinct.some(({ first, second }) => first.role !== 'specification' || second.role !== 'code-quality' || first.createdAt <= second.createdAt)) {
+            reasons.add('verdict-order');
+        }
+    }
+    const verdicts = current.map((record): SealedVerdict => ({
+        dispatchId: record.dispatchId, role: record.role, lens: record.lens, scope: record.scope, round: record.round,
+        identity: record.identity!, receiptDigest: record.receiptDigest!, candidateDigest: record.candidateDigest!,
+    }));
+    return { reasons: [...reasons], verdicts };
+}
+
+/** Con un journal en curso en la rama conserva su autoridad: manda su gate. */
+function journalAuthority(root: string): { revision: number | null; planRef: string | null; executionDigest: string | null; reasons: string[] } {
+    const none = { revision: null, planRef: null, executionDigest: null, reasons: [] };
+    const branch = currentBranch(root);
+    if (branch === null) return none;
+    const read = readJournal(root, branch);
+    if (read.corrupt) return { ...none, reasons: ['journal-corrupt'] };
+    const state = read.state;
+    // Un journal ya completado es de un ciclo anterior: el sello precede a su cierre.
+    if (state === null || state.cycle.status === 'COMPLETE') return none;
+    const gate = computeGate(state, false, (argv, paths, cwd) => {
+        try { return computeFingerprint(root, argv, paths, cwd).fingerprint; } catch { return null; }
+    });
+    return {
+        revision: state.revision, planRef: state.planBinding?.path ?? null, executionDigest: state.planBinding?.executionDigest ?? null,
+        reasons: gate.pass ? [] : ['journal-gate'],
+    };
+}
+
+/** El origen del modo es el manifiesto versionado del candidato; la certificación, el recibo completo de ese commit. */
+function sensorsFor(root: string, runId: string, commit: string): { sensors: SealedSensors | null; reasons: string[] } {
+    const refused = (reason: string) => ({ sensors: null, reasons: [reason] });
+    const project = resolveSensorProject(root);
+    if (project.state !== 'configured' || fs.realpathSync.native(project.projectRoot) !== root) return refused('sensors-mode-invalid');
+    const manifest = project.manifest;
+    if (manifest.kind === 'v3' && (manifest.pack.mode === 'native-gate' || manifest.pack.mode === 'opt-out')) {
+        const versioned = contentAt(root, commit, '.awm/sensors.json');
+        if (versioned === null || versioned !== toLf(fs.readFileSync(project.manifestPath)).toString('utf8')) return refused('sensors-manifest-unversioned');
+        return {
+            sensors: { level: 'limited', overall: 'not_certified', receiptDigest: null, mode: manifest.pack.mode, reason: manifest.pack.reason, manifestDigest: `sha256:${sha256(versioned)}` },
+            reasons: [],
+        };
+    }
+    const read = readReceipt(root, commit);
+    if (!read.ok) return refused(read.code === 'receipt-missing' ? 'sensors-receipt-missing' : 'sensors-receipt-invalid');
+    if (read.receipt.overall !== 'pass') return refused('sensors-receipt-failed');
+    // El recibo se indexa por commit: solo sella la ejecución bajo la que se produjo.
+    if (readReceiptBinding(root, runId, commit)?.receiptDigest !== read.receipt.digest) return refused('sensors-receipt-unbound');
+    return { sensors: { level: 'certified', overall: 'pass', receiptDigest: read.receipt.digest, observed: read.receipt.sensors }, reasons: [] };
+}
+
+/** El plan que la ejecución nombra: el pedido, el ya vinculado o el del journal; nunca uno inferido. */
+function planFor(root: string, base: string, requested: string | undefined, bound: string | null, journal: string | null, commit: string): { plan: SealedPlan | null; reasons: string[] } {
+    const refused = (reason: string) => ({ plan: null, reasons: [reason] });
+    const named = [requested, bound, journal].filter((ref): ref is string => typeof ref === 'string');
+    if (new Set(named).size > 1) return refused('plan-mismatch');
+    const ref = named[0];
+    if (ref === undefined) return { plan: null, reasons: [] };
+    if (!PLAN_REF.test(ref) || !isRegularFileInside(root, ref)) return refused('plan-invalid');
+    const content = contentAt(root, commit, ref);
+    if (content === null || Buffer.byteLength(content, 'utf8') > MAX_PLAN_BYTES) return refused('plan-invalid');
+    const marked = markersIn(content).qa;
+    // Una marca que no venía de la base no la produjo ningún sello.
+    if (marked && !markersIn(contentAt(root, base, ref) ?? '').qa) return refused('plan-marker-unsealed');
+    try {
+        return { plan: { ref, executionDigest: executionPlanDigest(content), planDigest: fullPlanDigest(content), marked }, reasons: [] };
+    } catch {
+        return refused('plan-invalid');
+    }
+}
+
+type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs'>;
+
+function assess(root: string, runId: string, base: string, options: SealOptions): { reasons: string[] } | { reasons: []; draft: Draft; bound: string | null } {
+    const own = ownAuditDelta(root);
+    const state = gitState(root, true, own === null ? [] : [own]);
+    if (state.kind !== 'ok') return { reasons: ['git-unavailable'] };
+    if (state.dirty) return { reasons: ['tree-dirty'] };
+    const commit = state.commit;
+    const tree = runGit(root, ['rev-parse', `${commit}^{tree}`])?.trim();
+    if (!tree) return { reasons: ['git-unavailable'] };
+
+    const events = readRun(root, runId).events;
+    const bound = [...events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
+    const journal = journalAuthority(root);
+    const planned = planFor(root, base, options.plan, bound ?? null, journal.planRef, commit);
+    const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] } : nativeVerdicts(root, runId);
+    const sensors = sensorsFor(root, runId, commit);
+    const policy = policyAt(root, commit);
+    const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
+    if (policy.state === 'invalid') reasons.push('policy-invalid');
+    if (journal.executionDigest !== null && planned.plan !== null && planned.plan.executionDigest !== journal.executionDigest) reasons.push('plan-mismatch');
+    if (reasons.length > 0 || sensors.sensors === null) return { reasons };
+
+    const flow = flowFromEvents(events);
+    return {
+        reasons: [], bound: bound ?? null,
+        draft: {
+            schema: APPROVAL_SCHEMA, protocol: SEAL_PROTOCOL, runId, level: sensors.sensors.level, rootDigest: rootDigest(root), base, commit, tree,
+            candidateDigest: reviewCandidateDigest(root, base, own), policyDigest: policy.state === 'approved' ? policy.digest : null, plan: planned.plan,
+            flow: flow?.flowId && flow.revision !== undefined && flow.digest ? { id: flow.flowId, revision: flow.revision, digest: flow.digest } : null,
+            verdicts: authority.verdicts, journalRevision: journal.revision, sensors: sensors.sensors,
+        },
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Marcador y registro
+
+/** Añade el marcador de QA al plan sellado, una sola vez y solo sobre el contenido que se selló. */
+function markPlan(root: string, approval: Approval): string | null {
+    const plan = approval.plan;
+    if (plan === null || plan.marked) return null;
+    if (!isRegularFileInside(root, plan.ref)) return 'the bound plan is no longer a regular file: the QA marker was not written';
+    const file = path.join(root, ...plan.ref.split('/'));
+    const current = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
+    if (markersIn(current).qa) return null;
+    if (current !== contentAt(root, approval.commit, plan.ref)) return 'the bound plan changed after the seal: the QA marker was not written';
+    const marked = `${current}${current.endsWith('\n') ? '' : '\n'}\n<!-- awm-qa-complete: ${approval.sealedAt.slice(0, 10)} -->\n`;
+    if (!markersIn(marked).qa) return 'the plan ends inside a code fence: the QA marker was not written';
+    replaceFile(file, marked, 0o644);
+    return null;
+}
+
+function record(root: string, approval: Approval): string[] {
+    try {
+        const events = readRun(root, approval.runId).events;
+        const inputs: Record<string, unknown>[] = [];
+        if (approval.plan !== null && !events.some((event) => event.type === 'plan.bound' && event.data.planRef === approval.plan!.ref)) {
+            inputs.push({ type: 'plan.bound', operationId: operationOf('qa-seal', approval.digest), data: { planRef: approval.plan.ref, planDigest: `sha256:${approval.plan.planDigest}` } });
+        }
+        if (!events.some((event) => event.type === 'qa.approved' && event.data.identity === approval.commit)) {
+            inputs.push({ type: 'qa.approved', operationId: operationOf('qa-approval', approval.digest), data: { identity: approval.commit, result: approval.level } });
+        }
+        if (inputs.length > 0) appendRunEvents(root, approval.runId, 'cli', inputs);
+        return [];
+    } catch {
+        return ['the run record could not be appended; the seal stands'];
+    }
+}
+
+function finish(root: string, approval: Approval, recovered: boolean): SealOutcome {
+    writePhase(root, approval.runId, 'sealed');
+    // El registro primero: el sello vincula la ejecución con su plan antes de que haya marcador.
+    const warnings = record(root, approval);
+    const unmarked = markPlan(root, approval);
+    if (unmarked !== null) warnings.push(unmarked);
+    if (approval.level === 'limited') warnings.push(LIMITED_WARNING);
+    return { status: 'sealed', approval, warnings, recovered };
+}
+
+/**
+ * Sella la ejecución `runId`, o explica por qué no. No ejecuta nada del proyecto: consume los
+ * dictámenes, el gate y el recibo que ya existen. Sobre un ciclo ya sellado solo retoma lo que faltara.
+ */
+export function sealCycle(cwd: string, runId: string, options: SealOptions = {}): SealOutcome {
+    const started = Date.now();
+    const { root, base } = custodyRoot(cwd, runId);
+    const directory = cycleDir(root, runId, true)!;
+    return withLock(path.join(directory, 'seal.lock'), () => {
+        const phase = readPhaseName(root, runId);
+        if (phase === 'closed') throw new AuditError('closed', 'the cycle is already closed');
+        const existing = readApproval(root, runId);
+        if (existing !== null) {
+            if (phase !== 'sealing' && phase !== 'sealed') return { status: 'rejected', reasons: ['seal-incoherent'] } as const;
+            return finish(root, existing, true);
+        }
+        if (phase === 'sealed') return { status: 'rejected', reasons: ['seal-lost'] } as const;
+
+        const assessed = assess(root, runId, base, options);
+        if (!('draft' in assessed)) {
+            if (phase === 'sealing') writePhase(root, runId, 'active');
+            return { status: 'rejected', reasons: assessed.reasons } as const;
+        }
+        writePhase(root, runId, 'sealing');
+        const own = ownAuditDelta(root);
+        const again = gitState(root, true, own === null ? [] : [own]);
+        if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit) {
+            writePhase(root, runId, 'active');
+            return { status: 'rejected', reasons: ['candidate-changed'] } as const;
+        }
+        const body = { ...assessed.draft, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };
+        const approval: Approval = { ...body, digest: approvalDigest(body) };
+        publishApproval(root, approval);
+        return finish(root, approval, false);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Volver a ejecución
+
+/**
+ * Vuelta explícita a ejecución y QA (diseño §6.2): aparta el sello, retira el marcador de QA que no
+ * venía de la base y deja la ejecución activa. No recertifica ni borra la historia del sello.
+ */
+export function reopenCycle(cwd: string, runId: string): { state: 'active'; markerRemoved: boolean } {
+    const { root, base } = custodyRoot(cwd, runId);
+    const directory = cycleDir(root, runId, true)!;
+    return withLock(path.join(directory, 'seal.lock'), () => {
+        let phase: string | null = null;
+        try { phase = readPhaseName(root, runId); } catch { /* un estado ilegible también se reabre */ }
+        if (phase === 'closed') throw new AuditError('closed', 'a closed cycle is not reopened: open a new run');
+        let plan: string | undefined;
+        try { plan = readApproval(root, runId)?.plan?.ref; } catch { /* un sello alterado se aparta igual */ }
+        plan ??= [...readRun(root, runId).events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
+        const approval = path.join(directory, 'approval.json');
+        if (fs.existsSync(approval)) fs.renameSync(approval, path.join(directory, `superseded-${Date.now()}-${process.pid}.json`));
+        let markerRemoved = false;
+        if (plan !== undefined && isRegularFileInside(root, plan) && !markersIn(contentAt(root, base, plan) ?? '').qa) {
+            const file = path.join(root, ...plan.split('/'));
+            const text = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
+            const kept = text.split('\n').filter((line) => !QA_MARKER.test(line)).join('\n').replace(/\n+$/, '\n');
+            if (markersIn(text).qa) { replaceFile(file, kept, 0o644); markerRemoved = true; }
+        }
+        writePhase(root, runId, 'active');
+        return { state: 'active', markerRemoved } as const;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Recibo de sensores
+
+/** Ata el recibo recién escrito a la ejecución que corría: otra ejecución no puede sellar con él. */
+export function bindReceiptToRun(root: string, commit: string): void {
+    const receipt = readReceipt(root, commit);
+    if (!receipt.ok || headSha(root) !== commit) return;
+    const real = fs.realpathSync.native(root);
+    for (const { runId } of boundRunsAt(real)) {
+        const phase = readPhaseName(real, runId);
+        if (phase !== null && phase !== 'active') continue;
+        writeReceiptBinding(real, { schema: BINDING_SCHEMA, runId, phase: 'qa', commit, receiptDigest: receipt.receipt.digest });
+    }
+}

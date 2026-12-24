@@ -18,6 +18,7 @@ import { exitCodeForVerdict } from './verdict';
 import { applySensorBootstrap, planSensorBootstrap, type BootstrapMode } from './bootstrap';
 import { describeUnresolved } from './unresolved';
 import { captureReceiptPrecondition, finalizeRunReceipt, isFullSelection } from '../../core/changes/receipt';
+import { bindReceiptToRun } from '../../core/evidence/approval';
 
 /** RF-3.1: non-blocking advisory on stderr only — never stdout (I1: clack log.info
  *  writes stdout and would corrupt `sensors run` JSON). Never changes exit/overall. */
@@ -81,6 +82,8 @@ export function registerSensorsCommand(program: Command): void {
             if (pre) {
                 const note = finalizeRunReceipt(pre, output);
                 if (note) process.stderr.write(note);
+                // The receipt is keyed by commit; this ties it to the run it was produced under.
+                else if (pre.eligible) bindReceiptToRun(pre.root, pre.commit);
             }
             maybeAdviseTestBaselineRefresh(
                 output.sensors,

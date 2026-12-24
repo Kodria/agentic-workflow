@@ -5,6 +5,10 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { bindRun, openRun } from '../../src/core/audit/binding';
 import { openOptions, makeAuditRepo, type AuditRepo } from './audit-fixture';
+import { assessReturn, messageDigest } from '../../src/core/evidence/native-verdict';
+import { childIdentity } from '../../src/core/evidence/dispatch-record';
+import { reserveDispatch } from '../../src/core/evidence/dispatch-store';
+import { settleReturn } from '../../src/core/evidence/settlement';
 
 export const CLI = path.resolve(__dirname, '../../dist/src/index.js');
 
@@ -91,4 +95,18 @@ export function writtenState(repoRoot: string, bound: string): string {
 
 export function tempConfig(prefix: string): string {
     return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
+/** Both reviews of the current candidate, accredited through the real reservation and settlement path. */
+export function accreditReviews(root: string, runId: string, round = 1): void {
+    for (const role of ['specification', 'code-quality']) {
+        const dispatchId = reserveDispatch(root, runId, {
+            kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'qa', phase: 'qa', role, implementers: ['parent'], round,
+        }).dispatchId;
+        settleReturn(root, runId, {
+            provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
+            source: 'codex-thread-read', returned: assessReturn(block(dispatchId)), fingerprint: messageDigest(block(dispatchId)),
+            conflict: false, interrupted: false,
+        });
+    }
 }

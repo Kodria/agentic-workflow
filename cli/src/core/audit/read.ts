@@ -3,9 +3,9 @@
 // Lectura de una ejecución. Sin custodia local solo se lee el archivo versionado.
 import fs from 'fs';
 import path from 'path';
-import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, heldEvents, lockedRun, runDir } from './custody';
+import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, cyclesDir, heldEvents, lockedRun, runDir } from './custody';
 import { verifiesPrefix } from './cursor';
-import { readOwner, samePlace, type Checkout, type Owner, type RunState } from './owner';
+import { readOwner, samePlace, type Checkout, type RunState } from './owner';
 import { currentBranch, runGit, runGitBytes } from '../changes/git';
 import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, auditRelativePath, isRunId, type AuditEvent } from './schema';
 import { leafStat, readAuditLog, readBounded, safeDirectory, sanitized, toLf, withLock } from './store';
@@ -75,6 +75,27 @@ function blobAt(root: string, list: string[], file: string): string | null {
     return content === null ? null : toLf(content).toString();
 }
 
+/** Las ejecuciones abiertas que custodian este checkout en su rama actual. Lo ilegible no aparece. */
+export function boundRunsAt(root: string): Array<{ runId: string; base: string }> {
+    try {
+        const checkout = checkoutAt(root);
+        const cycles = cyclesDir(checkout, false);
+        if (cycles === null) return [];
+        const branch = currentBranch(checkout.root.path);
+        return fs.readdirSync(cycles).filter(isRunId).flatMap((runId) => {
+            try {
+                const owner = readOwner(runDir(checkout, runId), runId);
+                if (!owner || owner.state !== 'bound' || !samePlace(owner.root, checkout.root)) return [];
+                return owner.branch !== null && branch !== null && owner.branch !== branch ? [] : [{ runId, base: owner.base }];
+            } catch {
+                return [];
+            }
+        });
+    } catch {
+        return [];
+    }
+}
+
 /**
  * La única diferencia que la ejecución en curso puede descontar de un árbol (diseño §9): el archivo
  * de auditoría de la corrida vinculada a este checkout y a su rama, cuando el árbol, el índice y HEAD
@@ -82,25 +103,14 @@ function blobAt(root: string, list: string[], file: string): string | null {
  * revisión. Nunca un directorio, nunca el archivo de otra corrida.
  */
 export function ownAuditDelta(root: string, since: string | null = null): string | null {
-    let checkout: Checkout;
-    let names: string[];
-    try {
-        names = fs.readdirSync(path.join(root, ...AUDIT_SEGMENTS)).filter((name) => name.endsWith('.jsonl') && isRunId(name.slice(0, -'.jsonl'.length)));
-        if (names.length === 0) return null;
-        checkout = checkoutAt(root);
-    } catch {
-        return null;
-    }
-    const branch = currentBranch(checkout.root.path);
-    for (const name of names) {
-        const runId = name.slice(0, -'.jsonl'.length);
+    // Sin registro versionado en el checkout no hay nada que descontar ni nada que preguntar a Git.
+    if (typeof root !== 'string' || root === '' || !fs.existsSync(path.join(root, ...AUDIT_SEGMENTS))) return null;
+    for (const { runId } of boundRunsAt(root)) {
         try {
-            const owner: Owner | null = readOwner(runDir(checkout, runId), runId);
-            if (!owner || owner.state !== 'bound' || !samePlace(owner.root, checkout.root)) continue;
-            if (owner.branch !== null && branch !== null && owner.branch !== branch) continue;
+            const checkout = checkoutAt(root);
             const written = writtenContent(checkout, runId);
             if (written === null) continue;
-            const file = `${AUDIT_DIR}/${name}`;
+            const file = `${AUDIT_DIR}/${runId}.jsonl`;
             const head = blobAt(checkout.root.path, ['ls-tree', '--full-tree', 'HEAD'], file);
             const index = blobAt(checkout.root.path, ['ls-files', '-s', '--full-name'], file);
             const before = since === null ? '' : blobAt(checkout.root.path, ['ls-tree', '--full-tree', since], file);
