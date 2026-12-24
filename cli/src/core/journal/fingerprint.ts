@@ -4,6 +4,7 @@ import fs from 'fs';
 import { execFileSync } from 'child_process';
 import { EXEC_STDIO } from './process';
 import type { JournalState, PlanBinding } from './types';
+import { attributableAuditFiles } from '../audit/read';
 
 function sha(parts: string[]): string {
     return crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
@@ -102,15 +103,18 @@ export function computeFingerprint(repoRoot: string, argv: string[], pathGlobs: 
     const commandDigest = sha(argv);
     const head = git(repoRoot, ['rev-parse', 'HEAD']).trim();
     const pathspecs = pathGlobs.length > 0 ? pathGlobs : ['.'];
+    // Los hechos que el propio CLI anota tampoco invalidan evidencia (OBS-02), pero
+    // solo el archivo exacto que su escritor puede atribuirse, nunca el directorio.
+    const excluded = [EXCLUDE_JOURNAL, ...attributableAuditFiles(repoRoot).map((file) => `:(top,exclude,literal)${file}`)];
     // Índice REAL: modos + blobs + stages + paths — un cambio staged-only con
     // worktree idéntico produce salida distinta aquí. Sin -z a propósito: esta
     // salida se hashea completa como texto opaco, nunca se separa en paths
     // individuales, así que el quoting de core.quotePath es inofensivo aquí
     // (a diferencia de expandedPaths abajo, cuyos paths SÍ se re-extraen para
     // pasarlos a `hash-object` — por eso ese caso sí necesita -z).
-    const indexRaw = git(repoRoot, ['ls-files', '--stage', '--', ...pathspecs, EXCLUDE_JOURNAL]);
+    const indexRaw = git(repoRoot, ['ls-files', '--stage', '--', ...pathspecs, ...excluded]);
     const indexDigest = sha([indexRaw]);
-    const expandedPaths = git(repoRoot, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...pathspecs, EXCLUDE_JOURNAL])
+    const expandedPaths = git(repoRoot, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...pathspecs, ...excluded])
         .split('\0').filter(Boolean).sort();
     const perFile = expandedPaths.map((p) => {
         try {

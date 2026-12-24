@@ -1,11 +1,12 @@
 // cli/src/core/audit/read.ts
 //
 // Lectura de una ejecución. Sin custodia local solo se lee el archivo versionado.
+import fs from 'fs';
 import path from 'path';
-import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt } from './custody';
+import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, lockedRun } from './custody';
 import { verifiesPrefix } from './cursor';
 import { readOwner, samePlace, type RunState } from './owner';
-import { AuditError, MAX_AUDIT_BYTES, auditRelativePath, type AuditEvent } from './schema';
+import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, auditRelativePath, isRunId, type AuditEvent } from './schema';
 import { leafStat, readAuditLog, readBounded, safeDirectory, sanitized, toLf, withLock } from './store';
 
 export interface RunRead {
@@ -44,4 +45,30 @@ export function readRun(cwd: string, runId: string): RunRead {
         if (owner && !verifiesPrefix(toLf(content), owner.cursor)) read.diagnostics.unshift('audit log diverges from the verified prefix');
         return { runId, ...read, custody: owner ? 'local' : 'none', state: owner?.state ?? null };
     });
+}
+
+/**
+ * Los archivos de auditoría de este checkout que su escritor puede atribuirse byte a
+ * byte (diseño §9): una huella de evidencia puede descontarlos. Se comprueba archivo
+ * por archivo; uno editado por fuera, ajeno o ilegible no aparece.
+ */
+export function attributableAuditFiles(root: string): string[] {
+    let names: string[];
+    try { names = fs.readdirSync(path.join(root, ...AUDIT_SEGMENTS)).slice(0, 256); } catch { return []; }
+    return names.filter((name) => name.endsWith('.jsonl') && isRunId(name.slice(0, -'.jsonl'.length))).filter((name) => {
+        const runId = name.slice(0, -'.jsonl'.length);
+        try {
+            const checkout = checkoutAt(root);
+            return lockedRun(checkout, runId, ({ owner }) => {
+                if (!samePlace(owner.root, checkout.root)) return false;
+                const file = auditFileAt(owner.root, runId, false);
+                const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
+                if (content === null) return false;
+                const normalized = toLf(content);
+                return normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor);
+            });
+        } catch {
+            return false;
+        }
+    }).sort().map((name) => `${AUDIT_DIR}/${name}`);
 }

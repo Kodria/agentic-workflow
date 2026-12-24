@@ -4,6 +4,7 @@ import os from 'os';
 import { initJournal, readJournal, writeJournal, appendEvent } from '../../../src/core/journal/store';
 import { statePath, journalDir, requestsDir, acksDir, logsDir, exportDir, eventsPath } from '../../../src/core/journal/paths';
 import { runExecWrapper } from '../../../src/commands/job/exec-wrapper';
+import { computeFingerprint } from '../../../src/core/journal/fingerprint';
 import { consumePendingRequests } from '../../../src/commands/watch/apply';
 import { emitRequest } from '../../../src/core/journal/requests';
 import { gateCheckResult } from '../../../src/commands/job/gate';
@@ -250,6 +251,18 @@ describe('usage accounting and capture overhead (LED-03, OBS-04)', () => {
         expect(events('check.result')[1].data).toMatchObject({ result: 'pass', captureMs: 7 });
         const providerCallsAfter = providerCalls();
         expect(providerCallsAfter).toBe(providerCallsBefore);
+    });
+
+    test('recording a fact does not make the job evidence stale; an unattributed edit of the record does', async () => {
+        process.env.AWM_RUN_ID = repo.runId;
+        const fingerprint = () => computeFingerprint(repo.root, ['npm', 'test'], [], '.').fingerprint;
+        const before = fingerprint();
+        const result = await runExecWrapper({ logsRoot: path.join(repo.home, 'logs'), repoRoot: repo.root, cwd: '.', jobId: 'job-3', nonce: 'n1', argv: [process.execPath, '-e', 'process.exit(0)'] });
+        expect(result.exitCode).toBe(0);
+        expect(events('check.result')).toHaveLength(1);
+        expect(fingerprint()).toBe(before);
+        fs.appendFileSync(path.join(repo.root, 'docs', 'awm', 'audit', `${repo.runId}.jsonl`), 'edited by hand\n');
+        expect(fingerprint()).not.toBe(before);
     });
 
     test('a journal verdict applied by the supervisor is recorded as the declaration it is', () => {
