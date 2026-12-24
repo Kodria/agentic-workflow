@@ -8,6 +8,9 @@ import { ownAuditDelta } from '../../../src/core/audit/read';
 import { computeCandidateContentDigest } from '../../../src/core/evidence/mechanical-run';
 import { check, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes, commonGitDir, currentBranch, listWorktreeRoots } from '../../../src/core/changes/git';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { makeSealedRepo, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
+import { symlinkTest } from '../../helpers/platform';
 
 const ANY_DIR = os.tmpdir();
 const NOT_STRINGS = [undefined, null, 7, {}, ['main'], true];
@@ -612,5 +615,77 @@ describe('the appends of the current run are not a change of the tree', () => {
         expect(computeCandidateContentDigest(repo.root)).toBe(before);
         write('src/app.ts', 'export const app = 2;\n');
         expect(computeCandidateContentDigest(repo.root)).not.toBe(before);
+    });
+});
+
+// S9 (VAL-13): around the seal nothing but the closed inventory counts as the same delivery.
+describe('bypass delta: what the sealed delivery admits', () => {
+    let repo: SealedRepo;
+    beforeEach(() => { repo = makeSealedRepo(); });
+    afterEach(() => { repo.cleanup(); });
+    const delivery = () => verifyDelivery(repo.root, repo.runId);
+    const read = (file: string): string => fs.readFileSync(path.join(repo.root, file), 'utf8');
+
+    it('admits the approved guide, one new Change Record and the docs marker', () => {
+        repo.put('docs/guide.md', '# Guide\n\nUpdated after QA.\n');
+        repo.put('docs/changes/2026-12-24-feature.md', '# Feature\n');
+        repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}\n<!-- awm-docs-complete: 2026-12-24 -->\n`);
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+        repo.snapshot('docs: close');
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+    });
+
+    const bypasses: Array<[string, string, () => void]> = [
+        ['a new technical file, untracked', 'technical-change', () => repo.put('src/extra.ts', 'export {};\n')],
+        ['a markdown file the policy does not name', 'technical-change', () => repo.put('docs/other.md', '# Other\n')],
+        ['an edit of the policy itself', 'technical-change', () => repo.put('docs/awm/workflow.json', '{}\n')],
+        ['a deletion of the approved guide', 'forbidden-change', () => fs.rmSync(path.join(repo.root, 'docs/guide.md'))],
+        ['a second Change Record', 'second-change-record', () => {
+            repo.put('docs/changes/a.md', 'a\n');
+            repo.put('docs/changes/b.md', 'b\n');
+        }],
+        ['plan text beyond the markers', 'plan-changed', () => repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}- [ ] one more task\n`)],
+        ['a duplicated phase marker', 'plan-changed', () => repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}<!-- awm-qa-complete: 2026-12-24 -->\n`)],
+        ['a line in the run record that AWM did not write', 'audit-foreign', () => {
+            const audit = `docs/awm/audit/${repo.runId}.jsonl`;
+            repo.put(audit, `${read(audit)}{"forged":true}\n`);
+        }],
+        ['a tracked file hidden from Git', 'hidden-from-git', () => {
+            repo.git('update-index', '--assume-unchanged', 'src/app.ts');
+            repo.put('src/app.ts', 'export const app = 9;\n');
+        }],
+    ];
+
+    it.each(bypasses)('stops at %s', (_name, reason, change) => {
+        change();
+
+        const after = delivery();
+
+        expect(after).toMatchObject({ approved: true, canDeliver: false, launchSensors: false });
+        expect(after.reasons).toContain(reason);
+    });
+
+    symlinkTest('stops at an approved guide replaced by a link', () => {
+        fs.rmSync(path.join(repo.root, 'docs/guide.md'));
+        fs.symlinkSync(path.join(repo.root, 'src/app.ts'), path.join(repo.root, 'docs/guide.md'), 'file');
+
+        expect(delivery().reasons).toContain('forbidden-change');
+    });
+
+    it('stops at a mode change committed for an approved guide, on every platform', () => {
+        repo.git('update-index', '--chmod=+x', 'docs/guide.md');
+        repo.git('commit', '-q', '-m', 'chore: executable guide');
+
+        expect(delivery().reasons).toContain('forbidden-change');
+    });
+
+    it('stops at a merge made after the seal', () => {
+        repo.git('checkout', '-q', '-b', 'side');
+        repo.git('commit', '-q', '--allow-empty', '-m', 'side');
+        repo.git('checkout', '-q', '-');
+        repo.git('commit', '-q', '--allow-empty', '-m', 'main');
+        repo.git('merge', '-q', '--no-ff', '-m', 'merge', 'side');
+
+        expect(delivery().reasons).toContain('merge-after-seal');
     });
 });

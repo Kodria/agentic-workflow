@@ -9,6 +9,8 @@ import { assessReturn, messageDigest } from '../../src/core/evidence/native-verd
 import { childIdentity } from '../../src/core/evidence/dispatch-record';
 import { reserveDispatch } from '../../src/core/evidence/dispatch-store';
 import { settleReturn } from '../../src/core/evidence/settlement';
+import { sealCycle } from '../../src/core/evidence/approval';
+import { acceptPolicy, proposePolicy } from '../../src/core/evidence/write-policy';
 
 export const CLI = path.resolve(__dirname, '../../dist/src/index.js');
 
@@ -109,4 +111,41 @@ export function accreditReviews(root: string, runId: string, round = 1): void {
             conflict: false, interrupted: false,
         });
     }
+}
+
+export const SEALED_PLAN = 'docs/plans/feature.md';
+export interface SealedRepo extends NativeRepo {
+    put(file: string, content: string): void;
+    snapshot(message: string): void;
+}
+
+/**
+ * A repository sealed through the real path: a bound plan, a declared sensor opt-out, one source file,
+ * a user guide and, unless `policy` is false, an approved write policy that names that guide.
+ */
+export function makeSealedRepo(options: { policy?: boolean } = {}): SealedRepo {
+    const repo = makeNativeRepo();
+    const write = (file: string, content: string): void => {
+        fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, file), content);
+    };
+    const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
+    write(SEALED_PLAN, '# Feature\n\n- [x] work\n');
+    write('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    write('src/app.ts', 'export const app = 1;\n');
+    write('docs/guide.md', '# Guide\n');
+    repo.git('add', '-f', '.awm/sensors.json');
+    commit('feat: candidate');
+    if (options.policy !== false) {
+        repo.git('config', 'user.name', 'test');
+        repo.git('config', 'user.email', 'test@example.invalid');
+        repo.git('config', 'commit.gpgsign', 'false');
+        const raw = { schema: 'awm-workflow/v1', docs: ['docs/guide.md'], retro: ['AGENTS.md'], technical: [], flows: [] };
+        acceptPolicy(repo.root, raw, proposePolicy(repo.root, raw).digest);
+        if (repo.git('status', '--porcelain', '--', 'docs/awm/workflow.json') !== '') commit('chore: policy');
+    }
+    accreditReviews(repo.root, repo.runId);
+    const sealed = sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN });
+    if (sealed.status !== 'sealed') throw new Error(`fixture not sealed: ${sealed.reasons.join(', ')}`);
+    return Object.assign(repo, { put: write, snapshot: commit });
 }

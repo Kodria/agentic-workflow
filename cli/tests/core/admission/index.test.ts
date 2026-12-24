@@ -1,5 +1,9 @@
 import { admitPlan, sanitizeAdmissionReport } from '../../../src/core/admission';
 import { admitRegistryPlan } from '../../../src/core/admission/registry-contracts';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import fs from 'fs';
+import path from 'path';
 import { makeRequestRepo } from '../../helpers/request-fixture';
 import type { PlanValidationReport } from '../../../src/core/plan/types';
 import { emptyState } from '../../../src/core/journal/types';
@@ -463,5 +467,64 @@ describe('registry admission keeps the cause of its sensor request (CAC-05)', ()
             expect(repo.records()).toMatchObject([{ checkId: 'unit', command: 'admission', result: 'pass', reason: 'unknown-inputs', process: true }]);
             expect(repo.status()).toBe('');
         } finally { repo.cleanup(); }
+    });
+});
+
+// S9 (CAC-06): after QA the delivery is judged from the seal and what really changed, never by re-running.
+describe('frozen delta: delivery after the QA seal', () => {
+    let repo: SealedRepo;
+    beforeEach(() => { repo = makeSealedRepo(); });
+    afterEach(() => { repo.cleanup(); });
+    const cycle = (...parts: string[]) => path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, ...parts);
+    const delivery = () => verifyDelivery(repo.root, repo.runId);
+
+    it('delivers what was sealed, with its QA marker and record still uncommitted', () => {
+        expect(delivery()).toEqual({ approved: true, canDeliver: true, level: 'limited', commit: repo.git('rev-parse', 'HEAD'), reasons: [], launchSensors: false });
+        repo.snapshot('docs: QA marker and audit');
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+    });
+
+    it('keeps the approval when a verdict cache is lost', () => {
+        fs.rmSync(cycle('verdicts'), { recursive: true, force: true });
+
+        const afterCacheEviction = delivery();
+
+        expect(afterCacheEviction.approved).toBe(true);
+        expect(afterCacheEviction.canDeliver).toBe(true);
+    });
+
+    it('stops at a lost or altered seal without launching anything', () => {
+        const approval = fs.readFileSync(cycle('approval.json'), 'utf8');
+        fs.writeFileSync(cycle('approval.json'), approval.replace('"level":"limited"', '"level":"certified"'));
+        const altered = delivery();
+        fs.rmSync(cycle('approval.json'));
+        const lostSeal = delivery();
+
+        expect(altered).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-lost'] });
+        expect(lostSeal).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-lost'], launchSensors: false });
+    });
+
+    it('stops at a technical change, committed or not, and even when a later commit reverts it', () => {
+        repo.put('src/app.ts', 'export const app = 2;\n');
+        const withTechnicalDelta = delivery();
+        repo.snapshot('fix: after QA');
+        repo.put('src/app.ts', 'export const app = 1;\n');
+        repo.snapshot('revert: back to the sealed content');
+
+        expect(withTechnicalDelta.canDeliver).toBe(false);
+        expect(withTechnicalDelta.approved).toBe(true);
+        expect(delivery()).toMatchObject({ canDeliver: false, reasons: ['technical-change'] });
+    });
+
+    it('stops when the sealed commit is no longer part of the history', () => {
+        repo.git('commit', '-q', '--amend', '-m', 'rewritten');
+
+        expect(delivery().reasons).toContain('history-rewritten');
+    });
+
+    it('stops when the declared sensor policy changes after the seal', () => {
+        repo.put('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'native-gate', reason: 'something else' }));
+
+        expect(delivery()).toMatchObject({ canDeliver: false, reasons: expect.arrayContaining(['sensors-policy-changed']) });
     });
 });

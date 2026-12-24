@@ -51,7 +51,7 @@ export function readRun(cwd: string, runId: string): RunRead {
 }
 
 /** El contenido del archivo de auditoría de una ejecución de este checkout si es, byte a byte, lo que escribió AWM. */
-function writtenContent(checkout: Checkout, runId: string): string | null {
+export function writtenContent(checkout: Checkout, runId: string): string | null {
     return lockedRun(checkout, runId, ({ owner }) => {
         if (!samePlace(owner.root, checkout.root)) return null;
         const file = auditFileAt(owner.root, runId, false);

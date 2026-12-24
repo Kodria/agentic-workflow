@@ -12,6 +12,8 @@ import { programName } from '../../helpers/program-name';
 import { runCli } from '../../helpers/native-fixture';
 import { symlinkTest } from '../../helpers/platform';
 import { acceptPolicy, parseProposal, policyAt, proposePolicy, writableBy, writeAuthorized } from '../../../src/core/evidence/write-policy';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'];
 const ORIGINAL = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -451,5 +453,33 @@ describe('workflow policy and write boundary (local markdown)', () => {
         expect(() => writeAuthorized(repo.root, ['docs/linked.md'], 'docs/linked.md', 'new', digest('keep'))).toThrow(/unsafe/);
         expect(() => writeAuthorized(repo.root, ['docs/dir/x.md'], 'docs/dir/x.md', 'new', digest('keep'))).toThrow(/unsafe/);
         expect(fs.readFileSync(path.join(outside, 'x.md'), 'utf8')).toBe('keep');
+    });
+});
+
+// S9 (DOC-03, RET-03): after QA a guide is only writable if the approved policy of the sealed commit names it.
+describe('local markdown after the seal', () => {
+    let repo: SealedRepo;
+    afterEach(() => { repo.cleanup(); });
+
+    it('treats a guide as a technical input when no policy was approved', () => {
+        repo = makeSealedRepo({ policy: false });
+        repo.put('docs/guide.md', '# Guide\n\nchanged\n');
+
+        const noPolicy = { writableGuides: writableBy(policyAt(repo.root, 'HEAD'), 'docs'), delivery: verifyDelivery(repo.root, repo.runId) };
+
+        expect(noPolicy.writableGuides).toEqual([]);
+        expect(noPolicy.delivery).toMatchObject({ canDeliver: false, reasons: ['technical-change'] });
+    });
+
+    it('does not let a policy edited after the seal widen what it admits', () => {
+        repo = makeSealedRepo();
+        repo.put('docs/other.md', '# Other\n');
+        const policyFile = path.join(repo.root, 'docs/awm/workflow.json');
+        const widened = JSON.parse(fs.readFileSync(policyFile, 'utf8'));
+        widened.docs.push('docs/other.md');
+        repo.put('docs/awm/workflow.json', JSON.stringify(widened));
+        repo.snapshot('chore: widen after QA');
+
+        expect(verifyDelivery(repo.root, repo.runId).reasons).toContain('technical-change');
     });
 });
