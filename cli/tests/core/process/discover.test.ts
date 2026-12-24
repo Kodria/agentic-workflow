@@ -1,6 +1,7 @@
 // cli/tests/core/process/discover.test.ts
 import { discoverProcessModels } from '../../../src/core/process/discover';
 import { collectFlowIndex } from '../../../src/core/orchestrators';
+import { readRegistryDocument } from '../../../src/core/registries';
 import { addFlowDecision, flowStepStatus, openFlowSelection, parseFlowSnapshot, projectFlow, type FlowSnapshot } from '../../../src/core/process/flow-selection';
 import fs from 'fs';
 import os from 'os';
@@ -436,6 +437,18 @@ describe('flow index instalado', () => {
 
         configure('baseline', 'missing');                                              // no clonado: nada instalado desde él
         expect(openFlowSelection(collectFlowIndex(), 'systematic-debugging').state).toBe('selected');
+    });
+
+    it('la lectura de un documento no sigue un directorio padre simbólico (CTX-052)', () => {
+        const base = fs.realpathSync(tmp);
+        const real = path.join(base, 'real', 'skill');
+        fs.mkdirSync(real, { recursive: true });
+        fs.writeFileSync(path.join(real, 'SKILL.md'), 'dentro');
+        fs.symlinkSync(path.join(base, 'real'), path.join(base, 'linked'), 'junction');
+        expect(readRegistryDocument(path.join(real, 'SKILL.md'))).toBe('dentro');
+        expect(() => readRegistryDocument(path.join(base, 'linked', 'skill', 'SKILL.md'))).toThrow(/symbolic link/);
+        expect(() => readRegistryDocument(path.join(real, 'absent.md'))).toThrow(/does not exist/);
+        expect(() => readRegistryDocument(path.join(real, 'SKILL.md'), 3)).toThrow(/size/);
     });
 
     it('un snapshot alterado o ajeno no se acredita', () => {

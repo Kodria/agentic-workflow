@@ -7,7 +7,7 @@ import { formatClassifiedRegistryFailure } from './registry-git-errors';
 import { resolveTargetRef, machineVersionOpts, compareSemver, currentVersion, normalizePin } from './versioning';
 import { cliVersion } from './cli-version';
 import { awmHome } from './paths';
-import { isObservableInode } from './fs-identity';
+import { readGuardedFile } from './guarded-read';
 
 // Computed at require-time by calling the shared resolver (single source of truth: core/paths.ts).
 
@@ -175,30 +175,20 @@ export function assertRegularRegistryFile(file: string): boolean {
 
 export const REGISTRY_DOCUMENT_MAX_BYTES = 1024 * 1024;
 
-/** Lectura acotada de un documento de registry (CTX-CONSTITUTION-052): inspecciona la
- *  hoja, la abre sin seguir symlinks y exige la misma identidad, tipo y tamaño. Lanza
- *  ante cualquier duda, incluido UTF-8 inválido. */
+/** Lectura acotada de un documento de registry (CTX-CONSTITUTION-052). Lanza ante
+ *  cualquier duda, incluidos un padre simbólico, la ausencia y UTF-8 inválido. */
 export function readRegistryDocument(file: string, maxBytes = REGISTRY_DOCUMENT_MAX_BYTES): string {
-    const inspected = fs.lstatSync(file, { bigint: true });
-    if (inspected.isSymbolicLink() || !inspected.isFile()) throw new Error('must be a regular file, not a symbolic link');
-    if (!isObservableInode(inspected.ino)) throw new Error('file identity is unobservable');
-    if (inspected.size > BigInt(maxBytes)) throw new Error('file exceeds maximum size');
-    const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    try {
-        const opened = fs.fstatSync(descriptor, { bigint: true });
-        if (!opened.isFile() || opened.dev !== inspected.dev || opened.ino !== inspected.ino || opened.size !== inspected.size) {
-            throw new Error('file identity or size changed after inspection');
-        }
-        const bytes = Buffer.alloc(Number(opened.size));
+    const text = readGuardedFile(file, (descriptor, size) => {
+        const bytes = Buffer.alloc(Number(size));
         for (let offset = 0; offset < bytes.length;) {
             const read = fs.readSync(descriptor, bytes, offset, bytes.length - offset, offset);
             if (read <= 0) throw new Error('file changed while reading');
             offset += read;
         }
         return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    } finally {
-        fs.closeSync(descriptor);
-    }
+    }, maxBytes);
+    if (text === null) throw new Error('file does not exist');
+    return text;
 }
 
 /** Verifica que la raíz y cada directorio que AWM consume sean regulares y no tengan

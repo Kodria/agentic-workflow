@@ -760,6 +760,40 @@ describe('flow graph (OBS-06)', () => {
         expect(openFlowSelection(index(good, broken), 'demo').reason).toBe('invalid-flow');
     });
 
+    const indent = (text: string, spaces: number): string => text.split('\n').map((line) => `${' '.repeat(spaces)}${line}`).join('\n');
+    const example = (fence: string) => [`${fence}md`, good, fence].join('\n');
+
+    it.each<[string, string]>([
+        ['en una lista, a 4 espacios', `1. Ejemplo:\n\n${indent(example('```'), 4)}\n`],
+        ['en una lista anidada, a 8 espacios', `- a\n    - b\n\n${indent(example('~~~'), 8)}\n`],
+        ['abierta en la línea del ítem', `- \`\`\`md\n${indent(good, 2)}\n  \`\`\`\n`],
+    ])('trata como ejemplo una cerca anidada %s', (_label, text) => {
+        expect(extractFlowBlocks(text)).toEqual({ blocks: [], problems: [] });
+        expect(index(`${text}\n${good}`).flows.map((f) => f.flowId)).toEqual(['demo']);
+    });
+
+    it.each<[string, string]>([
+        ['marcador sangrado sin cerca', indent(good, 4)],
+        ['marcador sangrado tras cerrar la cerca anidada', `${indent(example('```'), 4)}\n\n${indent(good, 4)}`],
+        ['marcador sangrado tras salir del ítem', `    \`\`\`\n    x\n\nprosa\n\n${indent(good, 4)}`],
+        ['cerca anidada sin cerrar al final', `    \`\`\`\n${indent(good, 4)}`],
+    ])('sigue rechazando %s', (_label, text) => {
+        expect(extractFlowBlocks(text).problems.length).toBeGreaterThan(0);
+    });
+
+    it('una cerca anidada sin cerrar no oculta un bloque de nivel superior', () => {
+        expect(extractFlowBlocks(`- \`\`\`\n  x\n\n${good}\n`).blocks).toHaveLength(1);
+    });
+
+    it('admite 16 bloques por documento y rechaza el decimoséptimo', () => {
+        const blocks = (count: number): string =>
+            Array.from({ length: count }, (_, i) => block({ ...definition(step('a')), flowId: `flow-${i}` })).join('\n\n');
+        expect(index(blocks(16)).flows).toHaveLength(16);
+        const over = index(blocks(17));
+        expect([over.flows.length, over.unavailable]).toEqual([0, true]);
+        expect(over.diagnostics.join(' ')).toMatch(/too many flow blocks/);
+    });
+
     it('un bloque ilegible o sin flowId descarta todos los flujos de su documento', () => {
         for (const bad of [block('{'), block({ revision: 2, steps: [] })]) {
             expect(openFlowSelection(index(`${good}\n${bad}`), 'demo').state).toBe('unknown');

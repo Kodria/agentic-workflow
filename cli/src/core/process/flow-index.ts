@@ -207,10 +207,30 @@ const INVISIBLE = /[\u200B-\u200D\u2060\uFEFF]/g;
 const MARKERISH = /^<!?-+[ \t]*(?:\/[ \t]*)?AWM[ \t:_-]*FLOW/i;
 const OPENER = /^ {0,3}<!-- AWM:FLOW v1 -->[ \t]*$/;
 const CLOSER = /^ {0,3}<!-- \/AWM:FLOW -->[ \t]*$/;
+/** Posible cerca anidada: en la línea de un ítem de lista, o sangrada 4 o más. */
+const NESTED_FENCE = /^([ \t]*)((?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})/;
+const NESTED_CLOSER = /^(`{3,}|~{3,})[ \t]*$/;
+
+function columns(prefix: string): number {
+    let column = 0;
+    for (const character of prefix) column += character === '\t' ? 4 - (column % 4) : 1;
+    return column;
+}
+
+interface Fence { character: string; length: number; hidMarker: boolean; }
+
+function nestedFence(line: string): Fence & { column: number } | undefined {
+    const match = NESTED_FENCE.exec(line);
+    if (!match || (match[2] === undefined && columns(match[1]) < 4)) return undefined;
+    if (match[3][0] === '`' && line.slice(match[0].length).includes('`')) return undefined;
+    const column = columns(line.slice(0, match[0].length - match[3].length));
+    return { character: match[3][0], length: match[3].length, column, hidMarker: false };
+}
 
 /**
  * Cuerpos de los bloques de un documento Markdown. Los delimitadores ocupan su
- * propia línea; dentro de cercas de código o en mitad de la prosa son ejemplos.
+ * propia línea; dentro de cercas de código (también anidadas en listas) o en mitad
+ * de la prosa son ejemplos.
  * Un delimitador casi correcto o desparejado invalida el documento entero.
  */
 export function extractFlowBlocks(text: string): { blocks: string[]; problems: string[] } {
@@ -219,7 +239,8 @@ export function extractFlowBlocks(text: string): { blocks: string[]; problems: s
     const problem = (line: number, message: string): void => {
         if (problems.length < MAX_PROBLEMS) problems.push(`line ${line}: ${message}`);
     };
-    let fence: { character: string; length: number; hidMarker: boolean } | undefined;
+    let fence: Fence | undefined;
+    let nested: (Fence & { column: number }) | undefined;
     let body: string[] | undefined;
     const lines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
     for (const [position, line] of lines.entries()) {
@@ -237,6 +258,17 @@ export function extractFlowBlocks(text: string): { blocks: string[]; problems: s
             body.push(line);
             continue;
         }
+        if (nested) {
+            const content = line.trimStart();
+            if (content === '') continue;
+            if (columns(line.slice(0, line.length - content.length)) >= nested.column) {
+                const closer = NESTED_CLOSER.exec(content);
+                if (closer && closer[1][0] === nested.character && closer[1].length >= nested.length) nested = undefined;
+                else if (markerish) nested.hidMarker = true;
+                continue;
+            }
+            nested = undefined; // terminó el ítem: la línea se lee como de nivel superior
+        }
         const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
         const info = marker ? line.slice(marker[0].length) : '';
         if (fence) {
@@ -248,13 +280,14 @@ export function extractFlowBlocks(text: string): { blocks: string[]; problems: s
             fence = { character: marker[1][0], length: marker[1].length, hidMarker: false };
             continue;
         }
-        if (!markerish) continue;
+        nested = nestedFence(line);
+        if (nested || !markerish) continue;
         if (OPENER.test(line)) body = [];
         else if (CLOSER.test(line)) problem(position + 1, 'closing marker without an opening one');
         else problem(position + 1, `unrecognized flow marker; expected exactly "${FLOW_OPEN}" or "${FLOW_CLOSE}"`);
     }
     if (body) problem(lines.length, 'flow block is not closed');
-    if (fence?.hidMarker) problem(lines.length, 'unclosed code fence hides a flow marker');
+    if (fence?.hidMarker || nested?.hidMarker) problem(lines.length, 'unclosed code fence hides a flow marker');
     return problems.length > 0 ? { blocks: [], problems } : { blocks, problems };
 }
 
