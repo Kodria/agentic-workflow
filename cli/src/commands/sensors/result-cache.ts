@@ -377,7 +377,6 @@ function receiptOf(record: ResultCacheRecord): ReuseReceipt {
         baseline: null,
         termination: observed ? 'exited' : null,
         outcome: record.raw.status === 'pass' ? 'success' : 'findings',
-        ran: true,
     };
 }
 

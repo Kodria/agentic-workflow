@@ -11,7 +11,7 @@ export type ReuseReason =
     | 'guarantee-mismatch' | 'invalid-result' | 'bypass' | 'deferred';
 
 export type ReuseDetail =
-    | 'equivalent' | 'no-receipt' | 'bypass-requested' | 'corrupt' | 'unobserved-run' | 'termination' | 'outcome' | 'nothing-ran'
+    | 'equivalent' | 'no-receipt' | 'bypass-requested' | 'corrupt' | 'unobserved-run' | 'termination' | 'outcome'
     | 'command' | 'cwd' | 'coverage' | 'guarantee' | 'environment-unknown' | 'environment-changed' | 'inputs-unknown'
     | 'inputs-changed' | 'changed-during-run' | 'baseline';
 
@@ -48,8 +48,6 @@ export interface ReuseReceipt {
     /** `null` when the receipt does not record how the process ended. */
     termination: 'exited' | 'signal' | 'timeout' | 'spawn-failed' | null;
     outcome: 'success' | 'findings' | 'error';
-    /** False for an empty or synthetic pass: nothing was measured. */
-    ran: boolean;
 }
 
 /** Variables that change what a tool does with the same files. Only their digest is kept. */
@@ -85,13 +83,15 @@ export function decideReuse(request: ReuseRequest, candidate: ReuseCandidate, re
     if (!answers) return refuse('invalid-result', 'outcome');
     if (receipt.termination === null) return refuse('ineligible', 'unobserved-run');
     if (receipt.termination !== 'exited') return refuse('invalid-result', 'termination');
-    if (receipt.ran !== true) return refuse('invalid-result', 'nothing-ran');
+    // A change the producer saw is a fact about that run, whatever else is unknown.
+    if (receipt.inputsBefore !== null && receipt.inputsAfter !== null && receipt.inputsAfter !== receipt.inputsBefore) {
+        return refuse('inputs-changed', 'changed-during-run');
+    }
 
     if (receipt.environment === null || candidate.environment === null) return refuse('unknown-inputs', 'environment-unknown');
     if (receipt.environment !== candidate.environment) return refuse('inputs-changed', 'environment-changed');
     if (receipt.inputsBefore === null || candidate.inputs === null) return refuse('unknown-inputs', 'inputs-unknown');
     if (receipt.inputsAfter === null) return refuse('ineligible', 'unobserved-run');
-    if (receipt.inputsAfter !== receipt.inputsBefore) return refuse('inputs-changed', 'changed-during-run');
     if (receipt.inputsBefore !== candidate.inputs) return refuse('inputs-changed', 'inputs-changed');
     if (receipt.baseline !== candidate.baseline) return refuse('inputs-changed', 'baseline');
     return { reusable: true, reason: 'hit', detail: 'equivalent' };

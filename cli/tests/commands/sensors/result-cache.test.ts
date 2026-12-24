@@ -487,7 +487,7 @@ describe('decideReuse keeps closed, fail-closed reasons (CAC-01, CAC-03, CAC-04)
     const candidate: ReuseCandidate = { environment: 'env', inputs: 'in', baseline: null };
     const receipt: ReuseReceipt = {
         command: 'cmd', cwd: '.', scope: 'full', guarantee: 'certified', environment: 'env',
-        inputsBefore: 'in', inputsAfter: 'in', baseline: null, termination: 'exited', outcome: 'success', ran: true,
+        inputsBefore: 'in', inputsAfter: 'in', baseline: null, termination: 'exited', outcome: 'success',
     };
     const decide = (r: Partial<ReuseReceipt>, c: Partial<ReuseCandidate> = {}, q: Partial<ReuseRequest> = {}) =>
         decideReuse({ ...request, ...q }, { ...candidate, ...c }, { ...receipt, ...r });
@@ -502,7 +502,6 @@ describe('decideReuse keeps closed, fail-closed reasons (CAC-01, CAC-03, CAC-04)
         ['invalid-result', decide({ outcome: 'findings' })],
         ['invalid-result', decide({ termination: 'signal' })],
         ['invalid-result', decide({ termination: 'timeout' })],
-        ['invalid-result', decide({ ran: false })],
         ['ineligible', decide({ termination: null })],
         ['ineligible', decide({ inputsAfter: null })],
         ['unknown-inputs', decide({ environment: null }, { environment: null })],

@@ -56,9 +56,10 @@ export type CacheInputDigestOk = {
     matchedPaths: string[];
     contributions: DigestContribution[];
     /**
-     * Inputs whose content the digest does not cover (oversize, a link that leaves the
-     * repository, a submodule, an unreadable or undecodable name). A digest with any of
-     * these still identifies the measurement, but proves no equivalence (CAC-01).
+     * Inputs whose content the digest does not cover (git-ignored, oversize, a link that
+     * leaves the repository, a submodule, an unreadable or undecodable name; `..` for a
+     * package below the repository root). A digest with any of these still identifies the
+     * measurement, but proves no equivalence (CAC-01).
      */
     unobserved: string[];
 };
@@ -148,7 +149,7 @@ export function joinRepoRel(packageRootRel: string, file: string): string {
  * Lockfiles (and `package.json`) that pin the dependencies of `directoryRel` and of every
  * directory above it: a workspace resolves them from its root, not from the package.
  */
-export function dependencyFileRels(directoryRel: string, includePackageJson: boolean): string[] {
+function dependencyFileRels(directoryRel: string, includePackageJson: boolean): string[] {
     if (typeof directoryRel !== 'string') throw new Error('directoryRel must be a string');
     const segments = directoryRel === '' ? [] : directoryRel.replace(/\/+$/, '').split('/');
     const names = includePackageJson ? ['package.json', ...LOCKFILE_NAMES] : [...LOCKFILE_NAMES];
@@ -308,6 +309,19 @@ function reachedRepositories(entries: string[], packageRootRel: string, inputGlo
     });
 }
 
+/**
+ * What git ignores is on disk all the same, and a tool reads it. Two trees are left out:
+ * installed dependencies, identified by the lockfile, and `.awm`, the CLI's own runtime state.
+ */
+function listIgnoredFiles(gitRoot: string): string[] | null {
+    const out = runGit(gitRoot, [
+        'ls-files', '-o', '-i', '--exclude-standard', '-z', '--',
+        '.', ':(exclude,glob)**/node_modules', ':(exclude,glob)**/node_modules/**', ':(exclude,glob)**/.awm/**',
+    ]);
+    if (out === null) return null;
+    return out.split('\0').filter((p) => p.length > 0);
+}
+
 /** A link to a directory is one entry too: a tool walks through it into files the digest never lists. */
 function isLinkedDirectory(abs: string): boolean {
     try {
@@ -369,7 +383,8 @@ export function computeCacheInputDigest(opts: {
     if (listed === null) return { ok: false, reason: 'git-failed' };
 
     const repositories = listNestedRepositories(gitRootReal, listed);
-    if (repositories === null) return { ok: false, reason: 'git-failed' };
+    const ignored = listIgnoredFiles(gitRootReal);
+    if (repositories === null || ignored === null) return { ok: false, reason: 'git-failed' };
     const matchers = opts.inputGlobs.map((glob) => picomatch(glob, { ...PICOMATCH_DIGEST_OPTIONS }));
     const matched = new Set<string>();
     const unobserved = new Set<string>(reachedRepositories(repositories, packageRootRel, opts.inputGlobs));
@@ -384,6 +399,17 @@ export function computeCacheInputDigest(opts: {
         if (!isSafeRepoRel(norm) || norm.includes('\uFFFD')) unobserved.add(norm);
         if (isSafeRepoRel(norm)) matched.add(norm);
     }
+    // An ignored file that matches is effective input nobody listed, unless it is read below anyway.
+    const readAnyway = new Set(opts.alwaysMeasuredRepoRels.map((p) => p.split(path.sep).join('/')));
+    for (const entry of ignored) {
+        const norm = entry.replace(/\/$/, '');
+        if (isExcludedFromCacheDigest(norm) || readAnyway.has(norm)) continue;
+        const reachedAsDirectory = (entry.endsWith('/') || isLinkedDirectory(path.join(gitRootReal, norm)))
+            && reachedRepositories([norm], packageRootRel, opts.inputGlobs).length > 0;
+        if (reachedAsDirectory || matchGlobs(norm, packageRootRel, matchers)) unobserved.add(norm);
+    }
+    // A tool run below the root reads parent configuration and sibling sources the globs cannot name.
+    if (packageRootRel !== '') unobserved.add('..');
     for (const always of opts.alwaysMeasuredRepoRels) {
         const norm = always.split(path.sep).join('/');
         if (!isSafeRepoRel(norm)) {

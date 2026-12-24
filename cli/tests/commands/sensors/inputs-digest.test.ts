@@ -510,6 +510,47 @@ describe('inputs digest (RF-2.1, RF-2.12, RF-1.6)', () => {
             expect(digestOf(root, ['src/**']).unobserved).toEqual([]);
         });
 
+        it('a git-ignored file that matches the inputs is unobserved', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, '.gitignore', 'src/generated/\n*.local.ts\nnode_modules/\n.awm/\n');
+            write(root, 'src/a.ts', 'a');
+            commitAll(root);
+            expect(digestOf(root, ['src/**/*.ts']).unobserved).toEqual([]);
+            write(root, 'src/generated/types.ts', 'g');
+            write(root, 'src/dev.local.ts', 'l');
+            write(root, 'src/generated/readme.md', 'not an input');
+            expect(digestOf(root, ['src/**/*.ts']).unobserved).toEqual(['src/dev.local.ts', 'src/generated/types.ts']);
+            // Installed dependencies are identified by the lockfile; `.awm` is the CLI's own runtime state.
+            write(root, 'node_modules/pkg/index.ts', 'n');
+            write(root, '.awm/sensors/runs/cache.ts', 'c');
+            expect(digestOf(root, ['**/*.ts']).unobserved).toEqual(['src/dev.local.ts', 'src/generated/types.ts']);
+            expect(digestOf(root, ['docs/**']).unobserved).toEqual([]);
+        });
+
+        it('an ignored file that is always measured is read, so it stays observed', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, '.gitignore', 'package-lock.json\n');
+            write(root, 'package-lock.json', '{"v":1}');
+            commitAll(root);
+            const before = digestOf(root, ['**/*.json'], root, ['package-lock.json']);
+            expect(before.unobserved).toEqual([]);
+            write(root, 'package-lock.json', '{"v":2}');
+            expect(digestOf(root, ['**/*.json'], root, ['package-lock.json']).digest).not.toBe(before.digest);
+        });
+
+        it('a package below the repository root is unobserved: its tool reads parent config and sibling sources', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'tsconfig.base.json', '{}');
+            write(root, 'packages/shared/src/index.ts', 's');
+            write(root, 'packages/a/tsconfig.json', '{"extends":"../../tsconfig.base.json"}');
+            write(root, 'packages/a/src/a.ts', 'a');
+            commitAll(root);
+            expect(digestOf(root, ['src/**'], path.join(root, 'packages', 'a')).unobserved).toEqual(['..']);
+        });
+
         const linuxOnly = process.platform === 'linux' ? it : it.skip;
         linuxOnly('a file name that is not valid UTF-8 is unobserved, never silently absent', () => {
             const root = initRepo();

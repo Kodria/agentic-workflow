@@ -9,8 +9,6 @@ import {
   boundResultSummary,
   computeCandidateContentDigest,
   decideMechanicalReuse,
-  mechanicalDependencyDigest,
-  mechanicalEnvironment,
   readMechanicalRunEvidenceFile,
   redactMechanicalArgv,
   resolveHeadCommit,
@@ -336,8 +334,6 @@ export async function runEvidenceRun(input: {
     // rewrite the identity the receipt claims to observe.
     const contentDigest = computeCandidateContentDigest(rootReal, resolved.length > 0 ? resolved : undefined);
     const headCommit = resolveHeadCommit(rootReal);
-    const dependencyDigest = mechanicalDependencyDigest(rootReal, cwd);
-    const environment = mechanicalEnvironment(input.argv);
     const started = Date.now();
     const ranAt = new Date(started).toISOString();
     const child = await captureChild(input.argv, cwd, input.timeoutMs ?? DEFAULT_EVIDENCE_TIMEOUT_MS);
@@ -357,7 +353,7 @@ export async function runEvidenceRun(input: {
       exitCode: child.exitCode,
       resultSummary: boundResultSummary(child.stdout, child.stderr),
       scope: { declared, resolved },
-      observed: { termination: child.termination, contentDigestAfter, dependencyDigest, environment },
+      observed: { termination: child.termination, contentDigestAfter },
     });
     const receiptPath = writeMechanicalRunEvidence(rootReal, sealed);
     return { code: child.exitCode, stdout: `${receiptPath}\n`, stderr: '', receiptPath };
@@ -370,7 +366,7 @@ export type EvidenceVerifyResult = {
   code: 0 | 2;
   stdout: string;
   stderr: string;
-  /** On a match only: whether the receipt may also stand for a new run. `match` itself does not say so. */
+  /** On a match only: why the receipt may not stand for a new run. `match` itself does not say so. */
   reuse?: ReuseDecision;
 };
 
