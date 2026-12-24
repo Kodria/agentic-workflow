@@ -9,6 +9,9 @@ import { appendSessionEvents, bindSession, resolveSession } from '../../../src/c
 import { auditFile, auditLines, check, commonCycleDir, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } from '../../../src/core/changes/worktree';
 import { programName } from '../../helpers/program-name';
+import { runCli } from '../../helpers/native-fixture';
+import { symlinkTest } from '../../helpers/platform';
+import { acceptPolicy, parseProposal, policyAt, proposePolicy, writableBy, writeAuthorized } from '../../../src/core/evidence/write-policy';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'];
 const ORIGINAL = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -330,5 +333,123 @@ describe('execution audit — custody between roots (VAL-09)', () => {
         expect(resolveSession(repo.root, 'claude-code', 'session-a')).toMatchObject({ ok: false, reason: 'stale-generation' });
         expect(() => appendSessionEvents(repo.root, 'claude-code', 'session-a', 'provider', [check('late')])).toThrow(/stale-generation/);
         expect(readRun(destination, run.runId).state).toBe('bound');
+    });
+});
+
+// S9 (design 6.1 and 6.3): without an approved policy there is no destination, and nothing is written outside it.
+describe('workflow policy and write boundary (local markdown)', () => {
+    let repo: AuditRepo;
+    beforeEach(() => {
+        repo = makeAuditRepo();
+        repo.git('config', 'user.name', 't');
+        repo.git('config', 'user.email', 't@t');
+        repo.git('config', 'commit.gpgsign', 'false');
+        repo.commit({ 'docs/guide.md': 'guide', 'docs/api.md': 'api', 'src/app.ts': 'x' }, 'docs: seed');
+    });
+    afterEach(() => { repo.cleanup(); });
+
+    const proposal = (over: Record<string, unknown> = {}) =>
+        ({ schema: 'awm-workflow/v1', docs: ['docs/guide.md'], retro: ['AGENTS.md'], technical: [] as string[], flows: [] as unknown[], ...over });
+    const approve = (value = proposal()) => acceptPolicy(repo.root, value, proposePolicy(repo.root, value).digest);
+    const read = (name: string) => fs.readFileSync(path.join(repo.root, name), 'utf8');
+    const digest = (text: string) => `sha256:${require('crypto').createHash('sha256').update(text).digest('hex')}`;
+
+    it('has no destinations without an approved policy', () => {
+        const policy = policyAt(repo.root, 'HEAD');
+        expect(policy.state).toBe('absent');
+        expect(writableBy(policy, 'docs')).toEqual([]);
+        expect(writableBy(policy, 'retro')).toEqual([]);
+    });
+
+    it('proposes the exact difference without writing anything', () => {
+        const proposed = proposePolicy(repo.root, proposal());
+        expect(proposed.added).toMatchObject({ docs: ['docs/guide.md'], retro: ['AGENTS.md'] });
+        expect(proposed.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+        expect(repo.git('status', '--porcelain')).toBe('');
+    });
+
+    it('writes and versions the policy only with the approval of that exact content', () => {
+        const { digest: approved } = proposePolicy(repo.root, proposal());
+        expect(() => acceptPolicy(repo.root, proposal({ docs: ['docs/guide.md', 'docs/api.md'] }), approved)).toThrow(/approv/);
+        expect(fs.existsSync(path.join(repo.root, 'docs', 'awm', 'workflow.json'))).toBe(false);
+
+        expect(acceptPolicy(repo.root, proposal(), approved)).toMatchObject({ committed: true });
+        expect(repo.git('status', '--porcelain')).toBe('');
+        const policy = policyAt(repo.root, 'HEAD');
+        expect(policy.state).toBe('approved');
+        expect(writableBy(policy, 'docs')).toEqual(['docs/guide.md']);
+    });
+
+    it('stops honouring a policy that was edited after its approval', () => {
+        approve();
+        const file = 'docs/awm/workflow.json';
+        repo.commit({ [file]: read(file).replace('docs/guide.md', 'docs/api.md') }, 'docs: widen');
+        const policy = policyAt(repo.root, 'HEAD');
+        expect(policy.state).toBe('invalid');
+        expect(writableBy(policy, 'docs')).toEqual([]);
+    });
+
+    it('lets a technical entry win over the permission of the same extension', () => {
+        approve(proposal({ docs: ['docs/guide.md', 'docs/api.md'], technical: ['docs/api.md'] }));
+        expect(writableBy(policyAt(repo.root, 'HEAD'), 'docs')).toEqual(['docs/guide.md']);
+    });
+
+    it.each([
+        '/etc/passwd.md', 'C:\\guide.md', 'docs/../guide.md', 'docs//guide.md', './docs/guide.md', 'docs\\guide.md', 'docs/*.md', 'docs/',
+        'src/app.ts', '.awm/notes.md', '.github/workflows/x.md', '.claude/CLAUDE.md', 'docs/awm/notes.md', 'docs/plans/plan.md', 'docs/changes/c.md', '',
+    ])('rejects %j as a destination', (entry) => {
+        expect(() => parseProposal(proposal({ docs: [entry] }))).toThrow(/policy/);
+    });
+
+    it('rejects colliding entries, unbounded lists and unknown keys', () => {
+        expect(() => parseProposal(proposal({ docs: ['docs/guide.md', 'docs/Guide.md'] }))).toThrow(/policy/);
+        expect(() => parseProposal(proposal({ docs: Array.from({ length: 65 }, (_, index) => `docs/g${index}.md`) }))).toThrow(/policy/);
+        expect(() => parseProposal({ ...proposal(), extra: true })).toThrow(/policy/);
+        expect(() => parseProposal({ ...proposal(), approval: {} })).toThrow(/policy/);
+        expect(() => parseProposal(null)).toThrow(/policy/);
+    });
+
+    it('writes an authorized destination only against the content it was proposed from', () => {
+        expect(() => writeAuthorized(repo.root, ['docs/guide.md'], 'docs/guide.md', 'new', digest('stale'))).toThrow(/changed/);
+        expect(() => writeAuthorized(repo.root, ['docs/guide.md'], 'docs/guide.md', 'new', null)).toThrow(/changed/);
+        expect(read('docs/guide.md')).toBe('guide');
+        writeAuthorized(repo.root, ['docs/guide.md'], 'docs/guide.md', 'new', digest('guide'));
+        expect(read('docs/guide.md')).toBe('new');
+    });
+
+    it.each(['docs/api.md', 'src/app.ts', '../outside.md', 'docs/GUIDE.md'])('refuses %s, which is not a destination', (name) => {
+        expect(() => writeAuthorized(repo.root, ['docs/guide.md'], name, 'new', null)).toThrow(/destination/);
+        expect(repo.git('status', '--porcelain')).toBe('');
+    });
+
+    it('proposes and accepts through the CLI, and never accepts a policy once QA sealed', () => {
+        const file = path.join(repo.home, 'proposal.json');
+        fs.writeFileSync(file, JSON.stringify(proposal()));
+        const proposed = runCli(['cycle', 'policy', 'propose', '--file', file], repo.root);
+        expect(proposed.status).toBe(0);
+        const approved = (JSON.parse(proposed.stdout) as { digest: string }).digest;
+        expect(runCli(['cycle', 'policy', 'accept', '--file', file, '--approve', `sha256:${'0'.repeat(64)}`], repo.root).stderr).toMatch(/approval does not match/);
+
+        const state = path.join(repo.root, '.awm', 'evidence', 'cycles', '11111111-1111-4111-8111-111111111111');
+        fs.mkdirSync(state, { recursive: true });
+        fs.writeFileSync(path.join(state, 'state.json'), JSON.stringify({ schema: 'awm-phase-state/v1', runId: '11111111-1111-4111-8111-111111111111', state: 'sealed' }));
+        const late = runCli(['cycle', 'policy', 'accept', '--file', file, '--approve', approved], repo.root);
+        expect(late.stderr).toMatch(/only be approved before QA/);
+        expect(fs.existsSync(path.join(repo.root, 'docs', 'awm', 'workflow.json'))).toBe(false);
+
+        fs.rmSync(state, { recursive: true });
+        expect(runCli(['cycle', 'policy', 'accept', '--file', file, '--approve', approved], repo.root).status).toBe(0);
+        expect(policyAt(repo.root, 'HEAD').state).toBe('approved');
+    });
+
+    symlinkTest('refuses a linked destination or parent before any mutation', () => {
+        const outside = path.join(repo.home, 'outside');
+        fs.mkdirSync(outside);
+        fs.writeFileSync(path.join(outside, 'x.md'), 'keep');
+        fs.symlinkSync(path.join(outside, 'x.md'), path.join(repo.root, 'docs', 'linked.md'));
+        fs.symlinkSync(outside, path.join(repo.root, 'docs', 'dir'));
+        expect(() => writeAuthorized(repo.root, ['docs/linked.md'], 'docs/linked.md', 'new', digest('keep'))).toThrow(/unsafe/);
+        expect(() => writeAuthorized(repo.root, ['docs/dir/x.md'], 'docs/dir/x.md', 'new', digest('keep'))).toThrow(/unsafe/);
+        expect(fs.readFileSync(path.join(outside, 'x.md'), 'utf8')).toBe('keep');
     });
 });
