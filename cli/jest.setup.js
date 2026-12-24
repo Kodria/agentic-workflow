@@ -26,3 +26,8 @@ process.env.NO_COLOR = '1';
 // on the child env (plan/index.test.ts, preflight-json-pipe.e2e.test.ts).
 process.env.AWM_NO_UPDATE_CHECK = '1';
 
+
+// A suite run from inside an agent session must behave like CI: no ambient session identity or
+// hook context. Tests that need one set it themselves.
+delete process.env.CLAUDE_CODE_SESSION_ID;
+delete process.env.CLAUDE_PROJECT_DIR;

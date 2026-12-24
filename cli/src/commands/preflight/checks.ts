@@ -11,6 +11,8 @@ import { resolveProjectContextSchema } from '../../core/registries';
 import { inspectContextKernel } from '../../core/context-kernel/inspect';
 import { verifyMinCliVersions } from '../../core/registries';
 import { checkCurrentness } from '../../core/currentness/check';
+import { activeSessionId, verifyEntry, type EntryVerdict } from '../../core/currentness/entry';
+import { isAgentTarget } from '../../providers';
 import type { CurrentnessReport } from '../../core/currentness/types';
 import { readEffectivePolicy } from '../../core/model-policy/store';
 import { routingSetupGuidance } from '../../core/model-policy/setup-readiness';
@@ -37,7 +39,7 @@ import { evaluateAwmGitignorePolicy } from '../../core/awm-gitignore';
  */
 
 export type PreflightCheck = {
-    id: 'context' | 'context-kernel' | 'manifest' | 'tools' | 'pack' | 'host' | 'sensors-baseline' | 'sensors-inputs' | 'sensors-execution' | 'compatibility' | 'currentness' | 'routing-setup' | 'awm-gitignore';
+    id: 'context' | 'context-kernel' | 'manifest' | 'tools' | 'pack' | 'host' | 'sensors-baseline' | 'sensors-inputs' | 'sensors-execution' | 'compatibility' | 'currentness' | 'routing-setup' | 'awm-gitignore' | 'entry';
     ok: boolean;
     /** Informational warning: rendered prominently, but does not degrade the harness. */
     advisory?: boolean;
@@ -66,6 +68,8 @@ export type PreflightReport = {
     checks: PreflightCheck[];
     /** Present only for the explicit authoritative, remote currentness gate. */
     currentness?: CurrentnessReport;
+    /** Whether this session's instructions are the current ones. Absent outside an agent session. */
+    entry?: EntryVerdict;
 };
 
 export type PreflightOptions = {
@@ -73,6 +77,8 @@ export type PreflightOptions = {
     verifySensors?: boolean;
     /** Query authoritative npm/Git sources; default preflight remains fully local. */
     requireCurrent?: boolean;
+    /** Host whose session is checked; defaults to claude-code inside a Claude Code session. */
+    provider?: string;
 };
 
 const MANIFEST = path.join('.awm', 'sensors.json');
@@ -137,7 +143,7 @@ function checkContextKernel(cwd: string): PreflightCheck | null {
             ok: false,
             advisory: true,
             detail: 'legacy full context — Context Kernel v1 migration available',
-            remedy: 'run project-context-init and review the generated rule trace; awm update never rewrites project files',
+            remedy: inspection.remedy,
         };
     }
     if (inspection.state === 'valid') {
@@ -153,6 +159,19 @@ function checkContextKernel(cwd: string): PreflightCheck | null {
         advisory: false,
         detail: inspection.detail,
         remedy: inspection.remedy,
+    };
+}
+
+/**
+ * Static entry control shared by direct and orchestrated entries (ENT-02). Evidence that the
+ * session is stale blocks; a host that cannot be verified only warns and is never accredited.
+ */
+function checkEntry(entry: EntryVerdict): PreflightCheck {
+    if (entry.accepted) return { id: 'entry', ok: true, detail: entry.detail };
+    return {
+        id: 'entry', ok: false, advisory: !entry.reloadRequired,
+        detail: entry.reloadRequired ? entry.detail : `session entry not verified: ${entry.detail}`,
+        remedy: entry.remedy,
     };
 }
 
@@ -610,6 +629,11 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
         || (opts.requireCurrent !== undefined && typeof opts.requireCurrent !== 'boolean')) {
         throw new Error('preflight options must contain optional boolean verifySensors and requireCurrent');
     }
+    if (opts.provider !== undefined && !isAgentTarget(opts.provider)) {
+        throw new Error(`preflight provider is unknown: ${String(opts.provider)}`);
+    }
+    const provider = opts.provider ?? (activeSessionId('claude-code') ? 'claude-code' : undefined);
+    const entry = provider === undefined ? undefined : verifyEntry({ cwd, provider, activeSessionId: activeSessionId(provider) });
     const sensorStatus = await computeSensorStatus(cwd);
     const manifestExists = sensorStatus.mode !== 'missing';
     // RF-3.4: advisory inputs/cacheability warning (status.warnings is empty for
@@ -620,6 +644,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
     const checks: PreflightCheck[] = [
         checkContext(cwd),
         ...(contextKernel ? [contextKernel] : []),
+        ...(entry ? [checkEntry(entry)] : []),
         checkManifest(sensorStatus),
         // Skipped when there is no manifest: reporting "tools broken" (or nudging toward
         // a baseline that has nothing to snapshot) on a repo that was never set up
@@ -645,7 +670,8 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
 
     const blockingFailure = (check: PreflightCheck): boolean => !check.ok && check.advisory !== true;
     const invalidContextKernel = contextKernel !== null && blockingFailure(contextKernel);
-    const status = invalidContextKernel ? 'degraded'
+    const staleEntry = entry?.reloadRequired === true;
+    const status = invalidContextKernel || staleEntry ? 'degraded'
         : sensorStatus.mode === 'native-gate' ? 'native_gate'
         : sensorStatus.mode === 'opt-out' ? 'ungated'
         : !manifestExists ? 'not_configured'
@@ -657,7 +683,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
         checks.splice(checks.length - 1, 0, checkAuthoritativeCurrentness(currentness));
     }
     const strictFailure = checks.some(blockingFailure);
-    const strictStatus = invalidContextKernel ? 'degraded'
+    const strictStatus = invalidContextKernel || staleEntry ? 'degraded'
         : sensorStatus.mode === 'native-gate' ? 'native_gate'
         : sensorStatus.mode === 'opt-out' ? 'ungated'
         : !manifestExists ? 'not_configured'
@@ -673,6 +699,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
         projectRoot: sensorStatus.projectRoot ?? path.resolve(cwd),
         manifestPath: sensorStatus.manifestPath ?? path.join(path.resolve(cwd), MANIFEST),
         ...(authorityRemedy ? { remedy: authorityRemedy } : {}),
+        ...(entry ? { entry } : {}),
     };
     return currentness ? { status: strictStatus, checks, currentness, ...authority } : { status, checks, ...authority };
 }

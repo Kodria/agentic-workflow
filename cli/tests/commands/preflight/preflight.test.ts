@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
+import { Command } from 'commander';
 
 import { preflight } from '../../../src/commands/preflight/checks';
 import { exitCodeFor, formatReport } from '../../../src/commands/preflight';
@@ -9,6 +10,10 @@ import { runSensors } from '../../../src/commands/sensors/run';
 import { checkCurrentness } from '../../../src/core/currentness/check';
 import { readEffectivePolicy } from '../../../src/core/model-policy/store';
 import * as setupReadiness from '../../../src/core/model-policy/setup-readiness';
+import { registerPlanCommand } from '../../../src/commands/plan';
+import { validatePlanFile } from '../../../src/core/plan/validate';
+import { claudeEntryEvent } from '../../../src/commands/hooks/claude';
+import { issueEntryReceipt } from '../../../src/core/currentness/entry';
 
 // Only `execSync` (used by `resolveOnPath` to check for `gh`/`glab`) is mocked — `git
 // remote get-url origin` runs for real via `execFileSync` against real tmpdir git repos,
@@ -1067,5 +1072,89 @@ describe('preflight', () => {
                 fs.rmSync(pathDir, { recursive: true, force: true });
             }
         });
+    });
+});
+
+describe('entry currentness in preflight and admission (VAL-01)', () => {
+    const { entryFixture } = require('../../helpers/entry-fixture');
+    let f: ReturnType<typeof import('../../helpers/entry-fixture').entryFixture>;
+    let previousSession: string | undefined;
+
+    beforeEach(() => {
+        jest.clearAllMocks();
+        mockReadEffectivePolicy.mockReturnValue({ state: 'absent' });
+        mockCheckCurrentness.mockResolvedValue({ checkedAt: '2026-12-23T00:00:00.000Z', compatibility: { status: 'not-checked' }, components: [] });
+        previousSession = process.env.CLAUDE_CODE_SESSION_ID;
+        f = entryFixture();
+    });
+    afterEach(() => {
+        if (previousSession === undefined) delete process.env.CLAUDE_CODE_SESSION_ID;
+        else process.env.CLAUDE_CODE_SESSION_ID = previousSession;
+        process.exitCode = undefined;
+        f.cleanup();
+    });
+
+    const startSession = (sessionId: string) => {
+        const outcome = claudeEntryEvent(f.event(sessionId), f.hookEnv(sessionId));
+        if (outcome.kind !== 'launch') throw new Error('expected a launch');
+        issueEntryReceipt(outcome.launch);
+        process.env.CLAUDE_CODE_SESSION_ID = sessionId;
+    };
+
+    async function admit(): Promise<{ state: string; entry?: string; diagnostics: Array<{ code: string }> }> {
+        const program = new Command();
+        program.exitOverride();
+        const repositoryRoot = path.resolve(__dirname, '../../../..');
+        const approved = validatePlanFile('docs/plans/2026-09-14-compact-only-bootstrap-plan.md', repositoryRoot);
+        registerPlanCommand(program, {
+            validatePlanFile: () => approved,
+            readPreferences: () => ({ defaultAgent: 'claude-code', enabledAgents: ['claude-code'], installMethod: 'symlink', defaultScope: 'local' }),
+            listRegistries: () => [],
+        });
+        const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+        try {
+            await program.parseAsync(['node', 'awm', 'plan', 'admit', 'plan.md', '--provider', 'claude-code', '--cwd', f.root, '--execution-mode', 'interactivo', '--json']);
+            return JSON.parse(String(write.mock.calls[write.mock.calls.length - 1][0]));
+        } finally { write.mockRestore(); }
+    }
+
+    it('direct planning: direct and orchestrated entries share one static control without sensor processes', async () => {
+        startSession('session-a');
+        const direct = await preflight(f.root);
+        const orchestrated = await preflight(f.root, { requireCurrent: true });
+        const admitted = await admit();
+        expect(direct.entry).toMatchObject({ accepted: true, state: 'current' });
+        expect(orchestrated.entry).toMatchObject({ accepted: true, state: 'current' });
+        expect(admitted).toMatchObject({ state: 'admitted', entry: 'current' });
+        expect(check(direct, 'entry')).toMatchObject({ ok: true });
+
+        f.edit();
+        for (const report of [await preflight(f.root), await preflight(f.root, { requireCurrent: true })]) {
+            expect(report.entry).toMatchObject({ accepted: false, reloadRequired: true });
+            expect(report.status).toBe('degraded');
+            expect(check(report, 'entry')).toMatchObject({ ok: false });
+            expect(check(report, 'entry').advisory).not.toBe(true);
+            expect(exitCodeFor(report)).toBe(1);
+        }
+        const blocked = await admit();
+        expect(blocked).toMatchObject({ state: 'blocked', entry: 'reload-required' });
+        expect(blocked.diagnostics.map((d) => d.code)).toContain('ADMISSION_ENTRY_RELOAD_REQUIRED');
+
+        const startedSensors = mockRunSensors.mock.calls;
+        expect(startedSensors).toHaveLength(0);
+    });
+
+    it('direct planning: an unobserved session stays advisory and is never accredited', async () => {
+        process.env.CLAUDE_CODE_SESSION_ID = 'never-started';
+        const report = await preflight(f.root);
+        expect(report.entry).toMatchObject({ accepted: false, state: 'unverified' });
+        expect(check(report, 'entry')).toMatchObject({ ok: false, advisory: true });
+        expect(await admit()).toMatchObject({ state: 'admitted', entry: 'unverified' });
+
+        delete process.env.CLAUDE_CODE_SESSION_ID;
+        const outsideAgent = await preflight(f.root);
+        expect(outsideAgent.entry).toBeUndefined();
+        await expect(preflight(f.root, { provider: 'nope' })).rejects.toThrow(/provider/);
+        expect(mockRunSensors).not.toHaveBeenCalled();
     });
 });

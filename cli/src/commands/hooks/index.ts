@@ -8,6 +8,7 @@ import { uninstallHook } from './uninstall';
 import { computeHookStatus } from './status';
 import { AGENT_TARGETS, AgentTarget, getHookConfig, providerFor } from '../../providers';
 import { capabilityRoot } from '../../core/registries';
+import { MAX_HOST_EVENT_BYTES, recordHostEntry } from './entry';
 
 const HOOK_TARGETS = AGENT_TARGETS.filter((a) => getHookConfig(a));
 
@@ -26,8 +27,36 @@ function targetOptionDescription(): string {
     return `Target harness (${HOOK_TARGETS.join('|')})`;
 }
 
+async function readHostEvent(): Promise<string> {
+    if (process.stdin.isTTY) throw new Error('entry-receipt reads the host startup event on stdin');
+    let content = '';
+    for await (const chunk of process.stdin) {
+        content += String(chunk);
+        if (content.length > MAX_HOST_EVENT_BYTES) throw new Error('host startup event is too large');
+    }
+    return content;
+}
+
 export function registerHooksCommand(program: Command): void {
     const hooks = program.command('hooks').description('Manage SessionStart bootstrap hooks');
+
+    // Host channel only. Silent on stdout unless --json: a SessionStart hook's stdout is added to
+    // the model context, and the launch acknowledgement belongs to the controller.
+    hooks.command('entry-receipt')
+        .description('record the startup receipt of a new host session (run by the host hook, not by the agent)')
+        .requiredOption('--agent <agent>', 'host that emitted the event (claude-code|cursor)')
+        .option('--json', 'emit the outcome as JSON')
+        .action(async (options: { agent: string; json?: boolean }) => {
+            try {
+                const result = recordHostEntry(options.agent as AgentTarget, await readHostEvent());
+                if (options.json) process.stdout.write(`${JSON.stringify(result)}\n`);
+                if (result.status !== 'rejected') return;
+                process.stderr.write(`awm: session receipt rejected: ${result.reason}\n`);
+            } catch (error) {
+                process.stderr.write(`awm: session receipt not recorded: ${error instanceof Error ? error.message : String(error)}\n`);
+            }
+            process.exitCode = 1;
+        });
 
     hooks.command('install')
         .description('Install the AWM bootstrap hook into the target harness')

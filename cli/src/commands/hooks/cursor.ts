@@ -15,7 +15,24 @@ import { buildContext } from '../../core/context/provider';
 import { collectAndWarn } from '../../core/orchestrators';
 import { listRegistries } from '../../core/registries';
 import { compareSemver, machineVersionOpts, normalizePin } from '../../core/versioning';
+import { isSessionId, type HostEventOutcome } from '../../core/currentness/entry';
 import type { InstallOptions, InstallResult, UninstallResult, HookStatus, CheckResult } from './shared';
+
+/**
+ * Cursor `sessionStart` -> launch. The identity is `conversation_id`; Cursor fires the event only
+ * for new conversations. The payload must arrive with Cursor's own hook environment.
+ */
+export function cursorEntryEvent(raw: unknown, env: NodeJS.ProcessEnv): HostEventOutcome {
+    const event = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    const workspace = Array.isArray(event.workspace_roots) ? event.workspace_roots[0] : undefined;
+    const cwd = env.CURSOR_PROJECT_DIR || workspace;
+    if (event.hook_event_name !== 'sessionStart' || !isSessionId(event.conversation_id)
+        || typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+        return { kind: 'rejected', reason: 'not a Cursor sessionStart event' };
+    }
+    if (!env.CURSOR_VERSION && !env.CURSOR_PROJECT_DIR) return { kind: 'rejected', reason: 'not running as a Cursor hook' };
+    return { kind: 'launch', launch: { provider: 'cursor', sessionId: event.conversation_id, cwd } };
+}
 
 export const CURSOR_HOOKS_REGISTRY_FLOOR = '4.9.0';
 

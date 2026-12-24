@@ -37,7 +37,8 @@ describe('computeHookStatus', () => {
             hooks: {
                 SessionStart: [{
                     matcher: 'startup|clear|compact',
-                    hooks: [{ type: 'command', command: `${hooksDir}/run-hook.cmd session-start`, async: false }]
+                    hooks: [{ type: 'command', command: `${hooksDir}/run-hook.cmd session-start`, async: false },
+                        { type: 'command', command: 'awm hooks entry-receipt --agent claude-code', async: false }]
                 }],
                 SubagentStart: [{ matcher: '.+', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event start', async: false }] }],
                 SubagentStop: [{ matcher: '.+', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event stop', async: false }] }]

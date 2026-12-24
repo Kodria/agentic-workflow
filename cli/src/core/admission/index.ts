@@ -40,6 +40,8 @@ export type AdmissionReport = {
      * información para el operador, del mismo rango que el aviso de update.
      */
     cliCurrentness?: 'current' | 'stale' | 'unverifiable' | 'not-checked';
+    /** Entry currentness of the calling session; only `current` accredits it (ENT-02). */
+    entry?: 'current' | 'reload-required' | 'unverified';
     capabilityResolution?: ProviderExecutionResolution; forecast?: DispatchForecast; diagnostics: PlanDiagnostic[];
     routingForecast?: RoutingForecast;
 };
@@ -229,6 +231,7 @@ export function sanitizeAdmissionReport(report: unknown): AdmissionReport {
     const value = report as Record<string, unknown>;
     if ((value.state !== 'admitted' && value.state !== 'blocked') || !PLAN_STATES.has(value.planState as AdmissionReport['planState']) || !JOURNALS.has(value.journal as AdmissionReport['journal']) || !CURRENTNESS.has(value.currentness as AdmissionReport['currentness']) || !SENSORS.has(value.sensors as AdmissionReport['sensors']) || !validDiagnostics(value.diagnostics)) invalidAdmission();
     if (value.cliCurrentness !== undefined && !CLI_CURRENTNESS.has(value.cliCurrentness as string)) invalidAdmission();
+    if (value.entry !== undefined && value.entry !== 'current' && value.entry !== 'reload-required' && value.entry !== 'unverified') invalidAdmission();
     if (value.sensorEvidence !== undefined && value.sensorEvidence !== 'generation-bound' && value.sensorEvidence !== 'r8-registry-opt-out') invalidAdmission();
     if (value.planDigest !== undefined && (typeof value.planDigest !== 'string' || !/^[a-f0-9]{64}$/.test(value.planDigest))) invalidAdmission();
     if (value.executionMode !== undefined && value.executionMode !== 'interactivo' && value.executionMode !== 'desatendido') invalidAdmission();

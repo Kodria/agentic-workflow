@@ -3,6 +3,7 @@ import { assertVerifiedValidPlanReport, validatePlanFile } from '../../core/plan
 import type { PlanDiagnostic, PlanValidationReport } from '../../core/plan/types';
 import { admitPlan, sanitizeAdmissionReport, type AdmissionInput, type AdmissionReport } from '../../core/admission';
 import { checkCurrentness } from '../../core/currentness/check';
+import { activeSessionId, isEntryProvider, verifyEntry } from '../../core/currentness/entry';
 import { runSensors } from '../sensors/run';
 import { readPreferences } from '../../utils/config';
 import { isAgentTarget } from '../../providers';
@@ -306,9 +307,23 @@ export function registerPlanCommand(program: Command, deps: PlanCommandDependenc
                 return { ...base, capabilities: capabilities.state === 'current' ? capabilities.receipt : undefined };
             };
             if (options.controllerAutonomy !== undefined && !isControllerAutonomy(options.controllerAutonomy)) throw new Error(`--controller-autonomy is invalid: ${options.controllerAutonomy} (valid: ${CONTROLLER_AUTONOMIES.join(', ')})`);
+            // ENT-02: the same static entry control as preflight, before any gate runs.
+            const entry = isEntryProvider(options.provider)
+                ? verifyEntry({ cwd: options.cwd, provider: options.provider, activeSessionId: activeSessionId(options.provider) })
+                : undefined;
+            if (entry?.reloadRequired && isAgentTarget(options.provider)) {
+                process.stdout.write(admissionOutput({
+                    state: 'blocked', planState: planReport.state, ...(planReport.state === 'valid' ? { planDigest: planReport.planDigest } : {}),
+                    provider: options.provider, executionMode: executionMode === 'desatendido' ? 'desatendido' : 'interactivo',
+                    journal: 'not-required', currentness: 'not-checked', sensors: 'not-required', entry: entry.state,
+                    diagnostics: [{ code: 'ADMISSION_ENTRY_RELOAD_REQUIRED', message: `Session instructions are stale (${entry.changed.join(', ')}). ${entry.remedy}` }],
+                }, options.json === true));
+                process.exitCode = 2;
+                return;
+            }
             const report = await admitRegistryPlan({ plan: planReport, provider: options.provider, cwd: options.cwd, enabledAgents, executionMode, planPath: normalizedPlanPath, ...journal, requireCurrent: options.requireCurrent === true, verifySensors: options.verifySensors === true, ...(options.controllerAutonomy === undefined ? {} : { controllerAutonomy: options.controllerAutonomy }) },
                 { admitPlan: admission, listRegistries: registryInventory, checkCurrentness: currentnessCheck, runSensors: sensorRun, readRouting });
-            process.stdout.write(admissionOutput(report, options.json === true));
+            process.stdout.write(admissionOutput({ ...report, ...(entry ? { entry: entry.state } : {}) }, options.json === true));
             if (report.state !== 'admitted') process.exitCode = 2;
         });
 }

@@ -157,6 +157,8 @@ export type HookStatus = {
         runHookWrapper?: CheckResult;
         settingsEntry: CheckResult;
         routingCapture?: CheckResult;
+        /** Claude: the SessionStart command that records the session's startup receipt. */
+        entryCapture?: CheckResult;
     };
 };
 

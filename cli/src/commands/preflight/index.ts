@@ -46,10 +46,15 @@ export function registerPreflightCommand(program: Command): void {
         .option('--verify-sensors', 'run the complete sensor gate before unattended execution')
         .option('--require-current', 'require authoritative CLI and registry currentness before unattended execution')
         .option('--cwd <path>', 'project directory to check (default: current)')
+        .option('--provider <target>', 'host whose session entry is checked (default: claude-code inside a Claude Code session)')
         .action(async (opts) => {
+            if (opts.provider !== undefined && (typeof opts.provider !== 'string' || opts.provider.startsWith('--'))) {
+                throw new Error('--provider requires a value');
+            }
             const report = await preflight(opts.cwd ?? process.cwd(), {
                 verifySensors: opts.verifySensors === true,
                 requireCurrent: opts.requireCurrent === true,
+                ...(opts.provider === undefined ? {} : { provider: opts.provider }),
             });
             process.stdout.write(opts.json ? JSON.stringify(report, null, 2) + '\n' : formatReport(report));
             const code = exitCodeFor(report);

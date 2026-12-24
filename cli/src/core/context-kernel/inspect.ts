@@ -10,6 +10,10 @@ const ANCHOR_MARKER_PREFIX = '<!-- awm-context:';
 const TOP_LEVEL_FIELDS = ['schema', 'kernelFiles', 'maxFixedBytes', 'entries'];
 const ENTRY_FIELDS = ['id', 'tier', 'path', 'anchor', 'when'];
 const REMEDY = 'run project-context-init and review the Context Kernel v1 artifacts';
+const MIGRATION = 'run project-context-init and review the generated rule trace; AWM never rewrites project files';
+const CARDS_DIR = ['docs', 'awm', 'context'];
+const ANCHOR_LINE = /^<!-- (awm-context:CTX-[A-Z0-9]+(?:-[A-Z0-9]+)*) -->[ \t\r]*$/gm;
+const MAX_CARD_FILES = 500;
 
 function invalid(detail: string): ContextKernelInspection {
     return { state: 'invalid', detail, remedy: REMEDY };
@@ -99,6 +103,59 @@ function markerBounds(contents: string): { start: number; end: number } | null {
     return start < end ? { start, end } : null;
 }
 
+/** Markdown cards under docs/awm/context, not following symlinks; null when too many to be sure. */
+function cardFiles(root: string): string[] | null {
+    const found: string[] = [];
+    const pending = [CARDS_DIR.join('/')];
+    while (pending.length > 0) {
+        const directory = pending.pop()!;
+        let entries: fs.Dirent[];
+        try { entries = fs.readdirSync(path.join(root, directory), { withFileTypes: true }); } catch { continue; }
+        for (const entry of entries) {
+            const relative = `${directory}/${entry.name}`;
+            if (entry.isDirectory()) pending.push(relative);
+            else if (entry.isFile() && entry.name.endsWith('.md')) found.push(relative);
+            if (found.length + pending.length > MAX_CARD_FILES) return null;
+        }
+    }
+    return found;
+}
+
+/** Which file this is, independent of how its path is spelled. */
+function fileIdentity(file: string): string {
+    const stat = fs.statSync(file, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+}
+
+/**
+ * A partial index would let a selection silently skip rules that exist in the project: every
+ * anchored rule must be listed, and every marked root file must be a kernel file.
+ */
+function partialIndex(root: string, index: ContextIndexV1): string | null {
+    const cards = cardFiles(root);
+    if (cards === null) return `${CARDS_DIR.join('/')} holds too many files to prove the index complete`;
+    const indexed = new Set(index.entries.map((entry) => `${entry.path}#${entry.anchor}`));
+    const kernelByIdentity = new Map(index.kernelFiles.map((file) => [fileIdentity(path.join(root, file)), file]));
+    for (const relative of new Set([...ROOT_CONTEXT_FILES, ...index.kernelFiles, ...index.entries.map((entry) => entry.path), ...cards])) {
+        const file = path.join(root, relative);
+        if (!fs.existsSync(file)) continue;
+        const target = resolveRegularInside(root, relative);
+        if (!target.file) return `${relative}: ${target.detail}`;
+        const contents = fs.readFileSync(target.file, 'utf8');
+        const anchors = [...contents.matchAll(ANCHOR_LINE)].map((match) => match[1]);
+        // A root file may be a link to a kernel file: its anchors are indexed under that name.
+        const rootFile = ROOT_CONTEXT_FILES.includes(relative);
+        const listedAs = rootFile ? kernelByIdentity.get(fileIdentity(target.file)) : relative;
+        if (listedAs === undefined) {
+            if (anchors.length > 0 || contents.includes(START_MARKER)) return `${relative} carries Context Kernel markers but is not in kernelFiles`;
+            continue;
+        }
+        const orphan = anchors.find((anchor) => !indexed.has(`${listedAs}#${anchor}`));
+        if (orphan) return `${relative}: anchor ${orphan} is not indexed`;
+    }
+    return null;
+}
+
 /** Inspects project-owned Context Kernel v1 artifacts. Invalid project artifacts are
  * classified explicitly; only invalid public input throws. */
 export function inspectContextKernel(cwd: string): ContextKernelInspection {
@@ -133,7 +190,7 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
                 return invalid(`${name} cannot be inspected: ${error instanceof Error ? error.message : String(error)}`);
             }
         }
-        return { state: 'legacy' };
+        return { state: 'legacy', remedy: MIGRATION };
     }
 
     const indexTarget = resolveRegularInside(root, INDEX_PATH.join('/'));
@@ -178,5 +235,7 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
         fixedBytes += fs.statSync(target.file).size;
     }
     if (fixedBytes > index.maxFixedBytes) return invalid(`fixed context bytes ${fixedBytes} exceed maxFixedBytes ${index.maxFixedBytes}`);
+    const missing = partialIndex(root, index);
+    if (missing) return invalid(`partial index: ${missing}`);
     return { state: 'valid', schema: 1, index, fixedBytes };
 }

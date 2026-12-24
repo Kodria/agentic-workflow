@@ -11,7 +11,28 @@ import crypto from 'crypto';
 import { getHookConfig } from '../../providers';
 import { isDeadAwmHookEntry, backupManagedFile, syncExecutable, readStrictJson, checkExecutable } from './shared';
 import { writeFileAtomic } from '../../core/atomic-file';
+import { isSessionId, type HostEventOutcome } from '../../core/currentness/entry';
 import type { InstallOptions, InstallResult, UninstallResult, HookStatus, CheckResult } from './shared';
+
+/**
+ * Codex App Server message -> launch, for the controlled launcher that owns the channel.
+ * `activeThreadId` is the launcher's own active thread. Resumed and forked threads keep the
+ * history of an earlier delivery, so they never count as a new reading. A lone SessionStart
+ * hook is not a verifiable channel and is deliberately not accepted here.
+ */
+export function codexEntryEvent(raw: unknown, activeThreadId: string): HostEventOutcome {
+    const record = (value: unknown): Record<string, unknown> =>
+        value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+    const message = record(raw);
+    if (message.method === 'thread/resume') return { kind: 'preserved', reason: 'thread/resume keeps the thread identity' };
+    const thread = record(record(message.params).thread);
+    if (message.method !== 'thread/started' || !isSessionId(thread.id) || typeof thread.cwd !== 'string' || !path.isAbsolute(thread.cwd)) {
+        return { kind: 'rejected', reason: 'not a Codex thread/started notification' };
+    }
+    if (thread.id !== activeThreadId) return { kind: 'rejected', reason: 'thread differs from the launcher active thread' };
+    if (thread.forkedFromId) return { kind: 'preserved', reason: 'a forked thread inherits an earlier delivery' };
+    return { kind: 'launch', launch: { provider: 'codex', sessionId: thread.id, cwd: thread.cwd } };
+}
 
 function codexMatcher(): string {
     const config = getHookConfig('codex');

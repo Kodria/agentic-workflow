@@ -13,6 +13,7 @@ import { isDeadAwmHookEntry, backupManagedFile, syncExecutable, checkExecutable,
 import type { InstallOptions, InstallResult, UninstallResult, HookStatus, CheckResult } from './shared';
 import { buildContext } from '../../core/context/provider';
 import { collectAndWarn } from '../../core/orchestrators';
+import { isSessionId, type HostEventOutcome } from '../../core/currentness/entry';
 
 /**
  * Materializa el payload compuesto (using-awm + orquestadores declarados) en `skillDest`.
@@ -48,6 +49,30 @@ function writeMaterializedSkill(skillDest: string, registryRoot: string): void {
     const tmpPath = path.join(path.dirname(skillDest), `.using-awm.md.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     fs.writeFileSync(tmpPath, ctx.markdown, 'utf-8');
     fs.renameSync(tmpPath, skillDest);
+}
+
+/** Command the SessionStart entry runs beside the bootstrap script (ENT-02). Silent on stdout. */
+export const CLAUDE_ENTRY_COMMAND = 'awm hooks entry-receipt --agent claude-code';
+
+/**
+ * Claude Code `SessionStart` -> launch. Only `startup` and `clear` deliver instructions to a new
+ * session; resume, compact and fork keep their identity and therefore their receipt. The event
+ * must come with the hook environment, and its session_id must be the one the host exports.
+ */
+export function claudeEntryEvent(raw: unknown, env: NodeJS.ProcessEnv): HostEventOutcome {
+    // Cursor also runs ~/.claude/settings.json hooks; those are not Claude sessions.
+    if (env.CURSOR_VERSION) return { kind: 'ignored', reason: 'Cursor session running a Claude hook' };
+    const event = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    if (event.hook_event_name !== 'SessionStart' || !isSessionId(event.session_id) || typeof event.source !== 'string'
+        || typeof event.cwd !== 'string' || !path.isAbsolute(event.cwd)) {
+        return { kind: 'rejected', reason: 'not a Claude Code SessionStart event' };
+    }
+    if (!env.CLAUDE_PROJECT_DIR) return { kind: 'rejected', reason: 'not running as a Claude Code hook' };
+    if (env.CLAUDE_CODE_SESSION_ID !== undefined && env.CLAUDE_CODE_SESSION_ID !== event.session_id) {
+        return { kind: 'rejected', reason: 'event session differs from CLAUDE_CODE_SESSION_ID' };
+    }
+    if (event.source !== 'startup' && event.source !== 'clear') return { kind: 'preserved', reason: `${event.source} keeps the session identity` };
+    return { kind: 'launch', launch: { provider: 'claude-code', sessionId: event.session_id, cwd: event.cwd } };
 }
 
 function isAwmEntry(entry: any, scriptsDir: string, matcher: string): boolean {
@@ -135,6 +160,10 @@ export function installClaudeHook(options: InstallOptions): InstallResult {
             type: 'command',
             command: `${path.join(config.scriptsDir, 'run-hook.cmd')} session-start`,
             async: false
+        }, {
+            type: 'command',
+            command: CLAUDE_ENTRY_COMMAND,
+            async: false
         }]
     };
 
@@ -190,6 +219,16 @@ function checkRoutingCapture(settingsPath: string): CheckResult {
     return { ok: false, detail: 'AWM native Claude routing hooks are missing; rerun awm hooks install --agent claude-code' };
 }
 
+function checkEntryCapture(settingsPath: string, scriptsDir: string, matcher: string, eventName: string): CheckResult {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        const entries: any[] = parsed?.hooks?.[eventName] ?? [];
+        if (entries.some((entry) => isAwmEntry(entry, scriptsDir, matcher)
+            && entry.hooks.some((hook: any) => hook?.command === CLAUDE_ENTRY_COMMAND))) return { ok: true, detail: settingsPath };
+    } catch { /* missing or invalid settings cannot capture the session start */ }
+    return { ok: false, detail: 'AWM session receipt hook is missing; rerun awm hooks install --agent claude-code' };
+}
+
 export function computeClaudeHookStatus(agent: 'claude-code'): HookStatus {
     const config = getSettingsMergeHookConfig(agent);
 
@@ -199,6 +238,7 @@ export function computeClaudeHookStatus(agent: 'claude-code'): HookStatus {
         runHookWrapper: checkExecutable(path.join(config.scriptsDir, 'run-hook.cmd')),
         settingsEntry: checkSettingsEntry(config.settingsPath, config.scriptsDir, config.matcher, config.eventName),
         routingCapture: checkRoutingCapture(config.settingsPath),
+        entryCapture: checkEntryCapture(config.settingsPath, config.scriptsDir, config.matcher, config.eventName),
     };
 
     const allOk = Object.values(checks).every((c) => c.ok);

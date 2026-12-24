@@ -73,7 +73,34 @@ describe('Context Kernel v1 inspection', () => {
     }
 
     it('classifies no R3 artifacts as legacy', () => {
-        expect(inspect()(root)).toEqual({ state: 'legacy' });
+        expect(inspect()(root)).toEqual({ state: 'legacy', remedy: expect.stringContaining('project-context-init') });
+    });
+
+    it('kernel state: legacy offers migration, a partial index refuses selection and nothing is rewritten', () => {
+        const snapshot = (): string => (fs.readdirSync(root, { recursive: true }) as string[]).sort()
+            .filter((name) => fs.statSync(path.join(root, name)).isFile())
+            .map((name) => `${name}\n${fs.readFileSync(path.join(root, name), 'utf8')}`).join('\n');
+
+        fs.writeFileSync(path.join(root, 'AGENTS.md'), 'plain legacy instructions\n');
+        const legacyBefore = snapshot();
+        expect(inspect()(root)).toEqual({ state: 'legacy', remedy: expect.stringContaining('never rewrites') });
+        expect(snapshot()).toBe(legacyBefore);
+
+        const partial: Array<[string, () => void]> = [
+            ['unindexed anchor in a kernel file', () => fs.appendFileSync(path.join(root, 'AGENTS.md'), '<!-- awm-context:CTX-EXTRA-001 -->\nrule\n')],
+            ['unindexed card', () => fs.writeFileSync(path.join(root, 'docs', 'awm', 'context', 'extra.md'), '<!-- awm-context:CTX-EXTRA-002 -->\nrule\n')],
+            ['marked root file outside kernelFiles', () => fs.writeFileSync(path.join(root, 'CLAUDE.md'), '<!-- AWM:CONTEXT-KERNEL:START v1 -->\nx\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n')],
+        ];
+        for (const [, mutate] of partial) {
+            fs.rmSync(path.join(root, 'CLAUDE.md'), { force: true });
+            fs.rmSync(path.join(root, 'docs'), { recursive: true, force: true });
+            writeValidKernel();
+            expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'valid' }));
+            mutate();
+            const before = snapshot();
+            expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'invalid', detail: expect.stringContaining('partial index') }));
+            expect(snapshot()).toBe(before);
+        }
     });
 
     it('rejects a root context marker when the Context Kernel index is missing', () => {

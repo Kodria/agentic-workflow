@@ -69,6 +69,8 @@ registerModelPolicyCommand(program);
 
 program.hook('postAction', (_command, actionCommand) => {
     if (actionCommand.name() === 'preflight') return;
+    // A host hook: nothing may be added to its output.
+    if (actionCommand.name() === 'entry-receipt') return;
     if (actionCommand.parent?.name() === 'plan' && actionCommand.name() === 'validate' && actionCommand.opts().json === true) return;
     try { maybeNotifyUpdate(); } catch { /* el aviso nunca rompe un comando */ }
 });

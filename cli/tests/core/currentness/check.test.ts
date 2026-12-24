@@ -473,3 +473,75 @@ describe('checkCurrentness', () => {
         }));
     });
 });
+
+describe('entry currentness (ENT-02)', () => {
+    const { entryFixture } = require('../../helpers/entry-fixture');
+    const entry = () => require('../../../src/core/currentness/entry');
+    const claude = () => require('../../../src/commands/hooks/claude');
+    let f: ReturnType<typeof import('../../helpers/entry-fixture').entryFixture>;
+
+    beforeEach(() => { jest.resetModules(); f = entryFixture(); });
+    afterEach(() => f.cleanup());
+
+    const start = (sessionId: string, source = 'startup') => {
+        const outcome = claude().claudeEntryEvent(f.event(sessionId, source), f.hookEnv(sessionId));
+        return outcome.kind === 'launch' ? entry().issueEntryReceipt(outcome.launch) : outcome;
+    };
+    const verify = (activeSessionId: string | undefined, deps = {}) =>
+        entry().verifyEntry({ cwd: f.root, provider: 'claude-code', activeSessionId }, deps);
+    const receiptFile = (sessionId: string) => entry().entryReceiptPath('claude-code', sessionId);
+
+    it('fresh session: rejects edited instructions, copied ack and agent declaration; accepts a new observed session', () => {
+        const first = start('session-a');
+        expect(first.status).toBe('issued');
+        expect(first.receipt).toMatchObject({ sessionId: 'session-a', provider: 'claude-code', assurance: 'host-event' });
+        expect(first.receipt.launchId).toEqual(expect.any(String));
+        expect(Object.keys(first.receipt.registryCommits)).toEqual(['baseline']);
+        expect(verify('session-a')).toMatchObject({ accepted: true, state: 'current', reloadRequired: false });
+
+        f.edit();
+        const sameSessionAfterEdit = verify('session-a');
+        expect(sameSessionAfterEdit.accepted).toBe(false);
+        expect(sameSessionAfterEdit).toMatchObject({ state: 'reload-required', reason: 'contracts-changed', changed: ['AGENTS.md'] });
+
+        // The agent re-declaring the same session never renews the receipt.
+        expect(start('session-a').status).toBe('preserved');
+        const agentAck = verify('session-a');
+        expect(agentAck.accepted).toBe(false);
+
+        // Without the host hook context the adapter refuses to issue anything.
+        expect(claude().claudeEntryEvent(f.event('session-x'), { CLAUDE_CODE_SESSION_ID: 'session-x' }).kind).toBe('rejected');
+
+        const freshHostSession = (start('session-b'), verify('session-b'));
+        expect(freshHostSession.accepted).toBe(true);
+
+        // A copied receipt is not this session's receipt.
+        fs.copyFileSync(receiptFile('session-b'), receiptFile('session-c'));
+        expect(verify('session-c')).toMatchObject({ accepted: false, reason: 'identity-mismatch' });
+    });
+
+    it('fresh session: a CLI or registry upgrade requires a new reading', () => {
+        start('session-a');
+        const afterUpgrade = verify('session-a', { cliVersion: () => '999.0.0' });
+        expect(afterUpgrade.reloadRequired).toBe(true);
+        expect(afterUpgrade.changed).toEqual(['cli']);
+
+        f.commitRegistry('two');
+        expect(verify('session-a')).toMatchObject({ reloadRequired: true, changed: ['registry:baseline'] });
+    });
+
+    it('fresh session: fails closed without a channel, a receipt, a matching root or a well-formed receipt', () => {
+        expect(verify(undefined)).toMatchObject({ accepted: false, state: 'unverified', reason: 'active-session-unobservable' });
+        expect(verify('never-started')).toMatchObject({ accepted: false, reason: 'receipt-missing' });
+        expect(verify('../../escape')).toMatchObject({ accepted: false, reason: 'identity-invalid' });
+        start('session-a');
+        expect(entry().verifyEntry({ cwd: f.base, provider: 'claude-code', activeSessionId: 'session-a' })).toMatchObject({ reason: 'root-mismatch' });
+        expect(entry().verifyEntry({ cwd: f.root, provider: 'opencode', activeSessionId: 'session-a' })).toMatchObject({ reason: 'provider-unsupported' });
+        for (const corrupt of ['{', '[]', JSON.stringify({ ...JSON.parse(fs.readFileSync(receiptFile('session-a'), 'utf8')), extra: 1 })]) {
+            fs.writeFileSync(receiptFile('session-a'), corrupt);
+            expect(verify('session-a')).toMatchObject({ accepted: false, state: 'unverified', reason: 'receipt-invalid' });
+        }
+        expect(() => entry().verifyEntry({ cwd: '', provider: 'claude-code' })).toThrow(/cwd/);
+        expect(() => entry().issueEntryReceipt({ provider: 'claude-code', sessionId: '', cwd: f.root })).toThrow(/session/);
+    });
+});
