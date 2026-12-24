@@ -536,7 +536,7 @@ Retirar toda reutilización de resultados y dejar una sola regla que declare la 
 
 **Responsabilidad** CAC-01, CAC-03, CAC-04, VAL-05.
 
-**Archivos** `commands/sensors/{inputs-digest,result-cache,result,run,prepare,types}.ts`, `commands/sensors/index` si expone opciones, `commands/evidence/index.ts`, `core/evidence/{mechanical-run,eligibility}.ts`, `core/changes/receipt.ts`.
+**Archivos** `commands/sensors/{inputs-digest,result-cache,result,run,prepare,types}.ts`, `commands/sensors/index` si expone opciones, `commands/evidence/index.ts`, `core/evidence/{mechanical-run,eligibility}.ts`, `core/changes/receipt.ts`, `commands/change/index.ts`. Los avisos de `commands/sensors/status.ts` y `commands/preflight/checks.ts` que piden declarar inputs para reutilizar se retiran: son falsos y piden configuración manual.
 
 #### Implementation
 
