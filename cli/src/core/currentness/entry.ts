@@ -8,8 +8,9 @@
 // `verifyEntry` compares that record with the active session identity and the current sources.
 // Nothing here runs sensors or calls a model, and nothing writes into the project.
 //
-// Default-deny: `accepted` is true only for a well-formed receipt of this very session and root
-// whose every digest and version is observable and unchanged.
+// Default-deny: `accepted` is true only for a well-formed receipt of this very Claude Code session
+// and root whose every digest and version is observable and unchanged. Codex and Cursor receipts
+// only ever prove staleness (design §3.1): their channels cannot prove what was delivered.
 //
 // Trust boundary: the receipt is local state. It presumes the integrity of the local host and
 // proves delivery of the sources, never that the model understood them.
@@ -58,7 +59,8 @@ export type EntryReceipt = {
 export type EntryState = 'current' | 'reload-required' | 'unverified';
 export type EntryReason =
     | 'current' | 'contracts-changed' | 'provider-unsupported' | 'active-session-unobservable' | 'identity-invalid'
-    | 'receipt-missing' | 'receipt-invalid' | 'identity-mismatch' | 'root-mismatch' | 'current-state-unobservable';
+    | 'receipt-missing' | 'receipt-invalid' | 'identity-mismatch' | 'root-mismatch' | 'current-state-unobservable'
+    | 'delivery-unprovable';
 
 export type EntryVerdict = {
     accepted: boolean;
@@ -253,9 +255,17 @@ function differing(before: Record<string, string>, after: Record<string, string>
 
 const NEW_SESSION = 'Start a new session so the host delivers the current instructions; do not edit the receipt.';
 const NO_CHANNEL = 'Run `awm hooks install`, then start a new session through a host or launcher that reports it. Until then keep the work as a draft.';
+const NEVER_CURRENT = 'Only a Claude Code session can be accredited. Keep the work as a draft without claiming a reload.';
+
+/** Why a host's startup channel cannot prove delivery; a host listed here is never `current`. */
+const UNPROVABLE: Partial<Record<EntryProvider, string>> = {
+    codex: 'Codex reports SessionStart with the first turn, after it read its instructions, so the receipt cannot prove what was delivered',
+    cursor: 'Cursor exposes no conversation identity to commands, so a receipt cannot be tied to this session',
+};
 
 function unverified(provider: string, reason: EntryReason, detail: string): EntryVerdict {
-    return { accepted: false, state: 'unverified', reloadRequired: false, reason, provider, changed: [], detail, remedy: NO_CHANNEL };
+    const remedy = isEntryProvider(provider) && UNPROVABLE[provider] !== undefined ? NEVER_CURRENT : NO_CHANNEL;
+    return { accepted: false, state: 'unverified', reloadRequired: false, reason, provider, changed: [], detail, remedy };
 }
 
 /** Static, read-only comparison of receipt, active session and current sources. */
@@ -293,6 +303,8 @@ export function verifyEntry(input: { cwd: string; provider: string; activeSessio
     }
     if (!complete) return unverified(provider, 'current-state-unobservable', `${observed.unobservable.join(', ')} cannot be observed`);
     if (receipt.rootId !== sha256(root)) return unverified(provider, 'root-mismatch', 'the active session started in another project root');
+    const unprovable = UNPROVABLE[provider];
+    if (unprovable !== undefined) return unverified(provider, 'delivery-unprovable', unprovable);
     return {
         accepted: true, state: 'current', reloadRequired: false, reason: 'current', provider, changed: [],
         launchId: receipt.launchId, detail: `session instructions match launch ${receipt.launchId}`, remedy: 'No action required.',

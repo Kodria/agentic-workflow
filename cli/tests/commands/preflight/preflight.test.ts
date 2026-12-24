@@ -1176,4 +1176,18 @@ describe('entry currentness in preflight and admission (VAL-01)', () => {
         expect(blocked).toMatchObject({ state: 'blocked', entry: 'reload-required' });
         expect(blocked.diagnostics.map((d) => d.code)).toContain('ADMISSION_ENTRY_RELOAD_REQUIRED');
     });
+
+    it('direct planning: a Codex thread is never accredited and still blocks when its sources changed', async () => {
+        issueEntryReceipt({ provider: 'codex', sessionId: 'thread-1', cwd: f.root });
+        process.env.CODEX_THREAD_ID = 'thread-1';
+        try {
+            const report = await preflight(f.root, { provider: 'codex' });
+            expect(report.entry).toMatchObject({ accepted: false, state: 'unverified', provider: 'codex' });
+            expect(check(report, 'entry')).toMatchObject({ ok: false, advisory: true });
+            expect(await admit('codex')).toMatchObject({ entry: 'unverified' });
+            f.edit();
+            expect((await preflight(f.root)).entry).toMatchObject({ reloadRequired: true, provider: 'codex' });
+            expect(await admit('codex')).toMatchObject({ state: 'blocked', entry: 'reload-required' });
+        } finally { delete process.env.CODEX_THREAD_ID; }
+    });
 });

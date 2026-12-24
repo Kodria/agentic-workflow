@@ -399,7 +399,7 @@ describe('entry receipt hook adapters (ENT-02)', () => {
         const cursorEvent = { hook_event_name: 'sessionStart', conversation_id: 'conv-1', workspace_roots: [f.root] };
         expect(record('cursor', cursorEvent, {}).status).toBe('rejected');
         expect(record('cursor', cursorEvent, { CURSOR_VERSION: '2.0' }).status).toBe('issued');
-        expect(verify('conv-1', 'cursor')).toMatchObject({ accepted: true });
+        expect(verify('conv-1', 'cursor')).toMatchObject({ accepted: false, reason: 'delivery-unprovable' });
         expect(verify('conv-2', 'cursor')).toMatchObject({ accepted: false });
     });
 
@@ -409,7 +409,7 @@ describe('entry receipt hook adapters (ENT-02)', () => {
         expect(activeSessionId('codex', { CODEX_THREAD_ID: 'thread-1' })).toBe('thread-1');
         expect(activeSessionId('cursor', { CODEX_THREAD_ID: 'thread-1' })).toBeUndefined();
         expect(record('codex', event('thread-1'), {}).status).toBe('issued');
-        expect(verify('thread-1', 'codex')).toMatchObject({ accepted: true });
+        expect(verify('thread-1', 'codex')).toMatchObject({ accepted: false, reason: 'delivery-unprovable' });
         for (const source of ['resume', 'compact', 'fork']) expect(record('codex', event('thread-2', source), {}).status).toBe('preserved');
         expect(record('codex', { ...event('thread-3'), hook_event_name: 'SubagentStart' }, {}).status).toBe('rejected');
     });

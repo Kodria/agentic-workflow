@@ -22,8 +22,8 @@ export const CODEX_ENTRY_COMMAND = 'awm hooks entry-receipt --agent codex';
  * commands as CODEX_THREAD_ID (a root thread and its session share one id); subagents get
  * SubagentStart instead. The same hook fires for CLI and App Server threads. Resume, compact and
  * fork keep an earlier delivery, so they never count as a new reading.
- * Limit: Codex runs this hook with the first turn, not when the thread is created, so an edit made
- * between the two is recorded although the thread loaded the earlier text.
+ * Codex runs this hook with the first turn, after it read its instructions, so the receipt only
+ * ever detects later changes: a Codex session is never `current` (design §3.1).
  */
 export function codexEntryEvent(raw: unknown): HostEventOutcome {
     const event = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};

@@ -625,4 +625,38 @@ describe('entry currentness (ENT-02)', () => {
         f.commitRegistry('two');
         expect(elsewhere()).toMatchObject(reload('registry:baseline', 'AGENTS.md'));
     });
+
+    const startElsewhere = (provider: string, sessionId: string) => entry().issueEntryReceipt({ provider, sessionId, cwd: f.root });
+    const verifyFor = (provider: string, sessionId: string) => entry().verifyEntry({ cwd: f.root, provider, activeSessionId: sessionId });
+
+    it('fresh session: only Claude Code can be current; Codex and Cursor receipts only detect staleness', () => {
+        for (const provider of ['codex', 'cursor']) {
+            startElsewhere(provider, `${provider}-1`);
+            const unchanged = verifyFor(provider, `${provider}-1`);
+            expect(unchanged).toMatchObject({ accepted: false, state: 'unverified', reloadRequired: false, reason: 'delivery-unprovable' });
+            expect(unchanged.remedy).toMatch(/draft/);
+        }
+        expect(entry().verifyObservedEntry({ cwd: f.root, env: { CODEX_THREAD_ID: 'codex-1' } }))
+            .toMatchObject({ accepted: false, state: 'unverified', provider: 'codex' });
+        f.edit();
+        expect(verifyFor('codex', 'codex-1')).toMatchObject(reload('AGENTS.md'));
+        expect(verifyFor('cursor', 'cursor-1')).toMatchObject(reload('AGENTS.md'));
+    });
+
+    it('fresh session: Codex developer_instructions cannot be enumerated, in user or project config', () => {
+        const configs = ['home/.codex/config.toml', 'project/.codex/config.toml', 'project/pkg/.codex/config.toml'];
+        const spellings = [
+            'developer_instructions = "x"\n',
+            '[profiles.a]\n  "developer_instructions" = "x"\n',
+            'profiles = { a = { developer_instructions = "x" } }\n',
+        ];
+        fs.mkdirSync(`${f.root}/pkg`);
+        configs.forEach((config, index) => {
+            const file = f.write(config, spellings[index]);
+            expect(() => entry().issueEntryReceipt({ provider: 'codex', sessionId: `t-${index}`, cwd: `${f.root}/pkg` })).toThrow(/cannot be observed/);
+            fs.rmSync(file);
+        });
+        f.write('home/.codex/config.toml', '# developer_instructions = "commented out"\nmodel = "x"\n');
+        expect(startElsewhere('codex', 't-ok').status).toBe('issued');
+    });
 });

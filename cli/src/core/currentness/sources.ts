@@ -25,6 +25,9 @@ const MAX_SOURCES = 1024;
 const MAX_IMPORT_HOPS = 4;
 const MAX_RULE_DEPTH = 16;
 
+/** Any spelling of the key outside a whole-line comment; an empty list names nothing. */
+const CODEX_INSTRUCTION_KEY = /^(?!\s*#).*\b(developer_instructions|project_doc_fallback_filenames|model_instructions_file|experimental_instructions_file)["']?\s*=(?!\s*\[\s*\])/m;
+
 export type InstructionDigests = { digests: Record<string, string>; unobservable: string[] };
 
 const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
@@ -182,14 +185,14 @@ export function instructionDigests(provider: Provider, launchDir: string, root: 
             add(path.join(directory, 'AGENTS.override.md'));
             add(path.join(directory, 'AGENTS.md'));
         }
-        // These keys name instruction files AWM does not resolve.
-        for (const config of [path.join(userHome, 'config.toml'), path.join(root, '.codex', 'config.toml')]) {
+        // These keys deliver instructions, or name files of instructions, that AWM does not resolve.
+        const configs = [userHome, ...projectChain.map((directory) => path.join(directory, '.codex'))]
+            .map((directory) => path.join(directory, 'config.toml'));
+        const overridden = configs.some((config) => {
             const observed = read(config);
-            if (observed === null || (observed !== 'absent'
-                && /^\s*(project_doc_fallback_filenames|model_instructions_file|experimental_instructions_file)\s*=(?!\s*\[\s*\])/m.test(observed.text))) {
-                unobservable.push('codex instruction overrides in config.toml');
-            }
-        }
+            return observed === null || (observed !== 'absent' && CODEX_INSTRUCTION_KEY.test(observed.text));
+        });
+        if (overridden) unobservable.push('codex instruction overrides in config.toml');
     }
     if (provider === 'cursor') {
         for (const directory of projectChain) {
