@@ -517,7 +517,7 @@ describe('write boundary: apply after the seal', () => {
         expect(() => apply('docs', patch('docs/guide.md', null))).toThrow(/changed/);
         expect(() => apply('docs', { path: 'docs/guide.md', content: 'x' })).toThrow(/patch/);
         repo.put('src/app.ts', 'export const app = 2;\n');
-        expect(apply('docs', patch('docs/guide.md', digest('docs/guide.md')))).toEqual({ status: 'rejected', reasons: ['technical-change'] });
+        expect(apply('docs', patch('docs/guide.md', digest('docs/guide.md')))).toEqual({ status: 'rejected', reasons: ['technical-change'], details: expect.any(Array) });
         expect(fs.readFileSync(path.join(repo.root, 'docs/guide.md'), 'utf8')).toBe('# Guide\n');
     });
 

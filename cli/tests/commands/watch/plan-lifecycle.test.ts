@@ -359,7 +359,7 @@ describe('marker authority', () => {
         fs.appendFileSync(path.join(repo.root, SEALED_PLAN), '- [ ] sneaked in\n');
         const edited = read();
 
-        expect(finishPhase(repo.root, repo.runId, 'docs')).toEqual({ status: 'rejected', reasons: ['plan-changed'] });
+        expect(finishPhase(repo.root, repo.runId, 'docs')).toEqual({ status: 'rejected', reasons: ['plan-changed'], details: expect.any(Array) });
         expect(read()).toBe(edited);
     });
 
@@ -368,7 +368,7 @@ describe('marker authority', () => {
 
         expect(finishPhase(repo.root, repo.runId, 'docs')).toMatchObject({ status: 'rejected', reasons: ['not-sealed'] });
         const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'docs'], repo.root);
-        expect({ status: refused.status, output: JSON.parse(refused.stdout) }).toEqual({ status: 1, output: { status: 'rejected', reasons: ['not-sealed'] } });
+        expect({ status: refused.status, output: JSON.parse(refused.stdout) }).toEqual({ status: 1, output: { status: 'rejected', reasons: ['not-sealed'], details: expect.any(Array) } });
     });
 });
 
@@ -391,10 +391,10 @@ describe('bound approval under a journal', () => {
 
     test('accredited reviews do not seal over a journal whose gate is not satisfied, nor over a corrupt one', () => {
         const unmet = sealCycle(repo.root, repo.runId);
-        expect(unmet).toEqual({ status: 'rejected', reasons: ['journal-gate'] });
+        expect(unmet).toEqual({ status: 'rejected', reasons: ['journal-gate'], details: expect.any(Array) });
 
         fs.writeFileSync(statePath(repo.root, branch), '{ broken');
-        expect(sealCycle(repo.root, repo.runId)).toEqual({ status: 'rejected', reasons: ['journal-corrupt'] });
+        expect(sealCycle(repo.root, repo.runId)).toEqual({ status: 'rejected', reasons: ['journal-corrupt'], details: expect.any(Array) });
     });
 
     test('a journal of an already completed cycle does not decide this one', () => {

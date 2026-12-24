@@ -531,7 +531,7 @@ describe('native seal', () => {
   };
   const bothReviews = (): string[] => [review('fidelity'), review('quality-lens')];
   const seal = (options: { plan?: string } = { plan: PLAN_FILE }) => sealCycle(repo.root, repo.runId, options);
-  const rejected = (...reasons: string[]) => ({ status: 'rejected', reasons: expect.arrayContaining(reasons) });
+  const rejected = (...reasons: string[]) => ({ status: 'rejected', reasons: expect.arrayContaining(reasons), details: expect.any(Array) });
   const phaseIs = () => readPhaseState(repo.root);
 
   const cycleFile = (name: string): string => path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, name);
@@ -700,7 +700,10 @@ describe('native seal', () => {
   test('a dirty tree, or a QA marker no seal wrote, is refused', () => {
     bothReviews();
     write('src/app.ts', 'export const app = 3;\n');
-    expect(seal()).toEqual({ status: 'rejected', reasons: ['tree-dirty'] });
+    expect(seal()).toEqual({
+      status: 'rejected', reasons: ['tree-dirty'],
+      details: [{ reason: 'tree-dirty', paths: ['src/app.ts'], next: expect.stringContaining('commit') }],
+    });
     write('src/app.ts', 'export const app = 1;\n');
     write(PLAN_FILE, `${read(PLAN_FILE)}\n<!-- awm-qa-complete: 2026-12-24 -->\n`);
     commit('docs: self marked');
@@ -753,7 +756,7 @@ describe('native seal', () => {
     bothReviews();
     expect(seal().status).toBe('sealed');
     fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
-    expect(seal({})).toEqual({ status: 'rejected', reasons: ['seal-lost'] });
+    expect(seal({})).toEqual({ status: 'rejected', reasons: ['seal-lost'], details: expect.any(Array) });
     expect(reopenCycle(repo.root, repo.runId)).toEqual({ state: 'active', markerRemoved: true });
     expect(read(PLAN_FILE)).not.toContain('awm-qa-complete');
     expect(phaseIs()).toEqual({ frozen: false });
@@ -770,7 +773,7 @@ describe('native seal', () => {
 
     repo.git('checkout', '-q', '--', 'src/app.ts');
     repo.git('commit', '-q', '--amend', '--allow-empty', '-m', 'rewritten');
-    expect(seal({})).toEqual({ status: 'rejected', reasons: ['history-rewritten'] });
+    expect(seal({})).toEqual({ status: 'rejected', reasons: ['history-rewritten'], details: expect.any(Array) });
   });
 
   test('without a plan no marker is written, and the CLI reports a rejection with a non-zero exit', () => {

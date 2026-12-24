@@ -15,7 +15,7 @@ import { operationOf } from '../audit/events';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, replaceFile, toLf, withLock } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
-import { diskDivergence, matchesCommit } from '../changes/disk';
+import { diskDivergence, isRuntimeState, listed, matchesCommit } from '../changes/disk';
 import { currentBranch, headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { gitState } from '../changes/worktree';
@@ -34,13 +34,14 @@ import { consumeVerdict } from './dispatch-store';
 import { boundRun, listRecords, readDispatch, recordDir, type DispatchRecord } from './dispatch-record';
 import { markerLine, markersIn, withoutQaMarkers } from './plan-markers';
 import { captureWorktree } from './worktree-manifest';
-import { policyAt } from './write-policy';
+import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
+import { POLICY_PATH, policyAt } from './write-policy';
 
 export interface SealOptions { plan?: string; now?: () => Date; }
 
 export type SealOutcome =
     | { status: 'sealed'; approval: Approval; warnings: string[]; recovered: boolean }
-    | { status: 'rejected'; reasons: string[] };
+    | { status: 'rejected'; reasons: string[]; details: ReasonDetail[] };
 
 const PLAN_REF = /^docs\/plans\/[A-Za-z0-9._/-]{1,200}\.md$/;
 const MAX_PLAN_BYTES = 1024 * 1024;
@@ -49,6 +50,10 @@ const FIDELITY = ['fidelity'];
 const QUALITY_TRACK = ['quality-lens', 'security'];
 
 export const LIMITED_WARNING = 'sensors are not certified for this change: the seal is limited by the declared sensor policy';
+
+function rejected(runId: string, reasons: string[], paths: ReasonPaths = new Map()): SealOutcome {
+    return { status: 'rejected', reasons, details: detailsFor(reasons, paths, runId) };
+}
 
 /** El contenido versionado en `revision`, o `null` si ahí no existe. */
 export function contentAt(root: string, revision: string, file: string): string | null {
@@ -211,22 +216,37 @@ function planFor(root: string, base: string, requested: string | undefined, boun
 }
 
 /**
- * Lo que `git status` no puede afirmar: que el disco es el commit. Un sello certificado dice además
- * que los sensores lo vieron entero, así que no admite archivos ausentes; uno limitado sí, porque un
- * sparse checkout no certifica nada de sensores.
+ * Lo que `git status` no puede afirmar: que el disco es el commit. Devuelve las rutas que no lo son.
+ * Un sello certificado dice además que los sensores lo vieron entero, así que no admite archivos
+ * ausentes; uno limitado sí, porque un sparse checkout no certifica nada de sensores.
  */
-function diskIsCommit(root: string, runId: string, commit: string, level: SealLevel): boolean {
+function apartFromCommit(root: string, runId: string, commit: string, level: SealLevel): string[] {
     const found = diskDivergence(root, commit, { skip: [`${AUDIT_DIR}/${runId}.jsonl`] });
-    return found.changed.length === 0 && (level === 'limited' || found.absent.length === 0);
+    return level === 'limited' ? found.changed : [...found.changed, ...found.absent];
+}
+
+/** Lo que `git status` da por cambiado, para nombrarlo; sin poder listarlo, el motivo va sin rutas. */
+function dirtyPaths(root: string, own: string | null): string[] {
+    try {
+        return listed(root, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'])
+            .map((entry) => entry.slice(3)).filter((file) => file !== own && !isRuntimeState(file));
+    } catch {
+        return [];
+    }
+}
+
+/** El archivo del repositorio que sostiene cada motivo de sensores. */
+function sensorPath(reason: string, commit: string): string {
+    return reason.startsWith('sensors-receipt-') ? `.awm/sensors/runs/${commit}.json` : '.awm/sensors.json';
 }
 
 type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;
 
-function assess(root: string, runId: string, base: string, options: SealOptions): { reasons: string[] } | { reasons: []; draft: Draft; bound: string | null } {
+function assess(root: string, runId: string, base: string, options: SealOptions): { reasons: string[]; paths?: ReasonPaths } | { reasons: []; draft: Draft; bound: string | null } {
     const own = ownAuditDelta(root);
     const state = gitState(root, true, own === null ? [] : [own]);
     if (state.kind !== 'ok') return { reasons: ['git-unavailable'] };
-    if (state.dirty) return { reasons: ['tree-dirty'] };
+    if (state.dirty) return { reasons: ['tree-dirty'], paths: new Map([['tree-dirty', new Set(dirtyPaths(root, own))]]) };
     const commit = state.commit;
     const tree = runGit(root, ['rev-parse', `${commit}^{tree}`])?.trim();
     if (!tree) return { reasons: ['git-unavailable'] };
@@ -241,8 +261,18 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
     if (policy.state === 'invalid') reasons.push('policy-invalid');
     if (journal.executionDigest !== null && planned.plan !== null && planned.plan.executionDigest !== journal.executionDigest) reasons.push('plan-mismatch');
-    if (!diskIsCommit(root, runId, commit, sensors.sensors?.level ?? 'certified')) reasons.push('disk-differs-from-commit');
-    if (reasons.length > 0 || sensors.sensors === null) return { reasons };
+    const apart = apartFromCommit(root, runId, commit, sensors.sensors?.level ?? 'certified');
+    if (apart.length > 0) reasons.push('disk-differs-from-commit');
+    if (reasons.length > 0 || sensors.sensors === null) {
+        const paths: ReasonPaths = new Map([['disk-differs-from-commit', new Set(apart)]]);
+        const named = [options.plan, bound, journal.planRef].filter((ref): ref is string => typeof ref === 'string' && PLAN_REF.test(ref));
+        for (const reason of reasons) {
+            if (reason.startsWith('plan-')) notePaths(paths, reason, ...named);
+            if (reason.startsWith('sensors-')) notePaths(paths, reason, sensorPath(reason, commit));
+            if (reason === 'policy-invalid') notePaths(paths, reason, POLICY_PATH);
+        }
+        return { reasons, paths };
+    }
 
     const flow = flowFromEvents(events);
     return {
@@ -359,14 +389,14 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
         if (phase === 'closed') throw new AuditError('closed', 'the cycle is already closed');
         const existing = readApproval(root, runId);
         if (existing !== null) {
-            if (phase !== 'sealing' && phase !== 'sealed') return { status: 'rejected', reasons: ['seal-incoherent'] };
+            if (phase !== 'sealing' && phase !== 'sealed') return rejected(runId, ['seal-incoherent']);
             // Se retoma la transacción, sin juzgar de nuevo: basta que siga siendo este checkout y esta historia.
-            if (existing.rootDigest !== rootDigest(root)) return { status: 'rejected', reasons: ['seal-foreign-checkout'] };
+            if (existing.rootDigest !== rootDigest(root)) return rejected(runId, ['seal-foreign-checkout']);
             const head = headSha(root);
-            if (head === null || !isAncestor(root, existing.commit, head)) return { status: 'rejected', reasons: ['history-rewritten'] };
+            if (head === null || !isAncestor(root, existing.commit, head)) return rejected(runId, ['history-rewritten']);
             return explained(root, runId, () => finish(root, existing, true));
         }
-        if (phase === 'sealed') return { status: 'rejected', reasons: ['seal-lost'] };
+        if (phase === 'sealed') return rejected(runId, ['seal-lost']);
         return explained(root, runId, () => take(root, runId, base, options, phase, started));
     });
 }
@@ -376,15 +406,16 @@ function take(root: string, runId: string, base: string, options: SealOptions, p
     const assessed = assess(root, runId, base, options);
     if (!('draft' in assessed)) {
         if (phase === 'sealing') writePhase(root, runId, 'active');
-        return { status: 'rejected', reasons: assessed.reasons };
+        return rejected(runId, assessed.reasons, assessed.paths);
     }
     writePhase(root, runId, 'sealing');
     const own = ownAuditDelta(root);
     const again = gitState(root, true, own === null ? [] : [own]);
-    if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit
-        || !diskIsCommit(root, runId, assessed.draft.commit, assessed.draft.level)) {
+    const apart = apartFromCommit(root, runId, assessed.draft.commit, assessed.draft.level);
+    if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit || apart.length > 0) {
         writePhase(root, runId, 'active');
-        return { status: 'rejected', reasons: ['candidate-changed'] };
+        const moved = again.kind === 'ok' && again.dirty ? [...dirtyPaths(root, own), ...apart] : apart;
+        return rejected(runId, ['candidate-changed'], new Map([['candidate-changed', new Set(moved)]]));
     }
     const worktreeDigest = writeWorktree(root, runId, captureWorktree(root, assessed.draft.commit, `${AUDIT_DIR}/${runId}.jsonl`));
     const body = { ...assessed.draft, worktreeDigest, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };

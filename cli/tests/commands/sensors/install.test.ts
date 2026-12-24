@@ -303,7 +303,10 @@ describe('after a certified seal', () => {
             repo.git('update-index', '--skip-worktree', APP);
             put('other\n');
 
-            expect(seal()).toEqual({ status: 'rejected', reasons: ['disk-differs-from-commit'] });
+            expect(seal()).toEqual({
+                status: 'rejected', reasons: ['disk-differs-from-commit'],
+                details: [{ reason: 'disk-differs-from-commit', paths: [APP], next: expect.stringContaining('skip-worktree') }],
+            });
         });
 
         it('is refused at the certified seal when a committed file was taken away', () => {
@@ -312,7 +315,7 @@ describe('after a certified seal', () => {
             repo.git('update-index', '--skip-worktree', APP);
             fs.rmSync(path.join(repo.root, APP));
 
-            expect(seal()).toEqual({ status: 'rejected', reasons: ['disk-differs-from-commit'] });
+            expect(seal()).toEqual({ status: 'rejected', reasons: ['disk-differs-from-commit'], details: expect.any(Array) });
         });
 
         it('does not bind a run whose disk a setting hid, even once the disk is put back', () => {
@@ -327,7 +330,7 @@ describe('after a certified seal', () => {
 
             put('bad!\n');
 
-            expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'] });
+            expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'], details: expect.any(Array) });
         });
 
         it('accepts a large file checked out in place of its pointer', () => {

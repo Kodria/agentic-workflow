@@ -90,15 +90,15 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
         .action((options: { run?: string; plan?: string }) => guarded('seal', () => {
             const outcome = sealCycle(process.cwd(), run(options.run), options.plan === undefined ? {} : { plan: required(options.plan, '--plan') });
             if (outcome.status === 'rejected') {
-                emit({ status: 'rejected', reasons: outcome.reasons });
+                emit({ status: 'rejected', reasons: outcome.reasons, details: outcome.details });
                 process.exitCode = 1;
                 return;
             }
             for (const warning of outcome.warnings) process.stderr.write(`awm cycle seal: warning: ${warning}\n`);
             if (!outcome.recovered) return emit(sealReport(outcome));
             // Un sello que ya existía no dice nada de lo ocurrido después: se comprueba y se informa.
-            const { canDeliver, reasons } = verifyDelivery(process.cwd(), run(options.run));
-            emit({ ...sealReport(outcome), delivery: { canDeliver, reasons } });
+            const { canDeliver, reasons, details } = verifyDelivery(process.cwd(), run(options.run));
+            emit({ ...sealReport(outcome), delivery: { canDeliver, reasons, details } });
             if (!canDeliver) process.exitCode = 1;
         }));
 

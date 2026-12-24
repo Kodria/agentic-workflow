@@ -483,7 +483,7 @@ describe('frozen delta: delivery after the QA seal', () => {
     const delivery = () => verifyDelivery(repo.root, repo.runId);
 
     it('delivers what was sealed, with its QA marker and record still uncommitted', () => {
-        expect(delivery()).toEqual({ approved: true, canDeliver: true, level: 'limited', commit: repo.git('rev-parse', 'HEAD'), reasons: [], launchSensors: false });
+        expect(delivery()).toEqual({ approved: true, canDeliver: true, level: 'limited', commit: repo.git('rev-parse', 'HEAD'), reasons: [], details: [], launchSensors: false });
         repo.snapshot('docs: QA marker and audit');
         expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
     });
@@ -638,7 +638,9 @@ describe('bound approval: declared-limited admission', () => {
 
         it('blocks a lost seal or a technical delta, still without launching sensors', async () => {
             repo.put('src/app.ts', 'export const app = 2;\n');
-            expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked', diagnostics: [{ code: 'ADMISSION_SENSORS_BLOCKED' }] } });
+            const denied = await admit();
+            expect(denied).toMatchObject({ spawned: 0, report: { state: 'blocked', diagnostics: [{ code: 'ADMISSION_SENSORS_BLOCKED' }] } });
+            expect(JSON.stringify(denied.report)).toContain('technical-change (src/app.ts)');
             fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
             expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked' } });
         });
@@ -670,7 +672,7 @@ describe('offline policy at the seal', () => {
         commit();
         accreditReviews(repo.root, repo.runId);
 
-        expect(sealCycle(repo.root, repo.runId)).toEqual({ status: 'rejected', reasons: ['policy-invalid'] });
+        expect(sealCycle(repo.root, repo.runId)).toEqual({ status: 'rejected', reasons: ['policy-invalid'], details: expect.any(Array) });
         expect(writableBy(policyAt(repo.root, 'HEAD'), 'docs')).toEqual([]);
     });
 

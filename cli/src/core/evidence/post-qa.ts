@@ -10,10 +10,11 @@ import { isRegularFileInside } from '../changes/fs-safe';
 import { appendMarker } from './approval';
 import { readApproval } from './approval-record';
 import { verifyDelivery } from './delivery';
+import type { ReasonDetail } from './reasons';
 import { markerPhases, markersIn } from './plan-markers';
 import { policyAt, writableBy, writeAuthorized, type WritePhase } from './write-policy';
 
-export type PostQaOutcome = { status: 'applied'; path: string } | { status: 'rejected'; reasons: string[] };
+export type PostQaOutcome = { status: 'applied'; path: string } | { status: 'rejected'; reasons: string[]; details?: ReasonDetail[] };
 
 const MAX_PLAN_BYTES = 1024 * 1024;
 
@@ -33,7 +34,7 @@ function parsePatch(raw: unknown): Patch {
 export function applyPatch(cwd: string, runId: string, phase: WritePhase, raw: unknown): PostQaOutcome {
     const patch = parsePatch(raw);
     const delivery = verifyDelivery(cwd, runId);
-    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons };
+    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const root = checkoutAt(cwd).root.path;
     writeAuthorized(root, writableBy(policyAt(root, delivery.commit!), phase), patch.path, patch.content, patch.priorDigest);
     return { status: 'applied', path: patch.path };
@@ -42,7 +43,7 @@ export function applyPatch(cwd: string, runId: string, phase: WritePhase, raw: u
 /** Inserta la marca exacta de la fase en el plan sellado, una sola vez. */
 export function finishPhase(cwd: string, runId: string, phase: 'docs', now: () => Date = () => new Date()): PostQaOutcome {
     const delivery = verifyDelivery(cwd, runId);
-    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons };
+    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const root = checkoutAt(cwd).root.path;
     const ref = readApproval(root, runId)!.plan?.ref;
     if (ref === undefined) return { status: 'rejected', reasons: ['no-bound-plan'] };

@@ -1276,7 +1276,7 @@ describe('bound approval: the certified seal consumes the receipt of its own run
 
     test('no receipt for this commit, no seal', () => {
         accreditReviews(native.root, native.runId);
-        expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-missing'] });
+        expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-missing'], details: expect.any(Array) });
     });
 
     test('a passing receipt produced by this run certifies it', () => {
@@ -1301,7 +1301,7 @@ describe('bound approval: the certified seal consumes the receipt of its own run
         const head = native.git('rev-parse', 'HEAD');
         writeReceipt(native.root, buildReceipt({ commit: head, ranAt: '2026-12-24T00:00:00.000Z', cliVersion: '1.0.0', output: { overall: 'pass', sensors: [{ name: 'check', status: 'pass', errors: [] }] } }));
         accreditReviews(native.root, second);
-        expect(sealCycle(native.root, second)).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'] });
+        expect(sealCycle(native.root, second)).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'], details: expect.any(Array) });
     });
 
     test('a failing verdict denies the seal instead of degrading it to limited', () => {

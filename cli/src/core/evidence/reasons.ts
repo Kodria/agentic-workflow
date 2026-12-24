@@ -1,0 +1,67 @@
+// cli/src/core/evidence/reasons.ts
+//
+// Lo que acompaña a cada motivo de rechazo del sello o de la entrega: las rutas del repositorio que
+// lo causan, en número acotado, y el paso siguiente.
+
+export interface ReasonDetail { reason: string; paths: string[]; omitted?: number; next?: string; }
+
+export type ReasonPaths = Map<string, Set<string>>;
+
+const MAX_PATHS = 10;
+const MAX_PATH_CHARS = 200;
+
+export function notePaths(found: ReasonPaths, reason: string, ...paths: string[]): void {
+    let of = found.get(reason);
+    if (of === undefined) found.set(reason, of = new Set());
+    for (const file of paths) of.add(file);
+}
+
+function nextStep(reason: string, runId: string): string | undefined {
+    const seal = `\`awm cycle seal --run ${runId}\``;
+    const reopen = `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`;
+    const afterSeal = `undo the change, or ${reopen}`;
+    const steps: Record<string, string> = {
+        'tree-dirty': 'commit or remove these changes, run the sensors on the new commit and seal again',
+        'disk-differs-from-commit': 'make these files match the commit (clear skip-worktree or assume-unchanged, then restore or commit them), '
+            + 'run the sensors and seal again; a checkout filter other than CRLF or Git LFS cannot be sealed',
+        'candidate-changed': 'leave the checkout still and seal again',
+        'git-unavailable': 'check that Git can read this repository, then try again',
+        'sensors-receipt-missing': 'run `awm sensors run` on this commit, then seal again',
+        'sensors-receipt-unbound': 'run `awm sensors run` again under this run, then seal',
+        'sensors-receipt-failed': 'fix what the sensors report, commit, run them again and have the new commit reviewed',
+        'sensors-receipt-invalid': 'run `awm sensors run` again to write a new receipt',
+        'sensors-manifest-unversioned': 'commit the sensor manifest and seal again',
+        'sensors-mode-invalid': 'configure the sensors of this repository root (`awm sensors init`)',
+        'verdicts-missing': 'complete the fidelity and quality-lens (or security) QA reviews of this commit',
+        'verdict-pending': 'wait for the pending review to return, or reserve a new round',
+        'verdict-stale': 'reserve a new QA review round on this commit',
+        'verdict-blocker': 'resolve the findings and reserve a new review round',
+        'identity-not-distinct': 'have reviewers that differ from each other and from the implementers return the reviews',
+        'verdict-order': 'run the code-quality review after the specification review',
+        'journal-gate': 'run `awm job gate` to see what the journal still requires',
+        'journal-corrupt': 'repair the journal of this branch before sealing',
+        'plan-invalid': 'name with --plan a committed plan under docs/plans that can take the marker',
+        'plan-mismatch': 'seal with the plan this run is bound to',
+        'plan-marker-unsealed': 'remove the QA marker from the plan and commit: only the seal writes it',
+        'policy-invalid': 'fix the write policy and approve it with `awm cycle policy accept`',
+        'not-sealed': `seal the run first with ${seal}`,
+        'seal-incomplete': `run ${seal} again to finish it`,
+        'seal-lost': reopen,
+        'seal-incoherent': reopen,
+        'seal-foreign-checkout': `deliver from the checkout that sealed, or ${reopen}`,
+        'second-change-record': 'keep a single Change Record',
+    };
+    for (const after of ['history-rewritten', 'technical-change', 'forbidden-change', 'merge-after-seal', 'too-many-commits',
+        'plan-changed', 'qa-marker-missing', 'audit-foreign', 'policy-changed', 'sensors-receipt-changed', 'sensors-policy-changed']) steps[after] = afterSeal;
+    return steps[reason];
+}
+
+/** Un detalle por motivo, en el mismo orden. */
+export function detailsFor(reasons: readonly string[], found: ReasonPaths, runId: string): ReasonDetail[] {
+    return reasons.map((reason) => {
+        const all = [...(found.get(reason) ?? [])].sort();
+        const paths = all.slice(0, MAX_PATHS).map((file) => (file.length > MAX_PATH_CHARS ? `${file.slice(0, MAX_PATH_CHARS)}...` : file));
+        const next = nextStep(reason, runId);
+        return { reason, paths, ...(all.length > paths.length ? { omitted: all.length - paths.length } : {}), ...(next === undefined ? {} : { next }) };
+    });
+}

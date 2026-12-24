@@ -13,8 +13,9 @@ import { headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { markedPlanProblem, markerLine } from './plan-markers';
+import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
 import { uncommittedChanges, type Change, type WorktreeManifest } from './worktree-manifest';
-import { policyAt, writableBy, type PolicyReading } from './write-policy';
+import { POLICY_PATH, policyAt, writableBy, type PolicyReading } from './write-policy';
 
 export interface Delivery {
     /** El sello existe, está entero y es de este checkout. */
@@ -24,6 +25,8 @@ export interface Delivery {
     level: SealLevel | null;
     commit: string | null;
     reasons: string[];
+    /** Por cada motivo, en el mismo orden: las rutas que lo causan y el paso siguiente. */
+    details: ReasonDetail[];
     /** Después del sello AWM no lanza sensores ni pruebas, tampoco para recuperar. */
     launchSensors: false;
 }
@@ -121,7 +124,9 @@ function sensorEvidence(root: string, approval: Approval): string | null {
 
 export function verifyDelivery(cwd: string, runId: string): Delivery {
     const root = checkoutAt(cwd).root.path;
-    const refused = (...reasons: string[]): Delivery => ({ approved: false, canDeliver: false, level: null, commit: null, reasons, launchSensors: false });
+    const refused = (...reasons: string[]): Delivery => ({
+        approved: false, canDeliver: false, level: null, commit: null, reasons, details: detailsFor(reasons, new Map(), runId), launchSensors: false,
+    });
     let approval: Approval | null = null;
     let phase: string | null = null;
     try {
@@ -137,28 +142,36 @@ export function verifyDelivery(cwd: string, runId: string): Delivery {
     if (manifest === null) return refused('seal-lost');
 
     const reasons = new Set<string>();
+    const paths: ReasonPaths = new Map();
+    const add = (reason: string, ...files: string[]): void => { reasons.add(reason); notePaths(paths, reason, ...files); };
     const head = headSha(root);
     if (head === null || !isAncestor(root, approval.commit, head)) reasons.add('history-rewritten');
     else {
         const policy = policyAt(root, approval.commit);
-        if ((policy.state === 'approved' ? policy.digest : null) !== approval.policyDigest) reasons.add('policy-changed');
+        if ((policy.state === 'approved' ? policy.digest : null) !== approval.policyDigest) add('policy-changed', POLICY_PATH);
         const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${runId}.jsonl`);
         if (since === null) reasons.add('git-unavailable');
         else {
             since.reasons.forEach((reason) => reasons.add(reason));
-            const judge = authorized(root, approval, policy, new Set());
+            const records = new Set<string>();
+            const judge = authorized(root, approval, policy, records);
             for (const change of since.changes) {
                 const reason = judge(change);
-                if (reason !== null) reasons.add(reason);
+                if (reason !== null) add(reason, change.file);
             }
+            if (reasons.has('second-change-record')) add('second-change-record', ...records);
             // El plan se mira además en el disco: quitar la marca lo devuelve al estado sellado.
             if (approval.plan !== null) {
                 const reason = planProblem(root, approval, { file: approval.plan.ref, oldMode: '100644', newMode: '100644', source: null });
-                if (reason !== null) reasons.add(reason);
+                if (reason !== null) add(reason, approval.plan.ref);
             }
         }
     }
     const sensors = sensorEvidence(root, approval);
-    if (sensors !== null) reasons.add(sensors);
-    return { approved: true, canDeliver: reasons.size === 0, level: approval.level, commit: approval.commit, reasons: [...reasons].sort(), launchSensors: false };
+    if (sensors !== null) add(sensors, sensors === 'sensors-receipt-changed' ? `.awm/sensors/runs/${approval.commit}.json` : '.awm/sensors.json');
+    const sorted = [...reasons].sort();
+    return {
+        approved: true, canDeliver: sorted.length === 0, level: approval.level, commit: approval.commit, reasons: sorted,
+        details: detailsFor(sorted, paths, runId), launchSensors: false,
+    };
 }

@@ -688,6 +688,21 @@ describe('bypass delta: what already existed at the seal, and what the project i
             expect(delivery().reasons).toEqual(['technical-change']);
         });
 
+    it('names the paths behind each reason, a bounded number of them, and what to do', () => {
+        repo = makeSealedRepo();
+        repo.put('docs/awm/workflow.json', '{}\n');
+        for (let index = 10; index < 24; index++) repo.put(`src/new-${index}.ts`, 'x\n');
+
+        const { details } = delivery();
+
+        const technical = details.find(({ reason }) => reason === 'technical-change')!;
+        expect(technical.paths).toHaveLength(10);
+        expect(technical.paths[0]).toBe('docs/awm/workflow.json');
+        expect(technical.omitted).toBe(5);
+        expect(technical.next).toContain(`awm cycle reopen --run ${repo.runId}`);
+        expect(details.map(({ reason }) => reason)).toEqual(delivery().reasons);
+    });
+
     posixTest('stops at an executable bit removed after the seal', () => {
         repo = makeSealedRepo({
             files: { 'bin/run.sh': '#!/bin/sh\n' },

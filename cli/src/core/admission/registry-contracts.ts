@@ -259,7 +259,8 @@ function sealedSensors(input: AdmissionInput): { sensors: RunOutput; limited: bo
     const delivery = runId === undefined ? null : verifyDelivery(root, runId);
     if (delivery?.canDeliver !== true) {
         const why = delivery === null ? phase.state : delivery.reasons.join(', ');
-        return { sensors: { sensors: [], overall: 'not_certified', reason: `quality-cycle-${why}`, remedy: 'return to execution with `awm cycle reopen --run <id>`', projectRoot, manifestPath }, limited: false };
+        const remedy = delivery?.details.map(({ reason, paths, next }) => `${reason}${paths.length > 0 ? ` (${paths.join(', ')})` : ''}: ${next ?? 'see the reason'}`).join('; ');
+        return { sensors: { sensors: [], overall: 'not_certified', reason: `quality-cycle-${why}`, remedy: remedy || 'return to execution with `awm cycle reopen --run <id>`', projectRoot, manifestPath }, limited: false };
     }
     const sealed = readApproval(root, runId!)!.sensors;
     return sealed.level === 'certified'
