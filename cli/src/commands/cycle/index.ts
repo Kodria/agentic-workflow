@@ -13,6 +13,7 @@ import { bindSession } from '../../core/audit/sessions';
 import { AuditError, MAX_EVENT_BYTES, isRunId, sha256, type SessionProvider } from '../../core/audit/schema';
 import { consumeVerdict, reserveDispatch, type DispatchKind } from '../../core/evidence/dispatch-store';
 import { refreshPendingCursor } from '../../core/evidence/cursor-verdict';
+import { computeHookStatus } from '../hooks/status';
 import { collectCodexVerdict } from '../../core/evidence/codex-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 
@@ -75,6 +76,21 @@ async function readObservation(stdin: Readable): Promise<unknown> {
 
 const indexDigest = (index: FlowIndex): string | null =>
     index.unavailable ? null : sha256(JSON.stringify(index.flows.map((flow) => [flow.flowId, flow.revision, flow.digest])));
+
+/**
+ * Whether this installation can tie a child's identity to its verdict (design 3.2). Codex is
+ * collected on demand through its app-server, so there is no hook to look for.
+ */
+function captureCapability(provider: SessionProvider): 'installed' | 'missing' | 'on-collection' | 'unknown' {
+    if (provider === 'codex') return 'on-collection';
+    try {
+        const { checks } = computeHookStatus(provider);
+        const check = provider === 'cursor' ? checks.verdictCapture : checks.routingCapture;
+        return check === undefined ? 'unknown' : check.ok ? 'installed' : 'missing';
+    } catch {
+        return 'unknown';
+    }
+}
 
 function emit(value: unknown): void {
     process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -156,12 +172,14 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             const round = required(options.round, '--round');
             if (!/^[0-9]{1,4}$/.test(round)) throw new AuditError('invalid-event', '--round must be an integer between 0 and 1000');
             const { provider, sessionId } = reservationSession(options);
-            emit(reserveDispatch(process.cwd(), runId(options.run), {
+            const reservation = reserveDispatch(process.cwd(), runId(options.run), {
                 kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
                 role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
                 implementers: options.implementer.map((value) => required(value, '--implementer')), planRef: optional(options.plan, '--plan'),
                 requestedModel: optional(options.requestedModel, '--requested-model'),
-            }));
+            });
+            // Antes de despachar: sin captura el encargo puede hacerse, pero quedará pendiente.
+            emit({ ...reservation, capture: captureCapability(provider) });
         }));
 
     cycle

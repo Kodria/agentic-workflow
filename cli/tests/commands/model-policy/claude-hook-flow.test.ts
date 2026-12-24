@@ -168,6 +168,19 @@ describe('Claude native verdict capture (no journal)', () => {
         for (const run of runs) expect(run.seen().acceptedAsVerdict).toBe(true);
     });
 
+    it('says before dispatching whether this installation can capture the verdict', () => {
+        const capability = () => (reserve(repo.root, repo.runId, 'claude-code', SESSION, reviewArgs()) as unknown as { capture: string }).capture;
+        // The isolated CLAUDE_CONFIG_DIR of this test.
+        const settings = path.join(configDir, 'settings.json');
+        fs.writeFileSync(settings, '{}');
+        expect(capability()).toBe('missing');
+        const entry = (event: string, matcher: string) => [{ matcher, hooks: [{ type: 'command', command: `awm model-policy hook-event --event ${event}`, async: false }] }];
+        fs.writeFileSync(settings, JSON.stringify({ hooks: {
+            SubagentStart: entry('start', '.+'), SubagentStop: entry('stop', '.+'), PostToolUse: entry('handback', '^SubagentHandback$'),
+        } }));
+        expect(capability()).toBe('installed');
+    });
+
     it('accredits only the reserved child whose terminal block matches the dispatch', () => {
         const implementation = reserve(repo.root, repo.runId, 'claude-code', SESSION, implementationArgs);
         expect(implementation.header).toBe(`AWM-DISPATCH/1 ${implementation.dispatchId}`);
