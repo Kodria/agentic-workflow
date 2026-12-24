@@ -4,7 +4,7 @@
 // hijo con la reserva, así que la única vía es releer por App Server el hilo del
 // controlador y el del hijo cuando se recoge la revisión. No depende de la política
 // de modelos y no inicia hilos ni turnos.
-import { sha256 } from '../audit/schema';
+import { AuditError, sha256 } from '../audit/schema';
 import { queryCodexDispatchReturn, type CodexCatalogQuery, type CodexDispatchReturn } from '../model-policy/native-codex';
 import { childIdentity, consumeVerdict, readDispatch, reservedIn, settleReturn, type DispatchRecord, type VerdictView } from './dispatch-store';
 import { assessReturn, messageDigest } from './native-verdict';
@@ -35,7 +35,12 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     if (!reservedIn(record, parentThreadId)) {
         return { ...consumeVerdict(cwd, runId, dispatchId), acceptedAsVerdict: false, reason: 'foreign-session' };
     }
-    const found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId });
+    let found: CodexDispatchReturn;
+    try {
+        found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId });
+    } catch {
+        throw new AuditError('io', 'the Codex app-server could not be read; collect again once it is available');
+    }
     // El implementador queda identificado en cuanto el padre lo liga; no tiene dictamen que esperar.
     if ('childThreadId' in found && (found.status !== 'pending' || record.kind === 'implementation')) {
         settleReturn(cwd, runId, observed(record, parentThreadId, found));

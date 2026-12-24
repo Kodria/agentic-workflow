@@ -261,6 +261,16 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
     });
 
+    it('reports an unreadable app-server with a fixed message and keeps the reservation open', async () => {
+        const reserved = review();
+        const broken = { command: process.execPath, args: ['-e', "process.stdin.once('data', () => process.stdout.write('PRIVATE-REVIEW-TEXT\\n'))"], timeoutMs: 10000 };
+        await expect(collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, PARENT, broken))
+            .rejects.toMatchObject({ code: 'io', message: 'the Codex app-server could not be read; collect again once it is available' });
+        await expect(collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, PARENT, { ...broken, command: path.join(repo.home, 'no-such-codex'), args: [] }))
+            .rejects.toMatchObject({ code: 'io' });
+        expect(verdictOf(repo.root, repo.runId, reserved.dispatchId)).toMatchObject({ status: 'reserved' });
+    });
+
     it('keeps the role text and the thread ids out of everything it writes', async () => {
         const reserved = review();
         await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), childWith(reserved, [agentItem(`PRIVATE-REVIEW-TEXT\n${block(reserved.dispatchId)}`)]));
