@@ -19,9 +19,10 @@ import { selectContextReferences } from '../context-kernel/inspect';
 import { reviewArgv, treeFingerprinter } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import type { PlanSlice, PlanSource, PlanValidationReport, SupportedPlanManifest } from '../plan/types';
-import { validatePlanFile, verifiedPlanSnapshot } from '../plan/validate';
+import { validatePlanFile, verifiedPlanSnapshot, withoutFencedCode } from '../plan/validate';
 import { candidateChanges, reviewCandidateDigest } from './candidate';
 import { clauseOf, type SourceDocument } from './capsule-clauses';
+import { isWithin, pathForms } from './capsule-paths';
 import { repairDelta } from './capsule-repair';
 import { withCapsuleStore, type CapsuleState, type RetrievalEntry } from './capsule-state';
 import { boundRun, listRecords, readDispatch, recordDir, type Bound, type DispatchRecord } from './dispatch-record';
@@ -64,8 +65,12 @@ type Trigger = typeof TRIGGERS[number];
 const ROOT_CONTEXT = ['AGENTS.md', 'CONSTITUTION.md', 'CLAUDE.md'];
 const ROOT_CONFIGURATION = /^(?:AGENTS\.md|CONSTITUTION\.md|CLAUDE\.md|\.awm\/.*|\.github\/.*)$|(?:^|\/)(?:package(?:-lock)?\.json|tsconfig[^/]*\.json)$/;
 const MAX_REFS = 64;
+/** Lotes recuperados cuyo detalle se conserva; la cuenta de peticiones sigue. */
+const MAX_BATCHES = 4;
 const MAX_REF_LENGTH = 256;
 const MAX_FILE_BYTES = 1024 * 1024;
+/** Ni el registro de la ejecución ni el estado local (recibos de otros roles) se piden. */
+const LOCAL_STATE = ['.git', '.awm', 'docs/awm/audit'];
 const REQUIREMENT = /^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*(?:\.[A-Z0-9]+(?:-[A-Z0-9]+)*)*$/;
 
 /** La corrección de un hallazgo registrado en el journal, ya resuelta por quien lo lee. */
@@ -118,18 +123,22 @@ const UNNAMEABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const shellQuoted = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 const indented = (text: string): string[] => text.split('\n').filter((row) => row.trim() !== '').map((row) => `  ${row}`);
 
-function readText(file: string): string | null {
+function readBytes(file: string): Buffer | null {
     try {
         const stat = fs.statSync(file);
-        return stat.isFile() && stat.size <= MAX_FILE_BYTES ? fs.readFileSync(file, 'utf8') : null;
+        return stat.isFile() && stat.size <= MAX_FILE_BYTES ? fs.readFileSync(file) : null;
     } catch {
         return null;
     }
 }
+const readText = (file: string): string | null => readBytes(file)?.toString('utf8') ?? null;
+/** La huella de los bytes tal cual; lo que no la tiene se nombra y amplía. */
 const fileDigest = (file: string): string => {
-    const content = readText(file);
-    return content === null ? 'absent' : `sha256:${sha256(content)}`;
+    const content = readBytes(file);
+    if (content !== null) return `sha256:${sha256(content)}`;
+    return fs.existsSync(file) ? 'unreadable' : 'absent';
 };
+const unhashed = (digest: string): boolean => !digest.startsWith('sha256:');
 
 function checkRequest(request: CapsuleRequest): CapsuleRole {
     const role = request.role as CapsuleRole;
@@ -176,13 +185,24 @@ function verifiedPlan(run: Bound, runId: string, declared: string | undefined): 
     };
 }
 
-function sectionOf(plan: VerifiedPlan, slice: PlanSlice): string {
-    const start = plan.text.indexOf(`<a id="${slice.sectionAnchor}"></a>`);
-    const next = plan.text.indexOf('\n<a id="', start + 1);
-    return plan.text.slice(start, next < 0 ? plan.text.length : next);
+/**
+ * El texto de una subsección del slice. Los límites se buscan como el validador, con el
+ * código en blanco: un ancla o un encabezado citados en un bloque no abren ni cierran nada.
+ */
+function subsection(plan: VerifiedPlan, slice: PlanSlice, name: string): string {
+    const rows = plan.text.split('\n');
+    const masked = withoutFencedCode(plan.text).split('\n');
+    const anchors = plan.manifest.slices.map((item) => `<a id="${item.sectionAnchor}"></a>`);
+    const anchored = masked.findIndex((row) => row.endsWith(`<a id="${slice.sectionAnchor}"></a>`));
+    const after = (from: number, found: (row: string) => boolean): number => {
+        const at = masked.findIndex((row, index) => index > from && found(row));
+        return at < 0 ? masked.length : at;
+    };
+    const nextSlice = after(anchored, (row) => anchors.some((anchor) => row.endsWith(anchor)));
+    const heading = after(anchored, (row) => row.startsWith(`#### ${name}`) && row.slice(5 + name.length).trim() === '');
+    if (anchored < 0 || heading >= nextSlice) return '';
+    return rows.slice(heading + 1, Math.min(nextSlice, after(heading, (row) => /^#{1,4}(?:\s|$)/.test(row)))).join('\n').trim();
 }
-const subsection = (section: string, name: string): string =>
-    new RegExp(`^#### ${name}[ \\t]*\\n([\\s\\S]*?)(?=\\n#### |$(?![\\s\\S]))`, 'm').exec(section)?.[1].trim() ?? '';
 
 const TEXT_DOCUMENT = /\.(?:md|mdx|markdown|txt)$/i;
 
@@ -223,7 +243,7 @@ function isPlanFile(run: Bound, plan: VerifiedPlan, file: string): boolean {
 
 const sourceLine = (source: PlanSource): string => `${source.id} | ${source.path} | ${source.locator}`;
 
-interface Resolved { entry: RetrievalEntry; line: string | null; requirement: string | null; }
+interface Resolved { entry: RetrievalEntry; line: string | null; requirement: string | null; unhashed?: boolean; }
 
 /** Resuelve un ID o ruta pedida, con los mismos permisos del rol que la entrega inicial. */
 function retrieve(ref: string, context: {
@@ -254,11 +274,12 @@ function retrieve(ref: string, context: {
         return answer(ref, 'resolved', `commit | ${ref} | ${ref}`);
     }
     const file = path.posix.normalize(ref.replace(/\\/g, '/'));
-    // El registro de la ejecución, el estado local (recibos de otros roles) y los planes ajenos no se piden.
-    if (/^(?:\.git|\.awm)(?:\/|$)|^docs\/awm\/audit(?:\/|$)/.test(file) || !readable(file)) {
-        return answer(ref, 'denied');
-    }
-    return isRegularFileInside(run.root, file) ? answer(file, 'resolved', `file | ${file} | ${fileDigest(path.join(run.root, file))}`) : answer('unknown', 'not-found');
+    const forms = pathForms(run.root, file);
+    const local = LOCAL_STATE.flatMap((place) => pathForms(run.root, place));
+    if (forms.some((form) => isWithin(form, local)) || !readable(file)) return answer(ref, 'denied');
+    if (!isRegularFileInside(run.root, file)) return answer('unknown', 'not-found');
+    const digest = fileDigest(path.join(run.root, file));
+    return { ...answer(file, 'resolved', `file | ${file} | ${digest}`), unhashed: unhashed(digest) };
 }
 
 const lensOf = (record: DispatchRecord): string | null => record.lens ?? (record.role === 'security' ? 'security' : null);
@@ -349,17 +370,23 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
         let selection;
         try { selection = selectContextReferences(run.root, { paths: sources.map((source) => source.path), chosen: request.context ?? [] }); }
         catch { throw usage('--context names a CTX id that the index does not hold'); }
-        const versions = [...sources.map((source) => source.path), '.awm/context/index.json', ...selection.all.map((card) => card.split(' | ')[1])]
+        const indexed = [...sources.map((source) => source.path), '.awm/context/index.json', ...selection.all.map((card) => card.split(' | ')[1])]
             .map((file) => [file, fileDigest(path.join(run.root, file))]);
+        const artifacts = (request.design ?? []).map((artifact) => [artifact, fileDigest(path.resolve(run.root, artifact))]);
+        const versions = [...indexed, ...artifacts];
         const records = reservationsOf(run, runId);
         const trees = journalTrees(run.root);
         // En `docs/plans` cada rol recibe lo suyo: el plan solo si el contrato se lo permite; las fuentes
         // de diseño del alcance, además, calidad de código, que necesita sus restricciones. Otro plan, nunca.
-        const declared = new Set(sources.map((source) => source.path));
-        const designSource = (file: string): boolean => declared.has(file) && !isPlanFile(run, plan, file);
-        const readable = (file: string): boolean => !file.startsWith('docs/plans/') && file !== plan.path
-            || (allow.plan ? file === plan.path || declared.has(file) : role === 'code-quality' && designSource(file));
-        const disclosed = (file: string): boolean => allow.plan || readable(file);
+        const forms = (file: string): string[] => pathForms(run.root, file);
+        const planTree = [...forms('docs/plans'), ...forms(plan.path)];
+        const declared = sources.map((source) => source.path);
+        const granted = new Set(allow.plan ? [plan.path, ...declared].flatMap(forms)
+            : role === 'code-quality' ? declared.filter((file) => !isPlanFile(run, plan, file)).flatMap(forms) : []);
+        const permitted = (file: string): boolean => !isWithin(file, planTree) || granted.has(file);
+        const readable = (file: string): boolean => forms(file).every(permitted);
+        // Git no lista nada a través de un enlace: a lo que cambió le basta su propio nombre.
+        const disclosed = (file: string): boolean => allow.plan || permitted(file);
         const head = execGit(run.root, ['rev-parse', 'HEAD'], { stderr: 'ignore' }).trim();
 
         const built = withCapsuleStore(run.root, runId, ({ state, manifest, save }): { delivered: Capsule; fact: CapsuleFact } => {
@@ -374,7 +401,8 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             const changed = Object.keys(changes);
             const key = `sha256:${sha256(JSON.stringify([plan.executionDigest, plan.planDigest, scope, base, candidate, versions]))}`;
             for (const tree of trees) state.judged[tree] = candidate;
-            const reused = state.keys.includes(key);
+            // Sin huella no hay forma de saber que es lo mismo que la vez anterior.
+            const reused = state.keys.includes(key) && !versions.some(([, digest]) => unhashed(digest));
             const obligation = `${scope}|${role}|${request.lens ?? ''}`;
             const known: CapsuleState['obligations'][string] | undefined = state.obligations[obligation];
             const refs = request.retrieve ?? [];
@@ -382,13 +410,17 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             const verdicts = reviews.filter((record) => record.state === 'accredited');
             // Un dictamen acreditado cierra la invocación; también un candidato nuevo, salvo que se esté recuperando para él.
             const fresh = known === undefined || known.verdicts !== verdicts.length || (refs.length === 0 && known.candidate !== candidate);
-            const current = { batches: fresh ? [] : known.batches };
+            const current = fresh ? { batches: [], requests: 0 } : { batches: known.batches, requests: known.requests ?? known.batches.length };
             const cards = selection.all;
             const resolved = refs.map((ref) => retrieve(ref, { run, plan, role, requirements, cards, readable }));
-            // Un intento que no resuelve nada no es una identidad: se guarda su huella, no su texto.
-            const persisted = resolved.map(({ entry }) => (entry.result === 'not-found' && !entry.ref.startsWith('sha256:') && !isSourceId(entry.ref)
-                ? { ...entry, ref: opaqueRef(entry.ref) } : entry));
-            const batches = refs.length === 0 ? current.batches : [...current.batches, persisted];
+            // Lo denegado o no encontrado no es una identidad: se guarda su huella, nunca el texto del rol.
+            const persisted = resolved.map(({ entry }): RetrievalEntry => {
+                const identity: boolean = isSourceId(entry.ref) || plan.manifest.requirements.includes(entry.ref);
+                if (entry.result === 'resolved' || identity) return entry;
+                return { ref: entry.ref.startsWith('sha256:') ? entry.ref : opaqueRef(entry.ref), source: entry.result === 'denied' ? 'withheld' : 'unknown', result: entry.result };
+            });
+            const requests = current.requests + (refs.length === 0 ? 0 : 1);
+            const batches = (refs.length === 0 ? current.batches : [...current.batches, persisted]).slice(-MAX_BATCHES);
             const earlier = current.batches.flat();
             const history = [...earlier, ...resolved.map(({ entry }) => entry)];
             // Las líneas y cláusulas de lotes anteriores se vuelven a resolver: no se guardó su texto.
@@ -398,8 +430,15 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             const closed = verdicts.at(-1)?.createdAt ?? '';
             const observed = reviews.filter((record) => record.state !== 'accredited' && record.candidateDigest === candidate && record.createdAt > closed)
                 .reduce((total, record) => total + record.contextRequests, 0);
-            if (batches.length >= 2 || observed >= 2) triggers.add('second-context-request');
+            if (requests >= 2 || observed >= 2) triggers.add('second-context-request');
             if (history.some((entry) => entry.result === 'not-found')) triggers.add('malformed-or-missing-evidence');
+            if ([...artifacts.map(([, digest]) => digest), ...retrieved.filter((item) => item.unhashed).map(() => 'unreadable')].some(unhashed)) {
+                triggers.add('malformed-or-missing-evidence');
+            }
+            // El índice que falta es el caso heredado, que ya tiene su disparador.
+            if (indexed.some(([file, digest]) => unhashed(digest) && !(file === '.awm/context/index.json' && digest === 'absent'))) {
+                triggers.add('missing-or-invalid-indexed-source');
+            }
             if (selection.state === 'legacy') triggers.add('legacy-metadata');
             else if (selection.state === 'invalid') triggers.add('missing-or-invalid-indexed-source');
             else if (selection.uncertain) triggers.add('selection-uncertain');
@@ -439,13 +478,17 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             const requirementLines = allow.clauses ? clausesOf(run, plan, [...requirements, ...new Set(extra)]) : { lines: [], unresolved: false, partialIn: [] };
             if (requirementLines.unresolved) triggers.add('malformed-or-missing-evidence');
             if (allow.constraints) {
-                for (const slice of slices) requirementLines.lines.push(`  ids: ${slice.requirements.join(', ')}`, `  constraints of ${slice.id}:`, ...indented(subsection(sectionOf(plan, slice), 'Edge cases')).map((row) => `  ${row}`));
+                for (const slice of slices) {
+                    const constraints = indented(subsection(plan, slice, 'Edge cases'));
+                    if (constraints.length === 0) triggers.add('malformed-or-missing-evidence');
+                    requirementLines.lines.push(`  ids: ${slice.requirements.join(', ')}`, `  constraints of ${slice.id}:`, ...constraints.map((row) => `  ${row}`));
+                }
             }
 
             // El informe del implementador es evidencia de la revisión de especificación: sin el vigente, se amplía.
             let report: string | null = null;
             if (request.report !== undefined) {
-                const content = readText(path.resolve(run.root, request.report));
+                const content = readBytes(path.resolve(run.root, request.report));
                 if (content === null) throw usage('--report must be a readable file of at most 1 MiB');
                 const seen = `${scope}|${sha256(content)}`;
                 // Un informe ya entregado para otro candidato es un resultado previo: no entra.
@@ -453,6 +496,16 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                 else evidence.push('report excluded: produced for another candidate');
             }
             if (role === 'specification' && report === null) triggers.add('malformed-or-missing-evidence');
+
+            const surfaces: string[] = [];
+            if (role === 'implementer') {
+                for (const slice of slices) {
+                    const declaredSurfaces = indented(subsection(plan, slice, 'Surfaces'));
+                    if (declaredSurfaces.length === 0) triggers.add('malformed-or-missing-evidence');
+                    surfaces.push(...declaredSurfaces);
+                    surfaces.push(`  depends on: ${slice.dependsOn.length === 0 ? 'none' : slice.dependsOn.join(', ')}`);
+                }
+            } else surfaces.push(...visible.map((file) => `  ${file}`));
 
             const fallback = TRIGGERS.find((trigger) => triggers.has(trigger));
 
@@ -473,14 +526,6 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             const initialLines = [...new Set(initial)];
             const retrievedLines = [...new Set(retrieved.flatMap((item) => (item.line === null ? [] : [item.line])))];
 
-            const surfaces: string[] = [];
-            if (role === 'implementer') {
-                for (const slice of slices) {
-                    surfaces.push(...indented(subsection(sectionOf(plan, slice), 'Surfaces')));
-                    surfaces.push(`  depends on: ${slice.dependsOn.length === 0 ? 'none' : slice.dependsOn.join(', ')}`);
-                }
-            } else surfaces.push(...visible.map((file) => `  ${file}`));
-
             evidence.unshift(`base: ${base}`, `candidate: ${candidate}`);
             if (role !== 'implementer' && !unnameable && (visible.length > 0 || changed.length === 0)) {
                 const paths = byName ? ` -- ${visible.map((file) => shellQuoted(`:(literal)${file}`)).join(' ')}` : '';
@@ -496,7 +541,7 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             }
             if (request.lens !== undefined) evidence.push(`lens: ${request.lens}`);
             if (report !== null) evidence.push(report);
-            for (const artifact of request.design ?? []) evidence.push(`design | ${artifact} | ${fileDigest(path.resolve(run.root, artifact))}`);
+            for (const [artifact, digest] of artifacts) evidence.push(`design | ${artifact} | ${digest}`);
 
             const field = (name: string, lines: readonly string[], empty: string): string =>
                 (lines.length === 0 ? `${name}: ${empty}` : `${name}:\n${lines.map(printable).join('\n')}`);
@@ -516,14 +561,15 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             // Ventana de solo lectura: si el candidato se movió mientras se leía, no se entrega.
             if (digestNow() !== candidate) throw new AuditError('invalid-state', 'stale candidate: it changed while the capsule was built');
             if (!reused) state.keys.push(key);
-            state.obligations[obligation] = { candidate, verdicts: verdicts.length, batches };
+            delete state.obligations[obligation];
+            state.obligations[obligation] = { candidate, verdicts: verdicts.length, batches, requests };
             save(candidate, { base, changes });
 
             const fact: CapsuleFact = {
                 slice: request.slice ?? null, dispatchId: dispatch?.dispatchId ?? null, candidateDigest: candidate,
                 sourceIds: [...new Set(initialLines.map((row) => row.split(' | ')[0]).filter((id) => isSourceId(id)))],
                 retrievedIds: history.filter((entry) => entry.result === 'resolved').map((entry) => (isSourceId(entry.ref) ? entry.ref : opaqueRef(entry.ref))),
-                bytes: Buffer.byteLength(text, 'utf8'), expansions: batches.length, policy: fallback ?? 'selective', reused,
+                bytes: Buffer.byteLength(text, 'utf8'), expansions: requests, policy: fallback ?? 'selective', reused,
                 reason: refs.length > 0 ? 'needs-context' : cause !== null ? 'repair' : reused ? 'cached' : null,
                 captureMs: Number((process.hrtime.bigint() - started) / 1_000_000n),
             };

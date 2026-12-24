@@ -301,3 +301,43 @@ describe('repair delta (EJE-06)', () => {
         expect(widened.fallback).toBe('full-context: uncertain-cross-cutting-impact');
     });
 });
+
+describe('consumers of a repair (EJE-06)', () => {
+    let repo: CapsuleRepo;
+    beforeEach(() => { repo = makeCapsuleRepo(); repo.write('src/leaf.ts', 'export const leaf = 1;\n'); });
+    afterEach(() => { repo.cleanup(); });
+
+    // Solo `src/leaf.ts` cambió respecto a lo examinado.
+    const repaired = () => repairDelta({
+        root: repo.root, base: repo.base, current: { 'src/leaf.ts': 'new' }, previous: { base: repo.base, changes: { 'src/leaf.ts': 'old' } },
+        scope: 'S1', slices: [], sources: [],
+    });
+
+    it('follows a relative specifier written as a template literal', () => {
+        expect(repaired()).toEqual({ delta: ['src/leaf.ts'], consumers: [], widen: false });
+        repo.write('src/lazy.ts', 'export const load = () => import(`./leaf`);\n');
+        expect(repaired()).toEqual({ delta: ['src/leaf.ts'], consumers: ['src/lazy.ts'], widen: true });
+    });
+
+    it.each([
+        ['an interpolated template', 'export const load = (name: string) => import(`./plugins/${name}`);\n'],
+        ['an interpolated base', 'export const load = (base: string) => require(`${base}/leaf`);\n'],
+        ['a concatenation', "export const load = (name: string) => import('./plugins/' + name);\n"],
+    ])('widens when a module specifier cannot be read: %s', (_name, source) => {
+        repo.write('src/dynamic.ts', source);
+        expect(repaired().widen).toBe(true);
+    });
+
+    it('lists each directory once however many scripts it holds', () => {
+        for (let at = 0; at < 30; at += 1) repo.write(`src/many/part${at}.ts`, `export const part${at} = ${at};\n`);
+        const listed = jest.spyOn(fs, 'readdirSync');
+        try {
+            repaired();
+            const times = (directory: string): number => listed.mock.calls.filter(([at]) => String(at) === path.join(repo.root, directory)).length;
+            expect(times('src/many')).toBe(1);
+            expect(times('src')).toBe(1);
+        } finally {
+            listed.mockRestore();
+        }
+    });
+});

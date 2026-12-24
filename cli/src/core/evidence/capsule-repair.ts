@@ -6,7 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import { execGit } from '../changes/git-env';
-import { isRegularFileInside } from '../changes/fs-safe';
+import { isRegularFileInside, type Listings } from '../changes/fs-safe';
 import { RUNTIME_STATE_EXCLUDES } from '../changes/worktree';
 import type { PlanSlice, PlanSource } from '../plan/types';
 import type { CandidateManifest } from './capsule-state';
@@ -14,7 +14,9 @@ import type { CandidateManifest } from './capsule-state';
 const SCRIPT = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 /** Sin análisis de consumidores que hacer: datos y texto. */
 const INERT = /\.(?:md|txt|json|snap)$/;
-const SPECIFIER = /(?:\bfrom\s*|\brequire\(\s*|\bimport\(\s*|\bimport\s+)(['"])(\.{1,2}(?:\/[^'"\n]*)?)\1/g;
+const SPECIFIER = /(?:\bfrom\s*|\brequire\(\s*|\bimport\(\s*|\bimport\s+)(['"`])(\.{1,2}(?:\/[^'"`\n]*)?)\1/g;
+/** Un módulo que se arma al ejecutar (plantilla interpolada o concatenación): no se sabe cuál es. */
+const COMPUTED = /\b(?:import|require)\(\s*(?:`[^`]*\$\{|(['"`])[^'"`\n]*\1\s*\+)/;
 const EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'];
 const MAX_SCRIPTS = 5000;
 const MAX_SCRIPT_BYTES = 512 * 1024;
@@ -38,27 +40,32 @@ function targets(importer: string, specifier: string): string[] {
 
 /**
  * Archivos JS/TS que importan algo del delta por ruta relativa; `complete` es falso si no se
- * pudieron leer todos o si el proyecto declara alias que este análisis no resuelve.
+ * pudieron leer todos, si alguno arma el módulo al ejecutar o si el proyecto declara alias que
+ * este análisis no resuelve.
  */
 function importers(root: string, delta: ReadonlySet<string>): { files: string[]; complete: boolean } {
     const files = execGit(root, ['ls-files', '-co', '--exclude-standard', '-z', '--full-name'], { stderr: 'ignore', maxBuffer: 64 * 1024 * 1024 })
         .split('\0').filter((file) => file !== '' && !RUNTIME_STATE_EXCLUDES.some((prefix) => file.startsWith(`${prefix}/`)));
     const scripts = files.filter((file) => SCRIPT.test(file));
+    // Se corre bajo el lock del run: cada directorio se lista una sola vez.
+    const listings: Listings = new Map();
     const aliased = files.filter((file) => RESOLUTION_CONFIG.test(file)).some((file) => {
         const full = path.join(root, file);
         if (!fs.existsSync(full)) return false;
-        return !isRegularFileInside(root, file) || fs.statSync(full).size > MAX_SCRIPT_BYTES || ALIASING.test(fs.readFileSync(full, 'utf8'));
+        return !isRegularFileInside(root, file, listings) || fs.statSync(full).size > MAX_SCRIPT_BYTES || ALIASING.test(fs.readFileSync(full, 'utf8'));
     });
     let complete = scripts.length <= MAX_SCRIPTS && !aliased;
     const found = new Set<string>();
     for (const file of scripts.slice(0, MAX_SCRIPTS)) {
         const full = path.join(root, file);
-        if (!isRegularFileInside(root, file) || fs.statSync(full).size > MAX_SCRIPT_BYTES) {
+        if (!isRegularFileInside(root, file, listings) || fs.statSync(full).size > MAX_SCRIPT_BYTES) {
             // Un archivo borrado ya está en el delta; lo demás que no se pueda leer deja el análisis incompleto.
             complete = complete && (delta.has(file) || !fs.existsSync(full));
             continue;
         }
-        for (const match of fs.readFileSync(full, 'utf8').matchAll(SPECIFIER)) {
+        const source = fs.readFileSync(full, 'utf8');
+        if (COMPUTED.test(source)) complete = false;
+        for (const match of source.matchAll(SPECIFIER)) {
             if (targets(file, match[2]).some((target) => delta.has(target))) found.add(file);
         }
     }

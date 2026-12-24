@@ -4,7 +4,9 @@ import path from 'path';
 import { selectContextReferences } from '../../../src/core/context-kernel/inspect';
 import { validatePlanFile } from '../../../src/core/plan/validate';
 import { buildCapsule, type CapsuleRequest } from '../../../src/core/evidence/capsule';
-import { posixOnly } from '../../helpers/platform';
+import { sha256 } from '../../../src/core/audit/schema';
+import { withCapsuleStore } from '../../../src/core/evidence/capsule-state';
+import { posixOnly, symlinkTest } from '../../helpers/platform';
 import { field, fieldOrder, makeCapsuleRepo, PLAN, planText, type CapsuleRepo } from '../../helpers/capsule-fixture';
 
 type Index = {
@@ -548,5 +550,128 @@ describe('role isolation (EJE-01)', () => {
             const built = buildCapsule(legacy.root, legacy.runId, { plan: PLAN, role: 'specification', slice: 'S1', report: report() });
             expect(built.fallback).toBe('full-context: legacy-metadata');
         } finally { legacy.cleanup(); }
+    });
+});
+
+describe('capsule inputs (EJE-01)', () => {
+    let repo: CapsuleRepo;
+    beforeEach(() => { repo = makeCapsuleRepo(); });
+    afterEach(() => { repo.cleanup(); });
+
+    const capsule = (request: CapsuleRequest) => buildCapsule(repo.root, repo.runId, { plan: PLAN, context: ['none'], ...request });
+    const changeFeature = (): void => repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 1;\n");
+    const link = (target: string, at: string): void => fs.symlinkSync(target, path.join(repo.root, at), 'dir');
+    const history = (text: string): string[] => field(text, 'retrieval history').split('\n').map((row) => row.trim()).filter(Boolean);
+
+    it('reads plan sections with fenced code masked: a fenced anchor or heading neither empties nor cuts them', () => {
+        const fenced = ['```md', '<a id="slice-s1"></a>', '#### Edge cases', '#### Evidence', '<a id="slice-s2"></a>', '```'].join('\n');
+        repo.write(PLAN, planText()
+            .replace('# Capsule fixture plan\n', `# Capsule fixture plan\n\n${fenced}\n`)
+            .replace('Files `src/feature.ts` and `src/dep.ts`.', `Files \`src/feature.ts\` and \`src/dep.ts\`.\n\n${fenced}\n\nAlso the surface after the fence.`)
+            .replace('Reject an empty input.', `Reject an empty input.\n\n${fenced}\n\nReject the input after the fence.`));
+
+        const built = capsule({ role: 'implementer', slice: 'S1' });
+        expect(field(built.capsule, 'requirements')).toContain('Reject an empty input.');
+        expect(field(built.capsule, 'requirements')).toContain('Reject the input after the fence.');
+        expect(field(built.capsule, 'surfaces')).toContain('Also the surface after the fence.');
+        expect(field(built.capsule, 'requirements')).not.toContain('Edge of the second slice.');
+        expect(field(built.capsule, 'surfaces')).not.toContain('secondslice');
+    });
+
+    it('fingerprints raw bytes, so two binaries that decode alike do not collide', () => {
+        changeFeature();
+        const digestOf = (bytes: number[]): string => {
+            fs.writeFileSync(path.join(repo.root, 'docs/mockup.bin'), Buffer.from(bytes));
+            const built = capsule({ role: 'design-fidelity', slice: 'S1', design: ['docs/mockup.bin'] });
+            expect(built.fallback).toBe('selective');
+            const line = field(built.capsule, 'evidence').split('\n').find((row) => row.includes('design | docs/mockup.bin'))!.trim();
+            expect(line).toBe(`design | docs/mockup.bin | sha256:${sha256(Buffer.from(bytes))}`);
+            return line;
+        };
+        expect(digestOf([0xff, 0x01])).not.toBe(digestOf([0xfe, 0x01]));
+
+        const report = path.join(repo.root, 'docs/report.bin');
+        fs.writeFileSync(report, Buffer.from([0xff, 0x02]));
+        const spec = capsule({ role: 'specification', slice: 'S1', report: 'docs/report.bin' });
+        expect(field(spec.capsule, 'evidence')).toContain(`report | docs/report.bin | sha256:${sha256(Buffer.from([0xff, 0x02]))}`);
+    });
+
+    it('widens when an artifact, a retrieved file or an indexed card cannot be fingerprinted', () => {
+        changeFeature();
+        const oversize = 'x'.repeat(1024 * 1024 + 1);
+        repo.write('docs/huge.md', oversize);
+
+        for (const [artifact, shown] of [['docs/nope.png', 'absent'], ['docs/huge.md', 'unreadable'], ['docs', 'unreadable']]) {
+            const built = capsule({ role: 'design-fidelity', slice: 'S1', design: [artifact] });
+            expect(built.fallback).toBe('full-context: malformed-or-missing-evidence');
+            expect(field(built.capsule, 'evidence')).toContain(`design | ${artifact} | ${shown}`);
+            expect(built.reused).toBe(false);
+        }
+        // Lo que no se pudo leer no se da por igual a la entrega anterior.
+        expect(capsule({ role: 'design-fidelity', slice: 'S1', design: ['docs/huge.md'] }).reused).toBe(false);
+
+        const retrieved = capsule({ role: 'implementer', slice: 'S1', retrieve: ['docs/huge.md'] });
+        expect(retrieved.fallback).toBe('full-context: malformed-or-missing-evidence');
+
+        repo.write('docs/awm/context/releases.md', `<!-- awm-context:CTX-RELEASE-001 -->\n${oversize}\n`);
+        const card = capsule({ role: 'quality-lens', branch: true, lens: 'security', context: ['CTX-RELEASE-001'] });
+        expect(card.capsule).toContain('CTX-RELEASE-001');
+        expect(card.fallback).toBe('full-context: missing-or-invalid-indexed-source');
+    });
+
+    symlinkTest('applies the retrieval permissions to where a path really leads, not to how it is spelled', () => {
+        repo.write('docs/plans/other-plan.md', '# another plan\n');
+        repo.write('docs/awm/audit/note.txt', 'record\n');
+        link('plans', 'docs/alias');
+        link('../.awm', 'docs/shadow');
+        link('awm/audit', 'docs/records');
+
+        const spelled = ['docs/alias/other-plan.md', 'docs/shadow/context/index.json', 'docs/records/note.txt', '.AWM/context/index.json'];
+        const built = capsule({ role: 'implementer', slice: 'S1', retrieve: spelled });
+        expect(history(built.capsule)).toEqual(spelled.map((ref) => expect.stringMatching(new RegExp(`^${ref} \\| .* \\| denied$`))));
+        expect(built.sources.filter((source) => source.startsWith('file | '))).toEqual([]);
+
+        // Calidad de código no recibe el plan por un alias; un alias a algo permitido sigue sirviendo.
+        link('../src', 'docs/code');
+        const quality = capsule({ role: 'code-quality', slice: 'S1', retrieve: ['docs/alias/capsule-plan.md', 'docs/code/dep.ts'] });
+        expect(history(quality.capsule)).toEqual([
+            expect.stringMatching(/^docs\/alias\/capsule-plan\.md \| .* \| denied$/),
+            expect.stringMatching(/^docs\/code\/dep\.ts \| .* \| resolved$/),
+        ]);
+    });
+
+    symlinkTest('keeps the local state closed when its own directory is the link', () => {
+        fs.renameSync(path.join(repo.root, '.awm'), path.join(repo.root, 'local-state'));
+        link('local-state', '.awm');
+        const built = capsule({ role: 'implementer', slice: 'S1', retrieve: ['local-state/context/index.json'] });
+        expect(history(built.capsule)).toEqual([expect.stringMatching(/\| denied$/)]);
+    });
+
+    const stateFile = (): string => path.join(repo.root, '.git', 'awm', 'cycles', repo.runId, 'capsule', 'state.json');
+
+    it('keeps the index readable after many long denied retrievals, without storing their text', () => {
+        for (let batch = 0; batch < 12; batch += 1) {
+            const refs = Array.from({ length: 64 }, (_, at) => `docs/plans/secretname-${batch}-${at}-${'x'.repeat(850)}.md`);
+            capsule({ role: 'code-quality', slice: 'S1', retrieve: refs });
+        }
+        const last = capsule({ role: 'code-quality', slice: 'S1' });
+        expect(last.fallback).toMatch(/second-context-request/);
+        expect(fs.statSync(stateFile()).size).toBeLessThan(256 * 1024);
+        expect(fs.readFileSync(stateFile(), 'utf8')).not.toContain('secretname');
+    });
+
+    it('never writes an index it could not read back', () => {
+        const entry = (at: number) => ({ ref: `src/${at}-${'y'.repeat(900)}.ts`, source: `src/${at}.ts`, result: 'resolved' as const });
+        const batches = Array.from({ length: 4 }, (_, batch) => Array.from({ length: 64 }, (__, at) => entry(batch * 64 + at)));
+        capsule({ role: 'implementer', slice: 'S1' });
+        withCapsuleStore(repo.root, repo.runId, ({ state, save }) => {
+            for (let at = 0; at < 12; at += 1) state.obligations[`S1|implementer|${at}`] = { candidate: 'c', verdicts: 0, requests: 4, batches };
+            save(`sha256:${'0'.repeat(64)}`, { base: repo.base, changes: {} });
+        });
+        expect(fs.statSync(stateFile()).size).toBeLessThanOrEqual(1024 * 1024);
+        const kept = withCapsuleStore(repo.root, repo.runId, ({ state }) => Object.values(state.obligations));
+        // Se descarta el detalle de lo más antiguo, no la cuenta de peticiones.
+        expect(kept.filter((item) => item.requests === 4)).toHaveLength(12);
+        expect(kept[kept.length - 1].batches).toHaveLength(4);
     });
 });

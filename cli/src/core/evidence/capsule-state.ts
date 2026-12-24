@@ -26,6 +26,8 @@ export interface ObligationState {
     verdicts: number;
     /** Un elemento por lote recuperado, en orden de petición. */
     batches: RetrievalEntry[][];
+    /** Lotes pedidos en esta invocación, aunque su detalle ya no se guarde. */
+    requests?: number;
 }
 export interface CapsuleState {
     schema: typeof STATE_SCHEMA;
@@ -58,6 +60,30 @@ function readJson<T>(file: string, limit: number): T | null {
     catch { throw new AuditError('invalid-state', 'the capsule index of the run is not valid'); }
 }
 
+const written = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+/**
+ * Lo que no se podría volver a leer no se escribe. Si no cabe, se descarta el detalle de las
+ * obligaciones más antiguas, conservando cuántas veces pidieron; en último término, ellas.
+ */
+function serialized(state: CapsuleState): string {
+    let size = written(state) + 1;
+    const oldest = Object.keys(state.obligations);
+    for (const key of oldest) {
+        if (size <= MAX_STATE_BYTES) break;
+        const obligation = state.obligations[key];
+        const stripped = { ...obligation, requests: obligation.requests ?? obligation.batches.length, batches: [] };
+        size -= written(obligation) - written(stripped);
+        state.obligations[key] = stripped;
+    }
+    for (const key of oldest) {
+        if (size <= MAX_STATE_BYTES) break;
+        size -= written({ [key]: state.obligations[key] }) - 1;
+        delete state.obligations[key];
+    }
+    return `${JSON.stringify(state)}\n`;
+}
+
 const bounded = <T>(entries: Array<[string, T]>, limit = MAX_REMEMBERED): Record<string, T> => Object.fromEntries(entries.slice(-limit));
 
 /** Lee y actualiza el índice bajo el lock del run: dos entregas simultáneas no se pisan. */
@@ -80,7 +106,7 @@ export function withCapsuleStore<T>(cwd: string, runId: string, use: (store: Cap
                 assertHeld();
                 // Sin manifiesto el siguiente delta es desconocido y amplía: nunca se recorta.
                 if (Buffer.byteLength(content, 'utf8') <= MAX_MANIFEST_BYTES) replaceFile(path.join(directory, manifestName(candidate)), content);
-                replaceFile(file, `${JSON.stringify(state)}\n`);
+                replaceFile(file, serialized(state));
             },
         });
     });

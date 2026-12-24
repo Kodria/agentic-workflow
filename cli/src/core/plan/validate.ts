@@ -181,7 +181,8 @@ function refs(value: unknown, known: Set<string>): boolean { return allStrings(v
 function uniqueRefs(value: unknown, known: Set<string>): boolean { return refs(value, known) && new Set(value as string[]).size === (value as string[]).length; }
 function unsafeCommand(value: string): boolean { return /[\0\r\n]|[`$]|\$\(|\$\{|[;&|<>*?\[\]{}()]/.test(value); }
 function normalizeLineEndings(text: string): string { return text.replace(/\r\n?/g, '\n'); }
-function withoutFencedCode(text: string): string {
+/** El mismo texto, línea por línea, con los bloques de código en blanco: ahí no hay estructura. */
+export function withoutFencedCode(text: string): string {
     let fence: { character: string; length: number } | undefined;
     return text.split('\n').map((line) => {
         const marker = /^(?: {0,3})(`{3,}|~{3,})/.exec(line)?.[1];
