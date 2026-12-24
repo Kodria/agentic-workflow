@@ -3,7 +3,7 @@ import { assertVerifiedValidPlanReport, validatePlanFile } from '../../core/plan
 import type { PlanDiagnostic, PlanValidationReport } from '../../core/plan/types';
 import { admitPlan, sanitizeAdmissionReport, type AdmissionInput, type AdmissionReport } from '../../core/admission';
 import { checkCurrentness } from '../../core/currentness/check';
-import { activeSessionId, isEntryProvider, verifyEntry } from '../../core/currentness/entry';
+import { verifyObservedEntry } from '../../core/currentness/entry';
 import { runSensors } from '../sensors/run';
 import { readPreferences } from '../../utils/config';
 import { isAgentTarget } from '../../providers';
@@ -308,9 +308,8 @@ export function registerPlanCommand(program: Command, deps: PlanCommandDependenc
             };
             if (options.controllerAutonomy !== undefined && !isControllerAutonomy(options.controllerAutonomy)) throw new Error(`--controller-autonomy is invalid: ${options.controllerAutonomy} (valid: ${CONTROLLER_AUTONOMIES.join(', ')})`);
             // ENT-02: the same static entry control as preflight, before any gate runs.
-            const entry = isEntryProvider(options.provider)
-                ? verifyEntry({ cwd: options.cwd, provider: options.provider, activeSessionId: activeSessionId(options.provider) })
-                : undefined;
+            const verdict = verifyObservedEntry({ cwd: options.cwd, requested: options.provider });
+            const entry = verdict.provider === 'unknown' ? undefined : verdict;
             if (entry?.reloadRequired && isAgentTarget(options.provider)) {
                 process.stdout.write(admissionOutput({
                     state: 'blocked', planState: planReport.state, ...(planReport.state === 'valid' ? { planDigest: planReport.planDigest } : {}),

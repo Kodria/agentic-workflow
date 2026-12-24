@@ -17,11 +17,12 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { providerFor, getHookConfig } from '../../providers';
 import { awmHome } from '../paths';
 import { cliVersion } from '../cli-version';
 import { listRegistries, type RegistrySource } from '../registries';
 import { execGit } from '../changes/git-env';
+import { hostHistory } from './history';
+import { instructionDigests } from './sources';
 
 export const ENTRY_PROVIDERS = ['claude-code', 'codex', 'cursor'] as const;
 export type EntryProvider = typeof ENTRY_PROVIDERS[number];
@@ -30,12 +31,11 @@ const SCHEMA = 'awm-entry-receipt/v1';
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const DIGEST = /^([0-9a-f]{64}|absent)$/;
 const COMMIT = /^([0-9a-f]{40,64}|absent)$/;
-const MAX_RESOURCE_BYTES = 4 * 1024 * 1024;
-const MAX_RECEIPT_BYTES = 64 * 1024;
-const RECEIPT_FIELDS = ['schema', 'sessionId', 'launchId', 'provider', 'rootId', 'cliVersion', 'registryCommits', 'resourceDigests', 'issuedAt', 'assurance'];
+const MAX_RECEIPT_BYTES = 512 * 1024;
+const RECEIPT_FIELDS = ['schema', 'sessionId', 'launchId', 'provider', 'rootId', 'launchDir', 'cliVersion', 'registryCommits', 'resourceDigests', 'issuedAt', 'assurance'];
 
 /** A new-session event observed by a host adapter. Never built from agent input. */
-export type HostLaunch = { provider: EntryProvider; sessionId: string; cwd: string };
+export type HostLaunch = { provider: EntryProvider; sessionId: string; cwd: string; transcriptPath?: string };
 export type HostEventOutcome =
     | { kind: 'launch'; launch: HostLaunch }
     | { kind: 'preserved' | 'ignored' | 'rejected'; reason: string };
@@ -46,6 +46,8 @@ export type EntryReceipt = {
     launchId: string;
     provider: EntryProvider;
     rootId: string;
+    /** Directory the session started in: instruction sources are re-read from there. */
+    launchDir: string;
     cliVersion: string;
     registryCommits: Record<string, string>;
     resourceDigests: Record<string, string>;
@@ -85,52 +87,35 @@ export function isSessionId(value: unknown): value is string {
     return typeof value === 'string' && SESSION_ID.test(value);
 }
 
+/** Variables the host itself sets for the commands it runs. */
+const SESSION_VARIABLE: Partial<Record<EntryProvider, string>> = { 'claude-code': 'CLAUDE_CODE_SESSION_ID', codex: 'CODEX_THREAD_ID' };
+
 /**
- * The identity the current process can observe without being told by the agent. Only Claude
- * Code exposes it to commands. For Codex and Cursor the controlled launcher supplies it.
+ * The identity the current process can observe without being told by the agent. Claude Code and
+ * Codex export it to shell commands. Cursor documents no such variable (the hook `env` output
+ * reaches later hooks only), so its sessions are never accredited from a command.
  */
 export function activeSessionId(provider: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-    return provider === 'claude-code' ? env.CLAUDE_CODE_SESSION_ID || undefined : undefined;
+    const variable = isEntryProvider(provider) ? SESSION_VARIABLE[provider] : undefined;
+    return variable === undefined ? undefined : env[variable] || undefined;
 }
 
-const sha256 = (value: string | Buffer): string => crypto.createHash('sha256').update(value).digest('hex');
+const sha256 = (value: string): string => crypto.createHash('sha256').update(value).digest('hex');
+
+function directoryPath(cwd: string): string {
+    if (typeof cwd !== 'string' || cwd.length === 0) throw new Error('entry cwd must be a non-empty directory path');
+    const directory = fs.realpathSync(cwd);
+    if (!fs.statSync(directory).isDirectory()) throw new Error('entry cwd must be a directory');
+    return directory;
+}
 
 function projectRoot(cwd: string): string {
-    if (typeof cwd !== 'string' || cwd.length === 0) throw new Error('entry cwd must be a non-empty directory path');
-    const start = fs.realpathSync(cwd);
-    if (!fs.statSync(start).isDirectory()) throw new Error('entry cwd must be a directory');
+    const start = directoryPath(cwd);
     for (let current = start; ;) {
         if (fs.existsSync(path.join(current, '.git'))) return current;
         const parent = path.dirname(current);
         if (parent === current) return start;
         current = parent;
-    }
-}
-
-/** Instruction sources each host supplies at startup, as label -> absolute file. */
-function resourceFiles(provider: EntryProvider, root: string): Array<[string, string]> {
-    const project = ['AGENTS.md', 'CLAUDE.md', 'CONSTITUTION.md', '.awm/context/index.json'];
-    const userHome = providerFor(provider).configHome.resolved;
-    const bootstrap = getHookConfig(provider);
-    const files: Array<[string, string]> = [];
-    if (provider === 'claude-code') project.push('CLAUDE.local.md', '.claude/CLAUDE.md');
-    if (provider === 'codex') project.push('AGENTS.override.md');
-    for (const name of project) files.push([name, path.join(root, name)]);
-    if (provider === 'claude-code') files.push(['user:CLAUDE.md', path.join(userHome, 'CLAUDE.md')]);
-    if (provider === 'codex') files.push(['user:AGENTS.md', path.join(userHome, 'AGENTS.md')]);
-    if (provider !== 'codex' && bootstrap) files.push(['awm:using-awm', path.join(bootstrap.scriptsDir, 'using-awm.md')]);
-    return files;
-}
-
-/** `absent` is an observation; `null` means the file exists but cannot be read as bounded text. */
-function fileDigest(file: string): string | null {
-    try {
-        const stat = fs.statSync(file);
-        if (!stat.isFile() || stat.size > MAX_RESOURCE_BYTES) return null;
-        return sha256(fs.readFileSync(file));
-    } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        return code === 'ENOENT' || code === 'ENOTDIR' ? 'absent' : null;
     }
 }
 
@@ -146,26 +131,29 @@ function registryCommit(root: string): string | null {
 
 type Snapshot = Pick<EntryReceipt, 'cliVersion' | 'registryCommits' | 'resourceDigests'>;
 
-function snapshot(provider: EntryProvider, root: string, deps: EntryDeps): { value?: Snapshot; unobservable?: string } {
-    const resourceDigests: Record<string, string> = {};
-    for (const [label, file] of resourceFiles(provider, root)) {
-        const digest = fileDigest(file);
-        if (digest === null) return { unobservable: label };
-        resourceDigests[label] = digest;
-    }
-    let registries: RegistrySource[];
+/** Everything observable now, plus what could not be observed. */
+function snapshot(provider: EntryProvider, launchDir: string, deps: EntryDeps): { value: Snapshot; unobservable: string[] } {
+    let resourceDigests: Record<string, string> = {};
+    const unobservable: string[] = [];
     try {
-        registries = (deps.listRegistries ?? listRegistries)();
+        const directory = directoryPath(launchDir);
+        const observed = instructionDigests(provider, directory, projectRoot(directory));
+        resourceDigests = observed.digests;
+        unobservable.push(...observed.unobservable);
     } catch {
-        return { unobservable: 'registry inventory' };
+        unobservable.push('launch directory');
     }
     const registryCommits: Record<string, string> = {};
-    for (const registry of registries) {
-        const commit = registryCommit(registry.contentRoot);
-        if (commit === null) return { unobservable: `registry:${registry.name}` };
-        registryCommits[registry.name] = commit;
+    try {
+        for (const registry of (deps.listRegistries ?? listRegistries)()) {
+            const commit = registryCommit(registry.contentRoot);
+            if (commit === null) unobservable.push(`registry:${registry.name}`);
+            else registryCommits[registry.name] = commit;
+        }
+    } catch {
+        unobservable.push('registry inventory');
     }
-    return { value: { cliVersion: (deps.cliVersion ?? cliVersion)(), registryCommits, resourceDigests } };
+    return { value: { cliVersion: (deps.cliVersion ?? cliVersion)(), registryCommits, resourceDigests }, unobservable };
 }
 
 /** The private state file of one session. The id is hashed: it never becomes a path component. */
@@ -191,6 +179,7 @@ function parseReceipt(text: string): EntryReceipt | null {
         && isSessionId(value.sessionId) && isEntryProvider(value.provider)
         && typeof value.launchId === 'string' && /^[0-9a-f-]{36}$/.test(value.launchId)
         && typeof value.rootId === 'string' && /^[0-9a-f]{64}$/.test(value.rootId)
+        && typeof value.launchDir === 'string' && value.launchDir.length <= 4096 && path.isAbsolute(value.launchDir)
         && typeof value.cliVersion === 'string' && value.cliVersion.length > 0 && value.cliVersion.length <= 128
         && typeof value.issuedAt === 'string' && !Number.isNaN(Date.parse(value.issuedAt))
         && stringMap(value.registryCommits, COMMIT) && stringMap(value.resourceDigests, DIGEST);
@@ -225,14 +214,21 @@ export function issueEntryReceipt(launch: HostLaunch, deps: EntryDeps = {}): { s
     };
     if (fs.existsSync(file)) return existing();
 
-    const observed = snapshot(launch.provider, root, deps);
-    if (!observed.value) throw new Error(`entry receipt not issued: ${observed.unobservable} cannot be observed`);
+    // A new session has no model turns yet; one that has them did not just start (history.ts).
+    const history = hostHistory(launch.provider, launch.sessionId, launch.transcriptPath);
+    if (history === 'model-turns') throw new Error('entry receipt not issued: this session already has model turns');
+    if (history === 'unobservable') throw new Error('entry receipt not issued: the session history cannot be observed');
+
+    const launchDir = directoryPath(launch.cwd);
+    const observed = snapshot(launch.provider, launchDir, deps);
+    if (observed.unobservable.length > 0) throw new Error(`entry receipt not issued: ${observed.unobservable.join(', ')} cannot be observed`);
     const receipt: EntryReceipt = {
         schema: SCHEMA,
         sessionId: launch.sessionId,
         launchId: crypto.randomUUID(),
         provider: launch.provider,
         rootId: sha256(root),
+        launchDir,
         ...observed.value,
         issuedAt: new Date((deps.now ?? Date.now)()).toISOString(),
         assurance: 'host-event',
@@ -247,9 +243,10 @@ export function issueEntryReceipt(launch: HostLaunch, deps: EntryDeps = {}): { s
     return { status: 'issued', receipt };
 }
 
-function differing(before: Record<string, string>, after: Record<string, string>, prefix = ''): string[] {
+/** Keys that differ. A key missing now counts only when everything could be observed. */
+function differing(before: Record<string, string>, after: Record<string, string>, complete: boolean, prefix = ''): string[] {
     return [...new Set([...Object.keys(before), ...Object.keys(after)])]
-        .filter((key) => before[key] !== after[key])
+        .filter((key) => before[key] !== after[key] && (complete || after[key] !== undefined))
         .sort()
         .map((key) => `${prefix}${key}`);
 }
@@ -278,14 +275,15 @@ export function verifyEntry(input: { cwd: string; provider: string; activeSessio
     const receipt = stored.receipt;
     if (receipt.sessionId !== active || receipt.provider !== provider) return unverified(provider, 'identity-mismatch', 'the receipt belongs to another session');
     const root = projectRoot(input.cwd);
-    if (receipt.rootId !== sha256(root)) return unverified(provider, 'root-mismatch', 'the active session started in another project root');
 
-    const observed = snapshot(provider, root, deps);
-    if (!observed.value) return unverified(provider, 'current-state-unobservable', `${observed.unobservable} cannot be observed`);
+    // Versions and the launch's own sources are compared wherever the command runs from: a
+    // change there always demands a new session, whatever else cannot be observed.
+    const observed = snapshot(provider, receipt.launchDir, deps);
+    const complete = observed.unobservable.length === 0;
     const changed = [
         ...(observed.value.cliVersion === receipt.cliVersion ? [] : ['cli']),
-        ...differing(receipt.registryCommits, observed.value.registryCommits, 'registry:'),
-        ...differing(receipt.resourceDigests, observed.value.resourceDigests),
+        ...differing(receipt.registryCommits, observed.value.registryCommits, complete, 'registry:'),
+        ...differing(receipt.resourceDigests, observed.value.resourceDigests, complete),
     ];
     if (changed.length > 0) {
         return {
@@ -293,8 +291,30 @@ export function verifyEntry(input: { cwd: string; provider: string; activeSessio
             launchId: receipt.launchId, detail: `changed since this session started: ${changed.join(', ')}`, remedy: NEW_SESSION,
         };
     }
+    if (!complete) return unverified(provider, 'current-state-unobservable', `${observed.unobservable.join(', ')} cannot be observed`);
+    if (receipt.rootId !== sha256(root)) return unverified(provider, 'root-mismatch', 'the active session started in another project root');
     return {
         accepted: true, state: 'current', reloadRequired: false, reason: 'current', provider, changed: [],
         launchId: receipt.launchId, detail: `session instructions match launch ${receipt.launchId}`, remedy: 'No action required.',
     };
+}
+
+/**
+ * The entry verdict a command reports. Every session the host exposes to this process is
+ * evaluated, whatever provider the caller names, so naming another one cannot hide a stale
+ * session. A reload demand wins; otherwise the requested provider answers; otherwise the first
+ * observed session that is not accepted. No observation at all is `unverified`, never silence.
+ */
+export function verifyObservedEntry(input: { cwd: string; requested?: string; env?: NodeJS.ProcessEnv }, deps: EntryDeps = {}): EntryVerdict {
+    const env = input.env ?? process.env;
+    const verdict = (provider: string): EntryVerdict =>
+        verifyEntry({ cwd: input.cwd, provider, activeSessionId: activeSessionId(provider, env) }, deps);
+    const observed = ENTRY_PROVIDERS.filter((provider) => activeSessionId(provider, env) !== undefined);
+    const requested = input.requested === undefined ? undefined : verdict(input.requested);
+    const verdicts = observed.filter((provider) => provider !== input.requested).map(verdict);
+    return [...(requested ? [requested] : []), ...verdicts].find((each) => each.reloadRequired)
+        ?? requested
+        ?? verdicts.find((each) => !each.accepted)
+        ?? verdicts[0]
+        ?? unverified('unknown', 'active-session-unobservable', 'no agent session is observable here');
 }

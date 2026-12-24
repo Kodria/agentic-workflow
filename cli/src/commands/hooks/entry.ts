@@ -8,6 +8,7 @@ import type { AgentTarget } from '../../providers';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 import { issueEntryReceipt, type EntryDeps, type HostEventOutcome } from '../../core/currentness/entry';
 import { claudeEntryEvent } from './claude';
+import { codexEntryEvent } from './codex';
 import { cursorEntryEvent } from './cursor';
 
 export const MAX_HOST_EVENT_BYTES = 64 * 1024;
@@ -19,9 +20,7 @@ export type EntryRecordResult =
 function adapt(agent: AgentTarget, raw: unknown, env: NodeJS.ProcessEnv): HostEventOutcome {
     if (agent === 'claude-code') return claudeEntryEvent(raw, env);
     if (agent === 'cursor') return cursorEntryEvent(raw, env);
-    if (agent === 'codex') {
-        throw new Error('codex has no verifiable startup hook; its receipt comes from a controlled launcher (thread/started)');
-    }
+    if (agent === 'codex') return codexEntryEvent(raw);
     throw new Error(`entry receipts are not supported for agent: ${agent}`);
 }
 

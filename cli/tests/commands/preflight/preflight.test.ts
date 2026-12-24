@@ -1101,19 +1101,19 @@ describe('entry currentness in preflight and admission (VAL-01)', () => {
         process.env.CLAUDE_CODE_SESSION_ID = sessionId;
     };
 
-    async function admit(): Promise<{ state: string; entry?: string; diagnostics: Array<{ code: string }> }> {
+    async function admit(provider = 'claude-code'): Promise<{ state: string; entry?: string; diagnostics: Array<{ code: string }> }> {
         const program = new Command();
         program.exitOverride();
         const repositoryRoot = path.resolve(__dirname, '../../../..');
         const approved = validatePlanFile('docs/plans/2026-09-14-compact-only-bootstrap-plan.md', repositoryRoot);
         registerPlanCommand(program, {
             validatePlanFile: () => approved,
-            readPreferences: () => ({ defaultAgent: 'claude-code', enabledAgents: ['claude-code'], installMethod: 'symlink', defaultScope: 'local' }),
+            readPreferences: () => ({ defaultAgent: 'claude-code', enabledAgents: ['claude-code', 'codex'], installMethod: 'symlink', defaultScope: 'local' }),
             listRegistries: () => [],
         });
         const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
         try {
-            await program.parseAsync(['node', 'awm', 'plan', 'admit', 'plan.md', '--provider', 'claude-code', '--cwd', f.root, '--execution-mode', 'interactivo', '--json']);
+            await program.parseAsync(['node', 'awm', 'plan', 'admit', 'plan.md', '--provider', provider, '--cwd', f.root, '--execution-mode', 'interactivo', '--json']);
             return JSON.parse(String(write.mock.calls[write.mock.calls.length - 1][0]));
         } finally { write.mockRestore(); }
     }
@@ -1153,8 +1153,27 @@ describe('entry currentness in preflight and admission (VAL-01)', () => {
 
         delete process.env.CLAUDE_CODE_SESSION_ID;
         const outsideAgent = await preflight(f.root);
-        expect(outsideAgent.entry).toBeUndefined();
+        // Absence must never read as acceptance.
+        expect(outsideAgent.entry).toMatchObject({ accepted: false, state: 'unverified', reason: 'active-session-unobservable' });
+        expect(outsideAgent.checks.some((c) => c.id === 'entry')).toBe(false);
         await expect(preflight(f.root, { provider: 'nope' })).rejects.toThrow(/provider/);
         expect(mockRunSensors).not.toHaveBeenCalled();
+    });
+
+    it('direct planning: an observed stale session is evaluated whatever provider was asked for', async () => {
+        startSession('session-a');
+        for (const provider of ['codex', 'cursor', 'opencode'] as const) {
+            expect((await preflight(f.root, { provider })).entry).toMatchObject({ accepted: false, state: 'unverified', provider });
+        }
+        f.edit();
+        for (const provider of ['codex', 'cursor', 'opencode'] as const) {
+            const report = await preflight(f.root, { provider });
+            expect(report.entry).toMatchObject({ accepted: false, reloadRequired: true, provider: 'claude-code' });
+            expect(report.status).toBe('degraded');
+            expect(exitCodeFor(report)).toBe(1);
+        }
+        const blocked = await admit('codex');
+        expect(blocked).toMatchObject({ state: 'blocked', entry: 'reload-required' });
+        expect(blocked.diagnostics.map((d) => d.code)).toContain('ADMISSION_ENTRY_RELOAD_REQUIRED');
     });
 });

@@ -44,12 +44,14 @@ export function registerHooksCommand(program: Command): void {
     // the model context, and the launch acknowledgement belongs to the controller.
     hooks.command('entry-receipt')
         .description('record the startup receipt of a new host session (run by the host hook, not by the agent)')
-        .requiredOption('--agent <agent>', 'host that emitted the event (claude-code|cursor)')
+        .requiredOption('--agent <agent>', 'host that emitted the event (claude-code|codex|cursor)')
         .option('--json', 'emit the outcome as JSON')
         .action(async (options: { agent: string; json?: boolean }) => {
             try {
                 const result = recordHostEntry(options.agent as AgentTarget, await readHostEvent());
                 if (options.json) process.stdout.write(`${JSON.stringify(result)}\n`);
+                // Cursor reads JSON from its hooks; Claude and Codex add any stdout to the context.
+                else if (options.agent === 'cursor') process.stdout.write('{}\n');
                 if (result.status !== 'rejected') return;
                 process.stderr.write(`awm: session receipt rejected: ${result.reason}\n`);
             } catch (error) {
@@ -161,6 +163,9 @@ export function registerHooksCommand(program: Command): void {
                     console.log(`  Run-hook wrapper:   ${symbol(result.checks.runHookWrapper.ok)} ${result.checks.runHookWrapper.detail}`);
                 }
                 console.log(`  Settings entry:     ${symbol(result.checks.settingsEntry.ok)} ${result.checks.settingsEntry.detail}`);
+                if (result.checks.entryCapture) {
+                    console.log(`  Session receipt:    ${symbol(result.checks.entryCapture.ok)} ${result.checks.entryCapture.detail}`);
+                }
                 if (result.trust) {
                     const trustSymbol = result.trust === 'healthy' ? pc.green('✓') : result.trust === 'stale' ? pc.red('✗') : pc.yellow('…');
                     console.log(`  Trust:              ${trustSymbol} ${result.trust}`);

@@ -31,3 +31,6 @@ process.env.AWM_NO_UPDATE_CHECK = '1';
 // hook context. Tests that need one set it themselves.
 delete process.env.CLAUDE_CODE_SESSION_ID;
 delete process.env.CLAUDE_PROJECT_DIR;
+delete process.env.CODEX_THREAD_ID;
+delete process.env.CODEX_HOME;
+delete process.env.CLAUDE_CONFIG_DIR;

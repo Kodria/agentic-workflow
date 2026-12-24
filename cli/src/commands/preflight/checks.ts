@@ -11,7 +11,7 @@ import { resolveProjectContextSchema } from '../../core/registries';
 import { inspectContextKernel } from '../../core/context-kernel/inspect';
 import { verifyMinCliVersions } from '../../core/registries';
 import { checkCurrentness } from '../../core/currentness/check';
-import { activeSessionId, verifyEntry, type EntryVerdict } from '../../core/currentness/entry';
+import { verifyObservedEntry, type EntryVerdict } from '../../core/currentness/entry';
 import { isAgentTarget } from '../../providers';
 import type { CurrentnessReport } from '../../core/currentness/types';
 import { readEffectivePolicy } from '../../core/model-policy/store';
@@ -623,7 +623,7 @@ function checkAuthoritativeCurrentness(report: CurrentnessReport): PreflightChec
         };
 }
 
-export async function preflight(cwd: string = process.cwd(), opts: PreflightOptions = {}): Promise<PreflightReport> {
+export async function preflight(cwd: string = process.cwd(), opts: PreflightOptions = {}): Promise<PreflightReport & { entry: EntryVerdict }> {
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)
         || (opts.verifySensors !== undefined && typeof opts.verifySensors !== 'boolean')
         || (opts.requireCurrent !== undefined && typeof opts.requireCurrent !== 'boolean')) {
@@ -632,8 +632,9 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
     if (opts.provider !== undefined && !isAgentTarget(opts.provider)) {
         throw new Error(`preflight provider is unknown: ${String(opts.provider)}`);
     }
-    const provider = opts.provider ?? (activeSessionId('claude-code') ? 'claude-code' : undefined);
-    const entry = provider === undefined ? undefined : verifyEntry({ cwd, provider, activeSessionId: activeSessionId(provider) });
+    // Always reported, so no consumer can read a missing verdict as acceptance. The check line is
+    // added only when a provider was named or an agent session is observable.
+    const entry = verifyObservedEntry({ cwd, requested: opts.provider });
     const sensorStatus = await computeSensorStatus(cwd);
     const manifestExists = sensorStatus.mode !== 'missing';
     // RF-3.4: advisory inputs/cacheability warning (status.warnings is empty for
@@ -644,7 +645,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
     const checks: PreflightCheck[] = [
         checkContext(cwd),
         ...(contextKernel ? [contextKernel] : []),
-        ...(entry ? [checkEntry(entry)] : []),
+        ...(entry.provider === 'unknown' ? [] : [checkEntry(entry)]),
         checkManifest(sensorStatus),
         // Skipped when there is no manifest: reporting "tools broken" (or nudging toward
         // a baseline that has nothing to snapshot) on a repo that was never set up
@@ -670,7 +671,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
 
     const blockingFailure = (check: PreflightCheck): boolean => !check.ok && check.advisory !== true;
     const invalidContextKernel = contextKernel !== null && blockingFailure(contextKernel);
-    const staleEntry = entry?.reloadRequired === true;
+    const staleEntry = entry.reloadRequired;
     const status = invalidContextKernel || staleEntry ? 'degraded'
         : sensorStatus.mode === 'native-gate' ? 'native_gate'
         : sensorStatus.mode === 'opt-out' ? 'ungated'
@@ -699,7 +700,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
         projectRoot: sensorStatus.projectRoot ?? path.resolve(cwd),
         manifestPath: sensorStatus.manifestPath ?? path.join(path.resolve(cwd), MANIFEST),
         ...(authorityRemedy ? { remedy: authorityRemedy } : {}),
-        ...(entry ? { entry } : {}),
+        entry,
     };
     return currentness ? { status: strictStatus, checks, currentness, ...authority } : { status, checks, ...authority };
 }

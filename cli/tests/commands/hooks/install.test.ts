@@ -395,24 +395,99 @@ describe('entry receipt hook adapters (ENT-02)', () => {
         expect(record('claude-code', f.event('session-c'), { ...f.hookEnv('session-c'), CURSOR_VERSION: '1' }).status).toBe('ignored');
     });
 
-    it('fresh session: Cursor conversation_id and Codex thread identity are contrasted by their adapters', () => {
+    it('fresh session: Cursor conversation_id is contrasted by its adapter', () => {
         const cursorEvent = { hook_event_name: 'sessionStart', conversation_id: 'conv-1', workspace_roots: [f.root] };
         expect(record('cursor', cursorEvent, {}).status).toBe('rejected');
         expect(record('cursor', cursorEvent, { CURSOR_VERSION: '2.0' }).status).toBe('issued');
         expect(verify('conv-1', 'cursor')).toMatchObject({ accepted: true });
         expect(verify('conv-2', 'cursor')).toMatchObject({ accepted: false });
+    });
 
-        const { codexEntryEvent } = require('../../../src/commands/hooks/codex');
-        const { issueEntryReceipt } = require('../../../src/core/currentness/entry');
-        const started = { method: 'thread/started', params: { thread: { id: 'thread-1', cwd: f.root } } };
-        expect(codexEntryEvent(started, 'thread-other').kind).toBe('rejected');
-        const outcome = codexEntryEvent(started, 'thread-1');
-        expect(outcome.kind).toBe('launch');
-        issueEntryReceipt(outcome.launch);
+    it('fresh session: Codex records its SessionStart event under the thread identity shell commands see', () => {
+        const event = (sessionId: string, source = 'startup') => ({ hook_event_name: 'SessionStart', session_id: sessionId, source, cwd: f.root, transcript_path: null });
+        const { activeSessionId } = require('../../../src/core/currentness/entry');
+        expect(activeSessionId('codex', { CODEX_THREAD_ID: 'thread-1' })).toBe('thread-1');
+        expect(activeSessionId('cursor', { CODEX_THREAD_ID: 'thread-1' })).toBeUndefined();
+        expect(record('codex', event('thread-1'), {}).status).toBe('issued');
         expect(verify('thread-1', 'codex')).toMatchObject({ accepted: true });
-        expect(codexEntryEvent({ method: 'thread/resume', params: { threadId: 'thread-1' } }, 'thread-1').kind).toBe('preserved');
-        // A Codex hook alone is not a verifiable channel.
-        expect(() => record('codex', started, {})).toThrow(/launcher/);
+        for (const source of ['resume', 'compact', 'fork']) expect(record('codex', event('thread-2', source), {}).status).toBe('preserved');
+        expect(record('codex', { ...event('thread-3'), hook_event_name: 'SubagentStart' }, {}).status).toBe('rejected');
+    });
+
+    it('fresh session: refuses a receipt for a session that already has model turns, wherever the event points', () => {
+        const turn = { type: 'assistant', message: { role: 'assistant', content: [] } };
+        const notTurns = [{ type: 'user', message: { role: 'user', content: 'mentions "assistant"' } }, { type: 'attachment' }];
+        const receipt = (id: string) => require('../../../src/core/currentness/entry').readEntryReceipt('claude-code', id).state;
+
+        f.claudeTranscript('fresh', notTurns);
+        expect(record('claude-code', f.event('fresh'), f.hookEnv('fresh')).status).toBe('issued');
+
+        // No transcript_path at all: the CLI finds the transcript by session id.
+        f.claudeTranscript('running', [...notTurns, turn]);
+        expect(() => record('claude-code', f.event('running', 'startup'), f.hookEnv('running'))).toThrow(/model turns/);
+        expect(() => record('claude-code', f.event('running', 'clear'), f.hookEnv('running'))).toThrow(/model turns/);
+        expect(receipt('running')).toBe('missing');
+        // Redirecting the config dir does not hide the default location.
+        process.env.CLAUDE_CONFIG_DIR = `${f.base}/empty`;
+        try {
+            expect(() => record('claude-code', f.event('running'), f.hookEnv('running'))).toThrow(/model turns/);
+        } finally { delete process.env.CLAUDE_CONFIG_DIR; }
+        // A supplied path is one more place to look, never a replacement for the lookup.
+        const elsewhere = f.claudeTranscript('pointed', [turn], `${f.base}/elsewhere/pointed.jsonl`);
+        expect(() => record('claude-code', { ...f.event('pointed'), transcript_path: elsewhere }, f.hookEnv('pointed'))).toThrow(/model turns/);
+        expect(() => record('claude-code', { ...f.event('running'), transcript_path: `${f.base}/nowhere/running.jsonl` }, f.hookEnv('running'))).toThrow(/model turns/);
+        expect(record('claude-code', { ...f.event('other'), transcript_path: elsewhere }, f.hookEnv('other')).status).toBe('rejected');
+        // A truncated assistant line still counts.
+        f.claudeTranscript('cut', []);
+        fs.writeFileSync(`${f.home}/.claude/projects/-project/cut.jsonl`, '{"type":"assistant","mess');
+        expect(() => record('claude-code', f.event('cut'), f.hookEnv('cut'))).toThrow(/model turns/);
+
+        // A session that was delivered its instructions keeps that receipt.
+        f.claudeTranscript('fresh', [turn]);
+        expect(record('claude-code', f.event('fresh'), f.hookEnv('fresh')).status).toBe('preserved');
+
+        const codexEvent = (id: string) => ({ hook_event_name: 'SessionStart', session_id: id, source: 'startup', cwd: f.root, transcript_path: null });
+        f.codexRollout('thread-new', [{ type: 'session_meta', payload: {} }, { type: 'response_item', payload: { type: 'message', role: 'user' } }]);
+        expect(record('codex', codexEvent('thread-new'), {}).status).toBe('issued');
+        for (const [id, payload] of [['thread-said', { type: 'message', role: 'assistant' }], ['thread-called', { type: 'function_call' }]] as const) {
+            f.codexRollout(id, [{ type: 'response_item', payload }]);
+            expect(() => record('codex', codexEvent(id), {})).toThrow(/model turns/);
+        }
+    });
+
+    it('fresh session: hooks install, status and remove manage the Codex and Cursor receipt commands', () => {
+        const hooksDir = path.join(f.registry, 'hooks');
+        fs.mkdirSync(hooksDir, { recursive: true });
+        for (const name of ['codex-session-start', 'cursor-session-start', 'cursor-pre-compact', 'cursor-post-tool-use']) {
+            fs.writeFileSync(path.join(hooksDir, name), '#!/bin/sh\n', { mode: 0o755 });
+        }
+        fs.mkdirSync(path.join(f.registry, 'skills', 'using-awm'), { recursive: true });
+        fs.writeFileSync(path.join(f.registry, 'skills', 'using-awm', 'SKILL.md'), '---\nname: using-awm\n---\nbody');
+        const { installHook } = require('../../../src/commands/hooks/install');
+        const { computeHookStatus } = require('../../../src/commands/hooks/status');
+        const { uninstallHook } = require('../../../src/commands/hooks/uninstall');
+        const commands: Record<string, (file: any) => string[]> = {
+            codex: (file) => file.hooks.SessionStart.flatMap((group: any) => group.hooks.map((hook: any) => hook.command)),
+            cursor: (file) => file.hooks.sessionStart.map((hook: any) => hook.command),
+        };
+        for (const agent of ['codex', 'cursor']) {
+            const options = { agent, registryRoot: f.registry, installMethod: 'copy', baselineRegistryVersion: '4.9.0' };
+            const settingsPath = path.join(f.home, `.${agent}`, 'hooks.json');
+            const command = `awm hooks entry-receipt --agent ${agent}`;
+            expect(installHook(options).status).toBe('installed');
+            expect(installHook(options).status).toBe('already-up-to-date');
+            const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+            expect(commands[agent](settings).filter((each) => each === command)).toHaveLength(1);
+            expect(computeHookStatus(agent).checks.entryCapture).toMatchObject({ ok: true });
+
+            fs.writeFileSync(settingsPath, JSON.stringify(settings).replace(command, 'echo gone'));
+            expect(computeHookStatus(agent).checks.entryCapture).toMatchObject({ ok: false });
+            expect(computeHookStatus(agent).overall).toBe('DEGRADED');
+            fs.writeFileSync(settingsPath, JSON.stringify(settings));
+
+            expect(uninstallHook({ agent }).status).toBe('uninstalled');
+            expect(fs.readFileSync(settingsPath, 'utf8')).not.toContain(command);
+        }
     });
 
     it('fresh session: rejects malformed or oversized host events', () => {

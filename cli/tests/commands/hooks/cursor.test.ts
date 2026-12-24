@@ -56,7 +56,10 @@ describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', (
 
     function awmEntries() {
         return {
-            sessionStart: [{ command: path.join(cursorScriptsDir, 'session-start') }],
+            sessionStart: [
+                { command: path.join(cursorScriptsDir, 'session-start') },
+                { command: 'awm hooks entry-receipt --agent cursor' },
+            ],
             preCompact: [{ command: path.join(cursorScriptsDir, 'pre-compact') }],
             postToolUse: [{ command: path.join(cursorScriptsDir, 'post-tool-use') }],
         };
@@ -82,6 +85,7 @@ describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', (
         expect(cfg.hooks.sessionStart).toEqual([
             { command: '/user/custom-start' },
             { command: path.join(cursorScriptsDir, 'session-start') },
+            { command: 'awm hooks entry-receipt --agent cursor' },
         ]);
         expect(cfg.hooks.preCompact).toEqual([{ command: path.join(cursorScriptsDir, 'pre-compact') }]);
         expect(cfg.hooks.postToolUse).toEqual([{ command: path.join(cursorScriptsDir, 'post-tool-use') }]);
@@ -185,6 +189,7 @@ describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', (
         expect(cfg.hooks.sessionStart.map((e: { command: string }) => e.command)).toEqual([
             liveOther,
             path.join(cursorScriptsDir, 'session-start'),
+            'awm hooks entry-receipt --agent cursor',
         ]);
     });
 
@@ -257,7 +262,7 @@ describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', (
         const { installHook } = require('../../../src/commands/hooks/install');
         installHook(installOpts({ disableDeferredReanchor: true }));
         const cfg = JSON.parse(fs.readFileSync(hooksJson, 'utf8'));
-        expect(cfg.hooks.sessionStart).toEqual([{ command: path.join(cursorScriptsDir, 'session-start') }]);
+        expect(cfg.hooks.sessionStart).toEqual(awmEntries().sessionStart);
         expect(cfg.hooks.preCompact).toBeUndefined();
         expect(cfg.hooks.postToolUse).toBeUndefined();
         expect(fs.existsSync(path.join(cursorScriptsDir, 'session-start'))).toBe(true);

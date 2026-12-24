@@ -544,4 +544,85 @@ describe('entry currentness (ENT-02)', () => {
         expect(() => entry().verifyEntry({ cwd: '', provider: 'claude-code' })).toThrow(/cwd/);
         expect(() => entry().issueEntryReceipt({ provider: 'claude-code', sessionId: '', cwd: f.root })).toThrow(/session/);
     });
+
+    const reload = (...changed: string[]) => ({ accepted: false, state: 'reload-required', reloadRequired: true, changed });
+
+    it('fresh session: digests every Context Kernel kernel file', () => {
+        f.write('project/AGENTS.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->\n<!-- awm-context:CTX-A -->\nrules\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n');
+        f.write('project/RULES.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->\nmore\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n');
+        f.write('project/.awm/context/index.json', JSON.stringify({ schema: 1, kernelFiles: ['AGENTS.md', 'RULES.md'], maxFixedBytes: 100000, entries: [{ id: 'CTX-A', tier: 'kernel', path: 'AGENTS.md', anchor: 'awm-context:CTX-A', when: 'always' }] }));
+        start('session-a');
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/RULES.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->\nchanged\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n');
+        expect(verify('session-a')).toMatchObject(reload('RULES.md'));
+    });
+
+    it('fresh session: digests CLAUDE.md imports recursively, cycle-safe and only outside code', () => {
+        f.write('project/CLAUDE.md', 'see @docs/a.md and @~/shared.md, not `@docs/code.md`\n```\n@docs/fenced.md\n```\nby @someone\n');
+        f.write('project/docs/a.md', 'then @b.md\n');
+        f.write('project/docs/b.md', 'back to @a.md\n');
+        f.write('home/shared.md', 'mine\n');
+        start('session-a');
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/docs/code.md', 'quoted, never imported\n');
+        f.write('project/docs/fenced.md', 'quoted, never imported\n');
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/docs/b.md', 'changed\n');
+        expect(verify('session-a')).toMatchObject(reload('import:docs/b.md'));
+        start('session-b');
+        f.write('home/shared.md', 'changed\n');
+        expect(verify('session-b')).toMatchObject(reload('import:~/shared.md'));
+    });
+
+    it('fresh session: follows the imports of a file that is also tracked in its own right', () => {
+        f.write('project/CLAUDE.md', '@CONSTITUTION.md\n');
+        f.write('project/CONSTITUTION.md', '@docs/law.md\n');
+        f.write('project/docs/law.md', 'one\n');
+        start('session-a');
+        f.write('project/docs/law.md', 'two\n');
+        expect(verify('session-a')).toMatchObject(reload('import:docs/law.md'));
+    });
+
+    it('fresh session: digests host rules directories and instructions between the launch directory and the root', () => {
+        f.write('project/.claude/rules/style/a.md', 'one\n');
+        f.write('home/.claude/rules/me.md', 'one\n');
+        f.write('project/pkg/CLAUDE.md', 'one\n');
+        const pkg = `${f.root}/pkg`;
+        entry().issueEntryReceipt({ provider: 'claude-code', sessionId: 'session-a', cwd: pkg });
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/.claude/rules/style/a.md', 'two\n');
+        f.write('project/.claude/rules/new.md', 'added\n');
+        f.write('home/.claude/rules/me.md', 'two\n');
+        f.write('project/pkg/CLAUDE.md', 'two\n');
+        expect(verify('session-a').changed.sort()).toEqual(['.claude/rules/new.md', '.claude/rules/style/a.md', 'pkg/CLAUDE.md', 'user:rules/me.md']);
+    });
+
+    it('fresh session: an instruction source that cannot be enumerated or read safely is never accepted', () => {
+        const unverified = { accepted: false, state: 'unverified', reason: 'current-state-unobservable' };
+        start('session-a');
+        fs.writeFileSync(`${f.base}/outside.md`, 'outside project and home\n');
+        f.write('project/CLAUDE.md', `@${f.base}/outside.md\n`);
+        expect(() => start('session-b')).toThrow(/cannot be observed/);
+        // Whatever was observed to change still demands a reload; it is not downgraded.
+        expect(verify('session-a')).toMatchObject(reload('CLAUDE.md'));
+        fs.rmSync(`${f.root}/CLAUDE.md`);
+        fs.mkdirSync(`${f.root}/.claude/rules`, { recursive: true });
+        f.write('project/.claude/rules/huge.md', 'x'.repeat(4 * 1024 * 1024 + 1));
+        expect(verify('session-a')).toMatchObject(unverified);
+        fs.rmSync(`${f.root}/.claude/rules`, { recursive: true });
+        f.write('project/.awm/context/index.json', '{ not an index');
+        expect(() => start('session-c')).toThrow(/cannot be observed/);
+    });
+
+    it('fresh session: moving to another root does not hide changed versions or launch sources', () => {
+        const elsewhere = () => entry().verifyEntry({ cwd: f.base, provider: 'claude-code', activeSessionId: 'session-a' });
+        start('session-a');
+        expect(elsewhere()).toMatchObject({ accepted: false, state: 'unverified', reason: 'root-mismatch' });
+        expect(entry().verifyEntry({ cwd: f.base, provider: 'claude-code', activeSessionId: 'session-a' }, { cliVersion: () => '999.0.0' }))
+            .toMatchObject(reload('cli'));
+        f.edit();
+        expect(elsewhere()).toMatchObject(reload('AGENTS.md'));
+        f.commitRegistry('two');
+        expect(elsewhere()).toMatchObject(reload('registry:baseline', 'AGENTS.md'));
+    });
 });

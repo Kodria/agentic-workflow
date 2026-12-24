@@ -34,6 +34,13 @@ export function cursorEntryEvent(raw: unknown, env: NodeJS.ProcessEnv): HostEven
     return { kind: 'launch', launch: { provider: 'cursor', sessionId: event.conversation_id, cwd } };
 }
 
+/** Second sessionStart command: records the conversation's startup receipt (ENT-02). */
+export const CURSOR_ENTRY_COMMAND = 'awm hooks entry-receipt --agent cursor';
+
+function isCursorEntryCommand(entry: unknown): boolean {
+    return (entry as { command?: unknown })?.command === CURSOR_ENTRY_COMMAND;
+}
+
 export const CURSOR_HOOKS_REGISTRY_FLOOR = '4.9.0';
 
 export const CURSOR_HOOK_EVENTS = ['sessionStart', 'preCompact', 'postToolUse'] as const;
@@ -234,6 +241,14 @@ export function installCursorHook(options: InstallOptions): InstallResult {
             : [...kept, newEntry];
     }
 
+    const sessionStart = nextHooks.sessionStart as unknown[];
+    const receipts = sessionStart.filter(isCursorEntryCommand).length;
+    if (receipts > 1) throw new Error('multiple AWM sessionStart receipt entries in Cursor hooks.json');
+    if (receipts === 0) {
+        needsWrite = true;
+        nextHooks.sessionStart = [...sessionStart, { command: CURSOR_ENTRY_COMMAND }];
+    }
+
     if (!pruned && !needsWrite) {
         return {
             status: 'already-up-to-date',
@@ -306,6 +321,14 @@ function checkCursorSettingsEntry(settingsPath: string, scriptsDir: string, disa
     return { ok: true, detail: settingsPath };
 }
 
+function checkCursorEntryCapture(settingsPath: string): CheckResult {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+        if (parsed?.hooks?.sessionStart?.some(isCursorEntryCommand)) return { ok: true, detail: settingsPath };
+    } catch { /* missing or invalid hooks.json cannot capture the session start */ }
+    return { ok: false, detail: 'AWM session receipt hook is missing; rerun awm hooks install --agent cursor' };
+}
+
 export function computeCursorHookStatus(agent: 'cursor'): HookStatus {
     const config = getHookConfig(agent);
     if (!config || config.type !== 'cursor-hooks-json') {
@@ -318,7 +341,9 @@ export function computeCursorHookStatus(agent: 'cursor'): HookStatus {
     const bootstrapSkill = checkFile(path.join(config.scriptsDir, 'using-awm.md'));
     const settingsEntry = checkCursorSettingsEntry(config.settingsPath, config.scriptsDir);
 
-    const allOk = sessionStartScript.ok && settingsEntry.ok && bootstrapSkill.ok;
+    const entryCapture = checkCursorEntryCapture(config.settingsPath);
+
+    const allOk = sessionStartScript.ok && settingsEntry.ok && bootstrapSkill.ok && entryCapture.ok;
     const settingsOnlyMissing = !settingsEntry.ok && sessionStartScript.ok;
 
     const trust = settingsEntry.ok
@@ -334,7 +359,7 @@ export function computeCursorHookStatus(agent: 'cursor'): HookStatus {
     return {
         overall,
         trust,
-        checks: { sessionStartScript, settingsEntry, bootstrapSkill },
+        checks: { sessionStartScript, settingsEntry, bootstrapSkill, entryCapture },
     };
 }
 
@@ -358,7 +383,8 @@ export function uninstallCursorHook(agent: 'cursor'): UninstallResult {
     for (const event of CURSOR_HOOK_EVENTS) {
         if (!Array.isArray(hooks[event])) continue;
         const entries = hooks[event] as unknown[];
-        const filtered = entries.filter((entry) => !isAwmCursorEntry(entry, config.scriptsDir, event));
+        const filtered = entries.filter((entry) => !isAwmCursorEntry(entry, config.scriptsDir, event)
+            && !(event === 'sessionStart' && isCursorEntryCommand(entry)));
         if (filtered.length !== entries.length) removed = true;
         if (filtered.length === 0) delete nextHooks[event];
         else nextHooks[event] = filtered;

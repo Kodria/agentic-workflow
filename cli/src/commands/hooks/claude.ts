@@ -71,8 +71,16 @@ export function claudeEntryEvent(raw: unknown, env: NodeJS.ProcessEnv): HostEven
     if (env.CLAUDE_CODE_SESSION_ID !== undefined && env.CLAUDE_CODE_SESSION_ID !== event.session_id) {
         return { kind: 'rejected', reason: 'event session differs from CLAUDE_CODE_SESSION_ID' };
     }
+    const transcript = event.transcript_path;
+    if (transcript !== undefined && (typeof transcript !== 'string' || !path.isAbsolute(transcript)
+        || path.basename(transcript) !== `${event.session_id}.jsonl`)) {
+        return { kind: 'rejected', reason: 'transcript_path does not belong to this session' };
+    }
     if (event.source !== 'startup' && event.source !== 'clear') return { kind: 'preserved', reason: `${event.source} keeps the session identity` };
-    return { kind: 'launch', launch: { provider: 'claude-code', sessionId: event.session_id, cwd: event.cwd } };
+    return {
+        kind: 'launch',
+        launch: { provider: 'claude-code', sessionId: event.session_id, cwd: event.cwd, ...(transcript === undefined ? {} : { transcriptPath: transcript }) },
+    };
 }
 
 function isAwmEntry(entry: any, scriptsDir: string, matcher: string): boolean {
