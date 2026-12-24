@@ -41,7 +41,11 @@ export function parseCursorStop(value: unknown): CursorStop | null {
     };
 }
 
-interface ChildFile { file: string; dev: string; ino: string; content: Buffer; }
+/**
+ * `born` distingue dos archivos que recibieron el mismo inodo: un inodo liberado se
+ * reutiliza enseguida y un hijo nuevo no puede pasar por el alias de uno anterior.
+ */
+interface ChildFile { file: string; dev: string; ino: string; born: string; content: Buffer; }
 
 const inside = (root: string, file: string): string | null => {
     const relative = path.relative(root, file);
@@ -71,7 +75,7 @@ function readStored(file: string): ChildFile {
         return bytes;
     }, MAX_TRANSCRIPT_BYTES);
     if (content === null) throw new Error('child transcript is absent');
-    return { file, dev: stats.dev.toString(), ino: stats.ino.toString(), content };
+    return { file, dev: stats.dev.toString(), ino: stats.ino.toString(), born: stats.birthtimeNs.toString(), content };
 }
 
 /**
@@ -143,7 +147,7 @@ function observation(sessionId: string, dispatchId: string, child: ChildFile, tu
     };
     return {
         provider: 'cursor', sessionId, dispatchId, identity: childIdentity('cursor', sessionId, child.file),
-        physical: `file:${sha256(`${child.dev}:${child.ino}`)}`, source: 'cursor-subagent-stop', returned,
+        physical: `file:${sha256(`${child.dev}:${child.ino}:${child.born}`)}`, source: 'cursor-subagent-stop', returned,
         fingerprint: concluded ? messageDigest(turns.final!) : null,
         conflict: concluded && summary !== null && !sameVerdict(summary, returned.verdict), interrupted: false,
         pending: concluded ? null : pending,
@@ -184,5 +188,6 @@ export function refreshPendingCursor(cwd: string, runId: string, dispatchId: str
         });
         return;
     }
-    settleReturn(cwd, runId, observation(pending.sessionId, dispatchId, child!, readTurns(child!.content), summary));
+    // La identidad ya quedó fijada en el cierre; releer el mismo archivo no la cambia.
+    settleReturn(cwd, runId, { ...observation(pending.sessionId, dispatchId, child!, readTurns(child!.content), summary), physical: record.physical });
 }
