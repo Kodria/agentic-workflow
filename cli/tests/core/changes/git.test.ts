@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { bad, expectLinearScaling, branchOff, makeHiddenSubmodule, cloneRepo, makeRepo, nonRepoDir as plainDir, spyOnGit, withEnv, type TestRepo } from './helpers';
-import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes } from '../../../src/core/changes/git';
+import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes, commonGitDir, currentBranch, listWorktreeRoots } from '../../../src/core/changes/git';
 
 const ANY_DIR = os.tmpdir();
 const NOT_STRINGS = [undefined, null, 7, {}, ['main'], true];
@@ -505,5 +505,31 @@ describe('git functions in a repository', () => {
             expect(isDirtyOutside(repo.root, ['docs/changes'])).toBe(false);
             expect(isDirtyOutside(repo.root, [])).toBe(true);
         });
+    });
+});
+
+describe('worktree identity helpers for audit custody', () => {
+    let repo: TestRepo; let parent: string;
+    beforeEach(() => { repo = makeRepo(); parent = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'awm-linked-'))); });
+    afterEach(() => { fs.rmSync(parent, { recursive: true, force: true }); repo.cleanup(); });
+
+    test('a linked worktree shares the common dir, is listed, and a detached HEAD has no branch', () => {
+        const linked = path.join(parent, 'wt');
+        repo.git('worktree', 'add', '-q', '-b', 'feat/x', linked);
+        fs.mkdirSync(path.join(linked, 'sub'));
+        expect(commonGitDir(repo.root)).toBe(path.join(repo.root, '.git'));
+        expect(commonGitDir(path.join(linked, 'sub'))).toBe(path.join(repo.root, '.git'));
+        expect(listWorktreeRoots(repo.root)?.map((dir) => fs.realpathSync.native(dir)).sort()).toEqual([repo.root, fs.realpathSync.native(linked)].sort());
+        expect(currentBranch(linked)).toBe('feat/x');
+        repo.git('-C', linked, 'checkout', '-q', '--detach');
+        expect(currentBranch(linked)).toBeNull();
+        expect(commonGitDir(parent)).toBeNull();
+        expect(listWorktreeRoots(parent)).toBeNull();
+    });
+
+    test('the audit file is ordinary repository content: it counts as dirty, no directory is excluded', () => {
+        fs.mkdirSync(path.join(repo.root, 'docs', 'awm', 'audit'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, 'docs', 'awm', 'audit', 'x.jsonl'), '{}\n');
+        expect(isDirtyOutside(repo.root, [])).toBe(true);
     });
 });

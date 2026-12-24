@@ -1,0 +1,312 @@
+// cli/src/core/audit/schema.ts
+//
+// Esquema cerrado `awm-audit/v1`. Puro: no toca disco.
+//
+// Default-deny (CTX-CONSTITUTION-009): no existe ningún campo de texto libre. Cada
+// atributo es un ID acotado, un enum, un digest, un entero, una ruta relativa o la
+// estructura de flujo ya validada. Lo no reconocido se rechaza, y el diagnóstico
+// nombra solo campos del esquema: jamás repite el valor ni una clave recibida.
+import crypto from 'crypto';
+import { isSafeRelativePath } from '../changes/text-safety';
+import { FLOW_FACTS, FLOW_KINDS, FLOW_REPEATS, isFlowFact, isFlowId, isFlowStepId } from '../process/flow-index';
+
+export const AUDIT_SCHEMA = 'awm-audit/v1';
+export const CYCLE_PROTOCOL = 'awm-cycle/v1';
+export const AUDIT_DIR = 'docs/awm/audit';
+export const MAX_EVENT_BYTES = 64 * 1024;
+export const MAX_FLOW_BYTES = 1024 * 1024;
+export const MAX_AUDIT_BYTES = 16 * 1024 * 1024;
+export const MAX_EVENTS = 10000;
+const MAX_LIST = 64;
+
+export type AuditErrorCode =
+    | 'invalid-event' | 'invalid-run' | 'run-not-found' | 'not-repository' | 'foreign-repository' | 'wrong-root'
+    | 'stale-generation' | 'transfer-pending' | 'already-bound' | 'invalid-destination' | 'destination-occupied'
+    | 'destination-divergent' | 'log-divergent' | 'log-missing' | 'event-conflict' | 'limit-exceeded' | 'unsafe-path'
+    | 'invalid-state' | 'busy' | 'session-collision' | 'invalid-session' | 'closed' | 'io';
+
+/** Mensajes siempre estáticos o derivados del esquema: nunca llevan rutas ni valores recibidos. */
+export class AuditError extends Error {
+    constructor(readonly code: AuditErrorCode, message: string) {
+        super(message);
+        this.name = 'AuditError';
+    }
+}
+
+export const AUDIT_ORIGINS = ['cli', 'provider', 'agent'] as const;
+export type AuditOrigin = typeof AUDIT_ORIGINS[number];
+export const SESSION_PROVIDERS = ['claude-code', 'codex', 'cursor'] as const;
+export type SessionProvider = typeof SESSION_PROVIDERS[number];
+
+export interface AuditIds { slice: string | null; dispatch: string | null; session: string | null; }
+
+/** Lo que aporta quien observa; el origen, la secuencia, la hora y la rama los pone el escritor. */
+export interface AuditEventInput {
+    type: string;
+    producer?: string;
+    operationId: string;
+    ordinal?: number;
+    phase?: string | null;
+    step?: string | null;
+    candidate?: string | null;
+    ids?: Partial<AuditIds>;
+    data: Record<string, unknown>;
+}
+
+export interface AuditEvent {
+    schema: typeof AUDIT_SCHEMA;
+    runId: string;
+    /** Rama efectiva saneada en ese instante; null con `commit` si HEAD está separado. */
+    branch: string | null;
+    commit: string | null;
+    seq: number;
+    eventId: string;
+    ts: string;
+    origin: AuditOrigin;
+    producer: string;
+    operationId: string;
+    ordinal: number;
+    type: AuditEventType;
+    phase: string | null;
+    step: string | null;
+    candidate: string | null;
+    ids: AuditIds;
+    data: Record<string, unknown>;
+}
+
+const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const SAFE_ID = /^[A-Za-z0-9._:-]{1,96}$/;
+const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._@:#+/ -]{0,255}$/;
+const SAFE_BRANCH = /^[\p{L}\p{N}._/@+#=,-]{1,255}$/u;
+/** Git no admite `:` en un nombre de rama: la referencia opaca no puede chocar con una real. */
+const REDACTED_BRANCH = /^redacted:[0-9a-f]{16}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const EVENT_ID = /^[0-9a-f]{32}$/;
+const SECRET_PREFIX = /(?:^|[^A-Za-z0-9])(?:sk-|sk_live_|rk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-)|AKIA[0-9A-Z]{12}|ASIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20}|eyJ[A-Za-z0-9_-]{8}/;
+
+/** Forma de credencial: prefijo conocido, o un tramo largo que mezcla letras y dígitos sin ser hexadecimal. */
+export function looksSecret(value: string): boolean {
+    return SECRET_PREFIX.test(value) || value.split(/[^A-Za-z0-9]+/).some((part) =>
+        part.length >= 24 && /[0-9]/.test(part) && /[A-Za-z]/.test(part) && !/^[0-9a-f]+$/.test(part));
+}
+
+export const isRunId = (value: unknown): value is string => typeof value === 'string' && RUN_ID.test(value);
+export const isSafeId = (value: unknown): value is string => typeof value === 'string' && SAFE_ID.test(value) && !looksSecret(value);
+const isLabel = (value: unknown): value is string =>
+    typeof value === 'string' && SAFE_LABEL.test(value) && !/^[A-Za-z]:/.test(value) && !value.includes('..') && !looksSecret(value);
+const isRepoPath = (value: unknown): value is string =>
+    isSafeRelativePath(value) && value.length <= 256 && /^[A-Za-z0-9._@+/-]+$/.test(value) && !looksSecret(value);
+const isDigest = (value: unknown): value is string =>
+    typeof value === 'string' && (value.startsWith('sha256:') ? HEX64.test(value.slice(7)) : COMMIT.test(value));
+
+export function auditRelativePath(runId: string): string {
+    if (!isRunId(runId)) throw new AuditError('invalid-run', 'runId must be a lowercase UUID v4');
+    return `${AUDIT_DIR}/${runId}.jsonl`;
+}
+
+/** Referencia opaca para identificadores del proveedor que no deben persistirse tal cual. */
+export function opaqueRef(value: string): string {
+    return `sha256:${sha256(value)}`;
+}
+
+export function sha256(value: string | Buffer): string {
+    return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+/** Una rama con caracteres no admitidos o forma de credencial se persiste como referencia opaca. */
+export function sanitizeBranch(branch: string | null): string | null {
+    if (branch === null || REDACTED_BRANCH.test(branch)) return branch;
+    return SAFE_BRANCH.test(branch) && !looksSecret(branch) ? branch : `redacted:${sha256(branch).slice(0, 16)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Validadores: devuelven el valor normalizado o `undefined` (rechazo).
+
+type Check = (value: unknown) => unknown;
+interface Field { check: Check; required: boolean; }
+type Shape = Record<string, Field>;
+
+const when = (predicate: (value: unknown) => boolean): Check => (value) => (predicate(value) ? value : undefined);
+const id = when(isSafeId);
+const oneOf = (...values: string[]): Check => when((value) => values.includes(value as string));
+const int = (min: number, max: number): Check => when((value) => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max);
+const count = int(0, Number.MAX_SAFE_INTEGER);
+const amount = when((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e12);
+const bool = when((value) => typeof value === 'boolean');
+const digest = when(isDigest);
+const commit = when((value) => typeof value === 'string' && COMMIT.test(value));
+const hex64 = when((value) => typeof value === 'string' && HEX64.test(value));
+const slug = when((value) => isFlowStepId(value) && !looksSecret(value));
+const flowName = when((value) => isFlowId(value) && !looksSecret(value));
+const label = when(isLabel);
+const repoPath = when(isRepoPath);
+const branchName = when((value) => typeof value === 'string' && sanitizeBranch(value) === value);
+const list = (item: Check, max = MAX_LIST): Check => (value) => {
+    if (!Array.isArray(value) || value.length > max) return undefined;
+    const items = value.map(item);
+    return items.every((entry) => entry !== undefined) ? items : undefined;
+};
+const req = (check: Check): Field => ({ check, required: true });
+/** Dato que puede desconocerse: la ausencia queda explícita como `null`. */
+const opt = (check: Check): Field => ({ check, required: false });
+
+const isPlain = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** Valida contra `shape` en el orden del esquema; lanza nombrando solo claves del esquema. */
+function record(value: unknown, shape: Shape, at: string): Record<string, unknown> {
+    if (!isPlain(value)) throw new AuditError('invalid-event', `${at} must be an object`);
+    if (Object.keys(value).some((key) => !Object.prototype.hasOwnProperty.call(shape, key))) {
+        throw new AuditError('invalid-event', `${at} has an attribute outside the closed schema`);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, field] of Object.entries(shape)) {
+        const raw = Object.prototype.hasOwnProperty.call(value, key) ? value[key] : undefined;
+        if (raw === undefined || raw === null) {
+            if (field.required) throw new AuditError('invalid-event', `${at}.${key} is required`);
+            out[key] = null;
+            continue;
+        }
+        const parsed = field.check(raw);
+        if (parsed === undefined) throw new AuditError('invalid-event', `${at}.${key} is not an accepted value`);
+        out[key] = parsed;
+    }
+    return out;
+}
+
+const nested = (shape: Shape): Check => (value) => {
+    try { return record(value, shape, 'data'); } catch { return undefined; }
+};
+
+function condition(value: unknown, depth: number): unknown {
+    if (isFlowFact(value)) return value;
+    if (!isPlain(value) || depth >= 8) return undefined;
+    const keys = Object.keys(value);
+    if (keys.length !== 1) return undefined;
+    if (keys[0] === 'not') {
+        const operand = condition(value.not, depth + 1);
+        return operand === undefined ? undefined : { not: operand };
+    }
+    if (keys[0] !== 'all' && keys[0] !== 'any') return undefined;
+    const operands = list((item) => condition(item, depth + 1), 32)(value[keys[0]]);
+    return operands === undefined ? undefined : { [keys[0]]: operands };
+}
+
+const flowStep = nested({
+    id: req(slug), phase: req(slug), after: req(list(slug, 256)), alternatives: req(list(slug, 256)),
+    repeat: req(oneOf(...FLOW_REPEATS)), when: req((value) => condition(value, 0)), kind: req(oneOf(...FLOW_KINDS)),
+});
+const flowHeader = nested({
+    schema: req(oneOf('awm-flow-snapshot/v1')), flowId: req(flowName), state: req(oneOf('selected', 'unknown')),
+    reason: opt(oneOf('source-unavailable', 'flow-not-found', 'invalid-flow', 'duplicate-flow')),
+    revision: opt(int(1, Number.MAX_SAFE_INTEGER)), digest: opt(hex64), source: opt(label),
+    exceptions: req(list(nested({
+        flowId: req(flowName), revision: req(int(1, Number.MAX_SAFE_INTEGER)), stepId: req(slug), reason: req(slug), source: req(label),
+    }), 256)),
+    decisions: req(list(nested({ fact: req(oneOf(...FLOW_FACTS.filter((fact) => fact !== 'always'))), value: req(bool), origin: req(oneOf(...AUDIT_ORIGINS)) }), 256)),
+    // Los diagnósticos del índice son prosa y pueden citar rutas: no se persisten.
+    diagnostics: req(list(() => undefined, 0)),
+});
+
+const severity = oneOf('blocker', 'important', 'minor', 'info');
+
+const SHAPES = {
+    'run.open': {
+        part: req(int(0, 63)), parts: req(int(1, 64)), steps: req(list(flowStep, 256)), flow: opt(flowHeader),
+        protocol: opt(oneOf(CYCLE_PROTOCOL)), cliVersion: opt(id), indexDigest: opt(hex64), base: opt(commit),
+    },
+    'run.resume': { generation: req(count) },
+    'run.close': { decision: req(id) },
+    'custody.transfer': { fromBranch: opt(branchName), toBranch: opt(branchName), fromCommit: req(commit), toCommit: req(commit), generation: req(count) },
+    route: { fact: req(oneOf(...FLOW_FACTS.filter((fact) => fact !== 'always'))), value: req(bool) },
+    'plan.bound': { planRef: req(repoPath), planDigest: opt(digest) },
+    'check.request': { checkId: req(id), command: opt(id), params: opt(list(id)), guarantee: opt(id), scope: opt(id), producer: opt(id), attempt: opt(int(1, 1000)) },
+    'check.result': {
+        checkId: req(id), result: req(oneOf('pass', 'fail', 'error', 'skipped', 'interrupted', 'unknown')), exitCode: opt(int(-(2 ** 31), 2 ** 32)),
+        signal: opt(id), durationMs: opt(count), reason: opt(id), receiptRef: opt(id), attempt: opt(int(1, 1000)),
+    },
+    'review.start': { reviewId: req(id), role: req(id), lens: opt(id), round: req(int(0, 1000)), candidateDigest: opt(digest) },
+    'review.end': { reviewId: req(id), outcome: req(oneOf('clean', 'changes-requested', 'interrupted', 'no-response', 'unknown')) },
+    finding: { reviewId: req(id), findingId: req(id), severity: req(severity), defectClass: opt(id), evidenceRef: opt(repoPath) },
+    resolution: { findingId: req(id), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(id) },
+    context: { sourceIds: opt(list(id)), retrievedIds: opt(list(id)), bytes: opt(count), expansions: opt(count), policy: opt(id), model: opt(id) },
+    usage: {
+        calls: opt(count), inputTokens: opt(count), outputTokens: opt(count), cacheReadTokens: opt(count), cacheWriteTokens: opt(count),
+        currency: opt(id), cost: opt(amount), durationMs: opt(count), source: req(id), level: opt(id),
+    },
+    'qa.approved': { identity: req(digest), result: req(oneOf('certified', 'limited', 'rejected')) },
+    'phase.end': { outcome: req(oneOf('completed', 'skipped', 'failed', 'interrupted', 'unknown')), reason: opt(id) },
+} satisfies Record<string, Shape>;
+
+export type AuditEventType = keyof typeof SHAPES;
+
+/** Tipos que un declarante externo puede emitir: nunca custodia, apertura, cierre ni aprobación. */
+export const OBSERVABLE_TYPES: readonly AuditEventType[] = [
+    'route', 'plan.bound', 'check.request', 'check.result', 'review.start', 'review.end', 'finding', 'resolution', 'context', 'usage', 'phase.end',
+];
+
+const isType = (value: unknown): value is AuditEventType => typeof value === 'string' && Object.prototype.hasOwnProperty.call(SHAPES, value);
+
+const INPUT_SHAPE: Shape = {
+    type: req(when(isType)), producer: req(id), operationId: req(id), ordinal: opt(int(0, 1000000)),
+    phase: opt(slug), step: opt(slug), candidate: opt(digest),
+    ids: opt(nested({ slice: opt(id), dispatch: opt(id), session: opt(digest) })),
+    data: req(when(isPlain)),
+};
+
+export function eventIdFor(runId: string, producer: string, operationId: string, type: string, ordinal: number): string {
+    return sha256([runId, producer, operationId, type, String(ordinal)].join('\0')).slice(0, 32);
+}
+
+export interface EventEnvironment { seq: number; ts: string; branch: string | null; commit: string | null; }
+
+/** Construye el evento canónico desde una entrada no confiable. */
+export function buildEvent(runId: string, origin: AuditOrigin, input: unknown, env: EventEnvironment): AuditEvent {
+    const parsed = record(input, INPUT_SHAPE, 'event');
+    const type = parsed.type as AuditEventType;
+    const producer = parsed.producer as string;
+    const operationId = parsed.operationId as string;
+    const ordinal = (parsed.ordinal as number | null) ?? 0;
+    return {
+        schema: AUDIT_SCHEMA, runId, branch: env.branch, commit: env.commit, seq: env.seq,
+        eventId: eventIdFor(runId, producer, operationId, type, ordinal), ts: env.ts, origin, producer, operationId, ordinal, type,
+        phase: parsed.phase as string | null, step: parsed.step as string | null, candidate: parsed.candidate as string | null,
+        ids: (parsed.ids as AuditIds | null) ?? { slice: null, dispatch: null, session: null },
+        data: record(parsed.data, SHAPES[type], 'data'),
+    };
+}
+
+/** Línea JSONL del evento, con su salto; aplica el límite por evento. */
+export function serializeEvent(event: AuditEvent): string {
+    const line = `${JSON.stringify(event)}\n`;
+    if (Buffer.byteLength(line, 'utf8') > MAX_EVENT_BYTES) throw new AuditError('limit-exceeded', 'event exceeds 64 KiB');
+    return line;
+}
+
+/** Huella del contenido observado: hora, secuencia y rama son del instante de captura y no cuentan. */
+export function contentDigest(event: AuditEvent): string {
+    const { origin, type, phase, step, candidate, ids, data } = event;
+    return sha256(JSON.stringify({ origin, type, phase, step, candidate, ids, data }));
+}
+
+const EVENT_KEYS = ['schema', 'runId', 'branch', 'commit', 'seq', 'eventId', 'ts', 'origin', 'producer', 'operationId', 'ordinal', 'type', 'phase', 'step', 'candidate', 'ids', 'data'];
+
+/** Revalida una línea persistida completa; `undefined` si no es exactamente un evento v1. */
+export function parseAuditEvent(raw: unknown): AuditEvent | undefined {
+    if (!isPlain(raw) || Object.keys(raw).length !== EVENT_KEYS.length || !EVENT_KEYS.every((key) => Object.prototype.hasOwnProperty.call(raw, key))) return undefined;
+    const { schema, runId, branch, commit: at, seq, eventId, ts, origin } = raw;
+    if (schema !== AUDIT_SCHEMA || !isRunId(runId) || !Number.isSafeInteger(seq) || (seq as number) < 1
+        || typeof eventId !== 'string' || !EVENT_ID.test(eventId) || !(AUDIT_ORIGINS as readonly unknown[]).includes(origin)
+        || typeof ts !== 'string' || Number.isNaN(Date.parse(ts)) || new Date(ts).toISOString() !== ts
+        || (branch !== null && (typeof branch !== 'string' || sanitizeBranch(branch) !== branch))
+        || (at !== null && (typeof at !== 'string' || !COMMIT.test(at)))) return undefined;
+    try {
+        const { type, producer, operationId, ordinal, phase, step, candidate, ids, data } = raw;
+        const event = buildEvent(runId, origin as AuditOrigin, { type, producer, operationId, ordinal, phase, step, candidate, ids, data },
+            { seq: seq as number, ts, branch: branch as string | null, commit: at as string | null });
+        return event.eventId === eventId ? event : undefined;
+    } catch {
+        return undefined;
+    }
+}

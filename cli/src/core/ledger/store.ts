@@ -80,6 +80,30 @@ function destinationExists(destination: string): boolean {
     }
 }
 
+/**
+ * Append confinado al ledger del proyecto: `.awm` y `.awm/ledger` deben resolver
+ * dentro del proyecto, la hoja no puede ser un enlace y una línea cortada no se
+ * pega a la nueva (los lectores ya descartan la línea ilegible).
+ */
+function appendLedgerLine(cwd: string, file: string, line: string): void {
+    const projectRoot = fs.realpathSync(cwd);
+    const awm = path.join(cwd, '.awm');
+    if (sourceExists(awm) && !isWithin(projectRoot, fs.realpathSync(awm))) throw new Error('unsafe ledger directory: .awm escapes its root');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    assertSafeDirectory(path.dirname(file), projectRoot, 'root');
+    if (sourceExists(file)) assertSafeLedgerSource(file, fs.realpathSync(path.dirname(file)));
+    const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o644);
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) throw new Error('unsafe ledger source');
+        const last = Buffer.alloc(1);
+        const cut = stat.size > 0 && fs.readSync(fd, last, 0, 1, stat.size - 1) === 1 && last[0] !== 0x0a;
+        fs.writeSync(fd, `${cut ? '\n' : ''}${line}`);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
 export function detectBranch(cwd: string): string {
     try {
         const b = execSync('git rev-parse --abbrev-ref HEAD', {
@@ -99,9 +123,7 @@ export function addEntry(cwd: string, entry: LedgerEntry): void {
     const withId: LedgerEntry = entry.id ? entry : { ...entry, id: generateLedgerEntryId() };
     const parsed = parseLedgerEntry(withId, 'ledger entry');
     if (!parsed.ok) throw new Error(`invalid ledger entry: ${parsed.reason}`);
-    const p = ledgerPath(cwd, withId.branch);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, JSON.stringify(parsed.entry) + '\n', 'utf-8');
+    appendLedgerLine(cwd, ledgerPath(cwd, withId.branch), JSON.stringify(parsed.entry) + '\n');
 }
 
 /**
@@ -154,9 +176,7 @@ export function listDeferredOpen(cwd: string, branch: string): LedgerEntry[] {
 function appendResolveRecord(cwd: string, branch: string, record: LedgerResolveRecord): void {
     const parsed = parseLedgerResolveRecord(record);
     if (!parsed.ok) throw new Error(`invalid ledger resolve record: ${parsed.reason}`);
-    const p = ledgerPath(cwd, branch);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, JSON.stringify(parsed.record) + '\n', 'utf-8');
+    appendLedgerLine(cwd, ledgerPath(cwd, branch), JSON.stringify(parsed.record) + '\n');
 }
 
 export function resolveById(cwd: string, branch: string, id: string, how: ResolvedHow, at: string = new Date().toISOString()): LedgerEntry {

@@ -3,6 +3,8 @@ import os from 'os';
 import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
 import { emptyGitConfig, makeHiddenSubmodule } from './helpers';
+import { appendRunEvents, appendSessionEvents, bindRun, bindSession, openRun, readRun, resolveSession, resumeRun, observeEvent } from '../../../src/core/audit/binding';
+import { auditFile, auditLines, check, commonCycleDir, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } from '../../../src/core/changes/worktree';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'];
@@ -192,5 +194,138 @@ describe('worktree state', () => {
     test('the reasons are the stable user-facing strings', () => {
         expect(REASON_NOT_REPO).toBe('not inside a git repository with a commit');
         expect(REASON_GIT_FAILED).toBe('git command failed or timed out');
+    });
+});
+
+describe('execution audit — custody between roots (VAL-09)', () => {
+    let repo: AuditRepo;
+    beforeEach(() => { repo = makeAuditRepo(); });
+    afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+
+    const owner = (runId: string): { state: string; generation: number } =>
+        JSON.parse(fs.readFileSync(path.join(commonCycleDir(repo.root, runId), 'owner.json'), 'utf8'));
+
+    test('clean checkout: open in the main checkout, bind, resume and observe in the worktree leave one history there', () => {
+        const opened = openRun(repo.root, openOptions());
+        observeEvent(repo.root, opened.runId, check('before'));
+        const destination = repo.worktree('feat/x');
+        bindRun(repo.root, opened.runId, destination);
+        const resumed = resumeRun(destination, opened.runId);
+        observeEvent(destination, opened.runId, check('after'));
+
+        const events = auditLines(destination, opened.runId);
+        expect(resumed.runId).toBe(opened.runId);
+        expect(resumed.generation).toBe(2);
+        expect(fs.existsSync(auditFile(repo.root, opened.runId))).toBe(false);
+        expect(events.map((e) => e.type)).toEqual(['run.open', 'check.result', 'custody.transfer', 'run.resume', 'check.result']);
+        expect(events.map((e) => e.branch)).toEqual(['main', 'main', 'feat/x', 'feat/x', 'feat/x']);
+        expect(events[2].data).toMatchObject({ fromBranch: 'main', toBranch: 'feat/x', generation: 2 });
+        expect(new Set(events.map((e) => e.eventId)).size).toBe(events.length);
+        expect(events.every((e) => Object.hasOwn(e, 'branch'))).toBe(true);
+        expect(fs.existsSync(path.join(commonCycleDir(repo.root, opened.runId), 'queue.jsonl'))).toBe(false);
+    });
+
+    test('clean checkout: a detached destination records a null branch and its commit', () => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/detached');
+        repo.git('-C', destination, 'checkout', '-q', '--detach');
+        bindRun(repo.root, run.runId, destination);
+        const last = auditLines(destination, run.runId).at(-1)!;
+        expect(last.branch).toBeNull();
+        expect(last.commit).toBe(repo.git('rev-parse', 'HEAD'));
+    });
+
+    test.each([
+        ['before materializing the prefix', 'linkSync', 1],
+        ['after materializing and before confirming custody', 'renameSync', 2],
+    ] as const)('a cut %s is resumed from the destination without duplicating events', (_name, method, call) => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/cut');
+        const real = fs[method] as (from: string, to: string) => void;
+        let seen = 0;
+        const spy = jest.spyOn(fs, method).mockImplementation((from, to) => {
+            const isTarget = method === 'linkSync' ? String(to).endsWith('.jsonl') : String(to).endsWith('owner.json');
+            if (isTarget && ++seen === call) throw Object.assign(new Error('cut'), { code: 'EIO' });
+            real(from as string, to as string);
+        });
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow();
+        spy.mockRestore();
+        expect(owner(run.runId).state).toBe('moving');
+        expect(() => resumeRun(repo.root, run.runId)).toThrow(/transfer/);
+        expect(() => observeEvent(repo.root, run.runId, check('x'))).toThrow(/transfer/);
+
+        expect(resumeRun(destination, run.runId).runId).toBe(run.runId);
+        expect(owner(run.runId)).toMatchObject({ state: 'bound', generation: 2 });
+        const events = auditLines(destination, run.runId);
+        expect(events.map((e) => e.type)).toEqual(['run.open', 'custody.transfer', 'run.resume']);
+        expect(new Set(events.map((e) => e.eventId)).size).toBe(events.length);
+    });
+
+    test('a destination prefix that diverges from the interrupted transfer is preserved and refused', () => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/diverge');
+        jest.spyOn(fs, 'linkSync').mockImplementationOnce(() => { throw Object.assign(new Error('cut'), { code: 'EIO' }); });
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow();
+        fs.writeFileSync(auditFile(destination, run.runId), 'foreign content\n');
+        expect(() => resumeRun(destination, run.runId)).toThrow(/diverg/);
+        expect(fs.readFileSync(auditFile(destination, run.runId), 'utf8')).toBe('foreign content\n');
+    });
+
+    test('repeating bind is idempotent; a second destination, the old checkout and a foreign root are refused', () => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/one');
+        const other = repo.worktree('feat/two');
+        bindRun(repo.root, run.runId, destination);
+        const before = fs.readFileSync(auditFile(destination, run.runId), 'utf8');
+        bindRun(repo.root, run.runId, destination);
+        expect(fs.readFileSync(auditFile(destination, run.runId), 'utf8')).toBe(before);
+        expect(() => bindRun(repo.root, run.runId, other)).toThrow(/already bound/);
+        expect(() => observeEvent(repo.root, run.runId, check('old'))).toThrow(/bound root/);
+        expect(() => observeEvent(other, run.runId, check('foreign'))).toThrow(/bound root/);
+        expect(() => resumeRun(repo.root, run.runId)).toThrow(/bound root/);
+        expect(() => appendRunEvents(destination, run.runId, 'cli', [check('stale')], { generation: 1 })).toThrow(/generation/);
+        const second = openRun(repo.root, openOptions());
+        expect(() => bindRun(repo.root, second.runId, destination)).toThrow(/another run/);
+        expect(fs.readFileSync(auditFile(destination, run.runId), 'utf8')).toBe(before);
+    });
+
+    test('an independent clone and a copied repository are not authorized to write', () => {
+        const run = openRun(repo.root, openOptions());
+        bindRun(repo.root, run.runId, repo.root);
+        const parent = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'awm-copy-')));
+        try {
+            const clone = path.join(parent, 'clone'); const copy = path.join(parent, 'copy');
+            repo.git('clone', '-q', repo.root, clone);
+            fs.cpSync(repo.root, copy, { recursive: true });
+            expect(() => observeEvent(clone, run.runId, check('clone'))).toThrow(/not found/);
+            expect(() => resumeRun(clone, run.runId)).toThrow(/not found/);
+            expect(() => observeEvent(copy, run.runId, check('copy'))).toThrow(/different repository/);
+            expect(() => bindRun(repo.root, run.runId, clone)).toThrow();
+        } finally { fs.rmSync(parent, { recursive: true, force: true }); }
+    });
+
+    test('a session resolves from the original checkout only to the bound destination', () => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/hook');
+        bindSession(repo.root, run.runId, 'claude-code', 'session-a');
+        expect(resolveSession(repo.root, 'claude-code', 'session-a')).toMatchObject({ ok: false, reason: 'not-bound' });
+        bindRun(repo.root, run.runId, destination);
+        expect(resolveSession(repo.root, 'claude-code', 'session-a')).toMatchObject({ ok: true, runId: run.runId, generation: 2, root: destination });
+        expect(resolveSession(repo.root, 'claude-code', 'session-b')).toMatchObject({ ok: false, reason: 'no-binding' });
+        expect(resolveSession(repo.root, 'cursor', 'session-a')).toMatchObject({ ok: false, reason: 'no-binding' });
+        appendSessionEvents(repo.root, 'claude-code', 'session-a', 'provider', [{ ...check('hook'), producer: 'hook' }]);
+        expect(auditLines(destination, run.runId).at(-1)).toMatchObject({ origin: 'provider', producer: 'hook' });
+        expect(fs.existsSync(auditFile(repo.root, run.runId))).toBe(false);
+        expect(() => resumeRun(repo.root, run.runId)).toThrow(/bound root/);
+
+        const second = openRun(repo.root, openOptions());
+        expect(() => bindSession(repo.root, second.runId, 'claude-code', 'session-a')).toThrow(/another run/);
+
+        const sessions = path.join(repo.root, '.git', 'awm', 'cycles', 'sessions');
+        const pointer = path.join(sessions, fs.readdirSync(sessions)[0]);
+        fs.writeFileSync(pointer, fs.readFileSync(pointer, 'utf8').replace('"generation":2', '"generation":1'));
+        expect(resolveSession(repo.root, 'claude-code', 'session-a')).toMatchObject({ ok: false, reason: 'stale-generation' });
+        expect(() => appendSessionEvents(repo.root, 'claude-code', 'session-a', 'provider', [check('late')])).toThrow(/stale-generation/);
+        expect(readRun(destination, run.runId).state).toBe('bound');
     });
 });

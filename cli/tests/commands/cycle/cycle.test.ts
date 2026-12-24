@@ -1,0 +1,102 @@
+import fs from 'fs';
+import { Readable } from 'stream';
+import { Command } from 'commander';
+import { registerCycleCommand } from '../../../src/commands/cycle';
+import { program as realProgram } from '../../../src/index';
+import { resolveSession } from '../../../src/core/audit/binding';
+import { auditFile, auditLines, check, makeAuditRepo, type AuditRepo } from '../../helpers/audit-fixture';
+
+let repo: AuditRepo;
+let out: string[]; let err: string[];
+let savedSession: string | undefined;
+
+beforeEach(() => {
+    savedSession = process.env.CLAUDE_CODE_SESSION_ID;
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+    repo = makeAuditRepo();
+    out = []; err = [];
+    jest.spyOn(process.stdout, 'write').mockImplementation((chunk) => { out.push(String(chunk)); return true; });
+    jest.spyOn(process.stderr, 'write').mockImplementation((chunk) => { err.push(String(chunk)); return true; });
+});
+afterEach(() => {
+    jest.restoreAllMocks();
+    process.exitCode = 0;
+    if (savedSession === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = savedSession;
+    repo.cleanup();
+});
+
+async function cycle(cwd: string, args: string[], stdin = ''): Promise<{ out: string; err: string; code: number }> {
+    out.length = 0; err.length = 0; process.exitCode = 0;
+    const spy = jest.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const program = new Command().exitOverride();
+    registerCycleCommand(program, () => Readable.from([Buffer.from(stdin)]));
+    try {
+        await program.parseAsync(['node', 'awm', 'cycle', ...args]);
+    } finally { spy.mockRestore(); }
+    return { out: out.join(''), err: err.join(''), code: Number(process.exitCode ?? 0) };
+}
+
+test('open, bind, resume and observe drive one run end to end', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'session-cli';
+    const opened = await cycle(repo.root, ['open', '--flow', 'development-process']);
+    expect(opened.code).toBe(0);
+    const { runId, state, flow } = JSON.parse(opened.out);
+    // No registry is installed in the isolated HOME: the variant is unknown, never invented.
+    expect({ state, flow: flow.state }).toEqual({ state: 'pending', flow: 'unknown' });
+
+    const destination = repo.worktree('feat/cli');
+    const bound = await cycle(repo.root, ['bind', '--run', runId, '--worktree', destination]);
+    expect(JSON.parse(bound.out)).toMatchObject({ runId, generation: 2, state: 'bound' });
+    expect(resolveSession(repo.root, 'claude-code', 'session-cli')).toMatchObject({ ok: true, runId, root: destination });
+    expect((await cycle(destination, ['resume', '--run', runId])).code).toBe(0);
+    const observed = await cycle(destination, ['observe', '--run', runId], JSON.stringify(check('cli-op')));
+    expect(JSON.parse(observed.out)).toMatchObject({ duplicate: false, eventId: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(auditLines(destination, runId).at(-1)).toMatchObject({ origin: 'agent', producer: 'agent', type: 'check.result' });
+});
+
+test.each([
+    ['another flag as a value', ['open', '--flow', '--run']],
+    ['a path as run id', ['resume', '--run', '../../../etc']],
+    ['a traversal run id', ['observe', '--run', '..']],
+])('rejects %s with a static diagnostic and a non-zero exit', async (_name, args) => {
+    const result = await cycle(repo.root, args, '{}');
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/^awm cycle \w+: /);
+    expect(result.err).not.toContain(repo.root);
+    expect(result.err).not.toContain('etc');
+});
+
+test('observe bounds stdin and never echoes it; custody and approval types cannot be declared', async () => {
+    const { runId } = JSON.parse((await cycle(repo.root, ['open', '--flow', 'development-process'])).out);
+    await cycle(repo.root, ['bind', '--run', runId, '--worktree', repo.root]);
+    const before = fs.readFileSync(auditFile(repo.root, runId), 'utf8');
+    const rejected = [
+        'x'.repeat(70 * 1024),
+        '{"type":"check.result","operationId":"SECRET-PAYLOAD',
+        '{"type":"check.result","type":"check.result","operationId":"a","data":{"checkId":"t","result":"pass"}}',
+        JSON.stringify({ type: 'qa.approved', operationId: 'a', data: { identity: 'a'.repeat(40), result: 'certified' } }),
+        JSON.stringify({ type: 'custody.transfer', operationId: 'a', data: {} }),
+        JSON.stringify([check('array')]),
+    ];
+    for (const input of rejected) {
+        const result = await cycle(repo.root, ['observe', '--run', runId], input);
+        expect(result.code).toBe(1);
+        expect(result.out).toBe('');
+        expect(result.err).not.toContain('SECRET-PAYLOAD');
+    }
+    expect(fs.readFileSync(auditFile(repo.root, runId), 'utf8')).toBe(before);
+});
+
+test('a filesystem failure is reported by its code, never by its path', async () => {
+    const { runId } = JSON.parse((await cycle(repo.root, ['open', '--flow', 'development-process'])).out);
+    jest.spyOn(fs, 'openSync').mockImplementation(() => { throw Object.assign(new Error(`EACCES: ${repo.root}/private`), { code: 'EACCES' }); });
+    const result = await cycle(repo.root, ['resume', '--run', runId]);
+    expect(result).toMatchObject({ code: 1, out: '' });
+    expect(result.err).toContain('EACCES');
+    expect(result.err).not.toContain(repo.root);
+});
+
+test('the real program registers the four verbs of the S4 interface', () => {
+    const cycleCommand = realProgram.commands.find((command) => command.name() === 'cycle')!;
+    expect(cycleCommand.commands.map((command) => command.name()).sort()).toEqual(['bind', 'observe', 'open', 'resume']);
+});
