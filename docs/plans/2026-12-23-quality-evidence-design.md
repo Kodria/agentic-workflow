@@ -261,6 +261,8 @@ La identidad de una ejecución nueva se conserva tanto en la reserva común como
 
 **Precisión del 24-12-2026 (S8, pendiente de auditoría).** El plan que gobierna un checkout es el que nombra la corrida abierta; sin corrida, son los planes que la rama cambió desde su base. Un plan ya marcado en la base que ninguna corrida abierta nombre pertenece a otro ciclo y no apaga el hook: la lectura literal de «plan histórico» lo apagaría en todo repositorio con un plan completado. Límite conocido: una marca confirmada directamente en la rama base, sin corrida abierta, no se distingue de una histórica.
 
+**Precisión del 24-12-2026 (S9, pendiente de auditoría).** En un checkout que nunca tuvo estado local del ciclo (por ejemplo, un clon nuevo o la CI de un PR ya sellado), una petición explícita de verificación se ejecuta, el hook automático sigue apagado y la entrega sigue denegada. La fila de sello perdido prohíbe la ejecución automática, no la vuelta explícita a verificación.
+
 **PostToolUse.** S8 sustituye la entrada exacta gestionada `awm sensors run --fast` por `awm sensors hook-fast` y migra solo esa entrada al instalar o sincronizar, conservando hooks ajenos y desinstalación. Consultar el lector antes de preparar o lanzar el primer sensor. Proteger igualmente la ruta histórica `run --fast` en el CLI nuevo para instalaciones aún sin migrar. Durante congelación o recuperación devolver omisión explícita con motivo, nunca `pass`. Las mediciones cuentan procesos del sensor, no el lector de estado del hook. Comparar con el mismo evento de edición en una ejecución previa a QA que lanza una vez.
 
 ### 6.3 Inventario de escrituras gestionadas tras QA · B5
