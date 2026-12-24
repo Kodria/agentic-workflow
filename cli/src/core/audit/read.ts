@@ -3,7 +3,7 @@
 // Lectura de una ejecución. Sin custodia local solo se lee el archivo versionado.
 import fs from 'fs';
 import path from 'path';
-import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, lockedRun } from './custody';
+import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, lockedRun, runDir } from './custody';
 import { verifiesPrefix } from './cursor';
 import { readOwner, samePlace, type RunState } from './owner';
 import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, auditRelativePath, isRunId, type AuditEvent } from './schema';
@@ -47,19 +47,40 @@ export function readRun(cwd: string, runId: string): RunRead {
     });
 }
 
+/** Lo que una huella descuenta se pasa a git como argumentos: acotado. */
+const MAX_ATTRIBUTABLE = 256;
+
 /**
  * Los archivos de auditoría de este checkout que su escritor puede atribuirse byte a
  * byte (diseño §9): una huella de evidencia puede descontarlos. Se comprueba archivo
- * por archivo; uno editado por fuera, ajeno o ilegible no aparece.
+ * por archivo; uno editado por fuera, ajeno o ilegible no aparece. La cota se aplica
+ * a los que este checkout custodia, con las ejecuciones abiertas primero.
  */
 export function attributableAuditFiles(root: string): string[] {
+    let checkout: ReturnType<typeof checkoutAt>;
     let names: string[];
-    try { names = fs.readdirSync(path.join(root, ...AUDIT_SEGMENTS)).slice(0, 256); } catch { return []; }
-    return names.filter((name) => name.endsWith('.jsonl') && isRunId(name.slice(0, -'.jsonl'.length))).filter((name) => {
+    try {
+        names = fs.readdirSync(path.join(root, ...AUDIT_SEGMENTS)).filter((name) => name.endsWith('.jsonl') && isRunId(name.slice(0, -'.jsonl'.length)));
+        if (names.length === 0) return [];
+        checkout = checkoutAt(root);
+    } catch {
+        return [];
+    }
+    const held = names.flatMap((name) => {
         const runId = name.slice(0, -'.jsonl'.length);
         try {
-            const checkout = checkoutAt(root);
-            return lockedRun(checkout, runId, ({ owner }) => {
+            const owner = readOwner(runDir(checkout, runId), runId);
+            if (!owner || !samePlace(owner.root, checkout.root)) return [];
+            return [{ runId, closed: owner.state === 'closed', written: fs.statSync(path.join(root, ...AUDIT_SEGMENTS, name)).mtimeMs }];
+        } catch {
+            return [];
+        }
+    }).sort((left, right) => Number(left.closed) - Number(right.closed) || right.written - left.written);
+    const found: string[] = [];
+    for (const { runId } of held) {
+        if (found.length === MAX_ATTRIBUTABLE) break;
+        try {
+            const attributable = lockedRun(checkout, runId, ({ owner }) => {
                 if (!samePlace(owner.root, checkout.root)) return false;
                 const file = auditFileAt(owner.root, runId, false);
                 const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
@@ -67,8 +88,10 @@ export function attributableAuditFiles(root: string): string[] {
                 const normalized = toLf(content);
                 return normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor);
             });
+            if (attributable) found.push(`${AUDIT_DIR}/${runId}.jsonl`);
         } catch {
-            return false;
+            // Sin custodia comprobable no se descuenta.
         }
-    }).sort().map((name) => `${AUDIT_DIR}/${name}`);
+    }
+    return found.sort();
 }

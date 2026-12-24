@@ -6,7 +6,9 @@ import { symlinkTest } from '../../helpers/platform';
 import { appendRunEvents, bindRun, closeRun, observeEvent, openRun, resumeRun } from '../../../src/core/audit/binding';
 import { flowFromEvents } from '../../../src/core/audit/flow-events';
 import { appendSessionEvents, bindSession, resolveSession } from '../../../src/core/audit/sessions';
-import { readRun } from '../../../src/core/audit/read';
+import { attributableAuditFiles, readRun } from '../../../src/core/audit/read';
+import * as custody from '../../../src/core/audit/custody';
+import { makeNativeRepo } from '../../helpers/native-fixture';
 import { looksSecret, sanitizeBranch } from '../../../src/core/audit/schema';
 import { withLock } from '../../../src/core/audit/store';
 import { projectFlow } from '../../../src/core/process/flow-selection';
@@ -547,4 +549,36 @@ test('a clone with no cursor rejects a stored finding id that is not in its cano
     expect(result.custody).toBe('none');
     expect(result.diagnostics.join(' ')).toMatch(/not a valid/);
     expect(JSON.stringify(result.events)).not.toContain('findingId');
+});
+
+describe('the audit files a fingerprint may discount (design 9)', () => {
+    let repo: ReturnType<typeof makeNativeRepo>;
+    let audit: string;
+    const name = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+    beforeEach(() => { repo = makeNativeRepo(); audit = path.join(repo.root, 'docs', 'awm', 'audit'); });
+    afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+    const current = () => `docs/awm/audit/${repo.runId}.jsonl`;
+
+    it('keeps the current run among hundreds of records from elsewhere, resolving the checkout once', () => {
+        for (let index = 0; index < 300; index++) fs.writeFileSync(path.join(audit, `${name(index)}.jsonl`), '{}\n');
+        const resolved = jest.spyOn(custody, 'checkoutAt');
+        expect(attributableAuditFiles(repo.root)).toEqual([current()]);
+        expect(resolved).toHaveBeenCalledTimes(1);
+    });
+
+    it('caps only what it may discount, and never drops the open run of this checkout', () => {
+        const cycles = path.join(repo.root, '.git', 'awm', 'cycles');
+        const owner = JSON.parse(fs.readFileSync(path.join(cycles, repo.runId, 'owner.json'), 'utf8'));
+        const content = fs.readFileSync(path.join(audit, `${repo.runId}.jsonl`));
+        for (let index = 0; index < 270; index++) {
+            fs.mkdirSync(path.join(cycles, name(index)));
+            fs.writeFileSync(path.join(cycles, name(index), 'owner.json'), JSON.stringify({ ...owner, runId: name(index), state: 'closed' }));
+            fs.writeFileSync(path.join(audit, `${name(index)}.jsonl`), content);
+        }
+        const old = new Date(Date.now() - 3_600_000);
+        fs.utimesSync(path.join(audit, `${repo.runId}.jsonl`), old, old);
+        const files = attributableAuditFiles(repo.root);
+        expect(files).toHaveLength(256);
+        expect(files).toContain(current());
+    });
 });
