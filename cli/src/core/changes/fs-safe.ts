@@ -19,6 +19,22 @@ function listedAs(parent: string, name: string, listings: Listings): boolean {
 }
 
 /**
+ * True when every segment of `rel` appears in its directory listing as given (Unicode composition aside: some file systems
+ * store another form). On a case-insensitive file system a path still opens after a rename that only changed its case.
+ */
+export function isSpelledAsListed(root: string, rel: string, listings: Listings): boolean {
+    let parent = root;
+    for (const segment of rel.split('/')) {
+        if (!listedAs(parent, segment, listings)) {
+            const wanted = segment.normalize('NFC');
+            if (![...(listings.get(parent) ?? [])].some((name) => name.normalize('NFC') === wanted)) return false;
+        }
+        parent = path.join(parent, segment);
+    }
+    return true;
+}
+
+/**
  * A repo-relative path naming a regular file (not a link) that lies inside `root` once every link on the way is resolved, and
  * whose every segment is spelled exactly as on disk (so the answer is the same on a case-insensitive file system as on Linux,
  * where the validation of the committed record will run). Never throws.

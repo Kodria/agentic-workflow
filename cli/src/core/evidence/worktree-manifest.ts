@@ -12,6 +12,7 @@ import path from 'path';
 import { diskState, holdsBlob, indexEntries, isRuntimeState, listed, MAX_LISTING, plainGit, treeEntries, type Entry } from '../changes/disk';
 import { runGit, runGitBytes } from '../changes/git';
 import { execGitInput } from '../changes/git-env';
+import type { Listings } from '../changes/fs-safe';
 
 export const WORKTREE_SCHEMA = 'awm-worktree/v1';
 export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
@@ -26,8 +27,9 @@ export interface Change { file: string; oldMode: string; newMode: string; source
 export function captureWorktree(root: string, commit: string, audit: string): WorktreeManifest {
     const tree = treeEntries(root, commit);
     const files: Record<string, string> = {};
+    const listings: Listings = new Map();
     for (const file of new Set([...tree.keys(), ...indexEntries(root).keys()])) {
-        const now = isRuntimeState(file) ? null : diskState(root, file);
+        const now = isRuntimeState(file) ? null : diskState(root, file, listings);
         if (now !== null) files[file] = `${now.mode} ${now.digest}`;
     }
     return { schema: WORKTREE_SCHEMA, files, untracked: sealedUntracked(root, tree, audit) };
@@ -134,6 +136,7 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
     const head = treeEntries(root, 'HEAD');
     const index = indexEntries(root);
     const changes: Change[] = [];
+    const listings: Listings = new Map();
     for (const file of new Set([...head.keys(), ...index.keys()])) {
         const [from, to] = [head.get(file), index.get(file)];
         if (isRuntimeState(file) || (from && to && to.stage === '0' && from.mode === to.mode && from.oid === to.oid)) continue;
@@ -142,7 +145,7 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
     for (const file of new Set([...Object.keys(manifest.files), ...tree.keys(), ...index.keys()])) {
         if (isRuntimeState(file)) continue;
         const then = Object.prototype.hasOwnProperty.call(manifest.files, file) ? manifest.files[file] : undefined;
-        const now = diskState(root, file);
+        const now = diskState(root, file, listings);
         const oldMode = then?.split(' ')[0] ?? '000000';
         if (now === null) {
             if (then !== undefined) changes.push({ file, oldMode, newMode: '000000', source: null });
@@ -156,7 +159,7 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
         changes.push({ file, oldMode, newMode: now.mode, source: null });
     }
     for (const file of newFiles(root, tree, manifest, audit)) {
-        const now = diskState(root, file.replace(/\/$/, ''));
+        const now = diskState(root, file.replace(/\/$/, ''), listings);
         if (now !== null) changes.push({ file, oldMode: '000000', newMode: now.mode, source: null });
     }
     return changes;

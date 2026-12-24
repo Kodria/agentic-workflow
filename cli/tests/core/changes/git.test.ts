@@ -722,6 +722,21 @@ describe('bypass delta: what already existed at the seal, and what the project i
         } finally { failing.restore(); }
     });
 
+    // What a case-insensitive file system does: the old spelling still opens the file, the listing shows the new one.
+    it.each([['a file', 'src', 'app.ts'], ['a folder', '.', 'src']])('stops at %s renamed only in case', (_name, parent, name) => {
+        repo = makeSealedRepo();
+        expect(delivery()).toMatchObject({ canDeliver: true });
+        const directory = path.join(repo.root, parent);
+        const real = fs.readdirSync;
+        const spy = jest.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+            const names = (real as (...a: unknown[]) => unknown[])(target, ...rest);
+            return path.resolve(String(target)) === path.resolve(directory) ? names.map((entry) => (entry === name ? name.toUpperCase() : entry)) : names;
+        }) as never);
+        try {
+            expect(delivery().reasons).toEqual(['forbidden-change']);
+        } finally { spy.mockRestore(); }
+    });
+
     posixTest('stops at an executable bit removed after the seal', () => {
         repo = makeSealedRepo({
             files: { 'bin/run.sh': '#!/bin/sh\n' },

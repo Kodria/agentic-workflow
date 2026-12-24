@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { toLf } from '../audit/store';
+import { isSpelledAsListed, type Listings } from './fs-safe';
 import { runGit, runGitBytes } from './git';
 import { execGit } from './git-env';
 import { RUNTIME_STATE_EXCLUDES } from './worktree';
@@ -51,8 +52,11 @@ export const indexEntries = (root: string): Map<string, Entry> => entries(listed
 
 const digest = (content: Buffer | string): string => crypto.createHash('sha256').update(content).digest('hex');
 
-/** Lo que hay en esa ruta del disco, o `null` si no hay nada. Los enlaces no se siguen. */
-export function diskState(root: string, file: string): { mode: string; digest: string; content: Buffer | null } | null {
+/**
+ * Lo que hay en esa ruta del disco con ese nombre exacto, o `null` si no hay nada. Los enlaces no se
+ * siguen. `listings` ahorra volver a listar cada directorio durante una misma pasada.
+ */
+export function diskState(root: string, file: string, listings: Listings = new Map()): { mode: string; digest: string; content: Buffer | null } | null {
     const full = path.join(root, ...file.split('/'));
     let stat: fs.Stats;
     try {
@@ -62,6 +66,8 @@ export function diskState(root: string, file: string): { mode: string; digest: s
         if (code === 'ENOENT' || code === 'ENOTDIR') return null;
         throw error;
     }
+    // Un sistema de archivos que no distingue mayúsculas abre igual el archivo que se renombró.
+    if (!isSpelledAsListed(root, file, listings)) return null;
     if (stat.isSymbolicLink()) {
         const target = fs.readlinkSync(full);
         // Git guarda el destino con barras normales; Windows lo devuelve con las suyas.
@@ -112,6 +118,7 @@ export function diskDivergence(root: string, commit: string, options: { flaggedO
         ? listed(root, ['ls-files', '-v', '-z', '--full-name']).filter((line) => /^(?:[a-z]|S) /.test(line)).map((line) => line.slice(2))
         : null;
     const found: Divergence = { changed: [], absent: [] };
+    const listings: Listings = new Map();
     // Sin ninguna marca no hay nada oculto: el árbol no se lee.
     if (flagged !== null && flagged.length === 0) return found;
     const tree = treeEntries(root, commit);
@@ -119,7 +126,7 @@ export function diskDivergence(root: string, commit: string, options: { flaggedO
     for (const file of files) {
         const entry = tree.get(file);
         if (entry === undefined || isRuntimeState(file) || options.skip?.includes(file)) continue;
-        const now = diskState(root, file);
+        const now = diskState(root, file, listings);
         if (entry.mode === '160000') {
             // Un submódulo sin inicializar no oculta nada; inicializado, debe ser su revisión.
             if (now?.mode !== '160000') continue;
