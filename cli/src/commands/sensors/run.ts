@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -6,7 +5,7 @@ import { SensorManifest, RunOutput, PreparedSensorExecution, SensorResult } from
 import { readBaseline } from './baseline';
 import { applyBaseline, executePrepared } from './result';
 export { applyBaseline };
-import { changedDeletedFiles, changedFiles, changedScopeError, filterByExtension, filterExistingFiles } from './changed';
+import { changedDeletedFiles, changedFiles, changedScopeError } from './changed';
 // Solo `detectStack` (puro, lee el arbol) — NO `initSensors`, que escribe. `run` es un
 // verbo de lectura: no debe tener a mano ninguna funcion capaz de mutar el proyecto.
 import { detectStack } from './detection';
@@ -39,28 +38,8 @@ import {
     snapshotUnavailableRemedy,
     type ExclusionPolicy,
 } from './read-only-observation';
-import {
-    buildAlwaysMeasuredPaths,
-    CACHE_DIGEST_BASELINE_REL,
-    computeCacheInputDigest,
-    newScanMemo,
-    MAX_LISTING_BYTES,
-    type ScanMemo,
-    joinRepoRel,
-    toSafeRepoRel,
-} from './inputs-digest';
-import {
-    canCacheRawResult,
-    computeSensorFingerprint,
-    digestSortedSlicePaths,
-    readResultCache,
-    toCacheRaw,
-    writeResultCache,
-} from './result-cache';
-import { cliVersion } from '../../core/cli-version';
-import { gitState } from '../../core/changes/worktree';
 import { repoRoot as resolveGitRoot } from '../../core/changes/git';
-import type { SensorMeasurement } from './types';
+import { decideReuse } from '../../core/evidence/eligibility';
 
 // Sensor JSON output can be several MB on large repos (e.g. `eslint --format json`
 // with thousands of findings). A 1MB cap killed the child with SIGTERM when
@@ -89,48 +68,13 @@ export type RunOptions = {
     readOnly?: boolean;
     /** Skip `closureOnly` sensors (RF-5.10). Makes selection non-full for receipts. */
     slice?: boolean;
-    /**
-     * Opt-in fingerprint result cache (RF-2.11). Only `awm sensors run` sets this
-     * true (unless `--no-cache`). ignoreBaseline / readOnly callers must leave it unset.
-     */
-    useCache?: boolean;
-};
-
-const LISTING_TOO_LARGE = `inputs not measured: git's file list exceeds ${MAX_LISTING_BYTES / (1024 * 1024)} MiB; `
-    + 'the result was not cached';
-
-type CachePlan = {
-    gitRoot: string;
-    projectKey: string;
-    sensorFingerprint: string;
-    inputDigest: string;
-    inputGlobs: string[];
-    /** Repo-root-relative package root (`''` at repository root) for receipt rematch. */
-    packageRootRel: string;
-    alwaysMeasuredRepoRels: string[];
-    measuredPaths: string[];
-    /** Validate always-measured (cache set ∪ baseline.json), repo-root POSIX. */
-    validateAlwaysMeasuredRepoRels: string[];
-    /**
-     * False when live tool/runtime versions are unavailable (RF-2.10): digests still
-     * attach for schema-2 receipts (RF-4.6) but cache read/write stay disabled.
-     */
-    cacheable: boolean;
-    /** Some input content is not covered by the digest (CAC-01). */
-    unobserved: boolean;
-    /** Recomputes the fingerprint of the resolved slice files after the run; null for full-gate plans. */
-    slicePathsUnchanged: (() => boolean) | null;
 };
 
 type PreparedSlot = {
     execution: PreparedSensorExecution;
-    cachePlan: CachePlan | null;
+    /** Authored input patterns, from the manifest or the pack variant. They only name the cause in `reuse`. */
+    declaresInputs: boolean;
 };
-
-/** Relative POSIX under gitRoot; realpath both sides (Windows-safe). Empty when same path. */
-function posixJoinRel(root: string, abs: string): string {
-    return toSafeRepoRel(root, abs);
-}
 
 function effectiveClosureOnly(
     projectOrPack: { closureOnly?: boolean } | null | undefined,
@@ -141,21 +85,8 @@ function effectiveClosureOnly(
     return false;
 }
 
-function effectiveInputs(
-    manifestInputs: string[] | undefined,
-    variant: SensorVariant | undefined,
-): string[] | undefined {
-    if (manifestInputs && manifestInputs.length > 0) return manifestInputs;
-    if (variant?.inputs && variant.inputs.length > 0) return variant.inputs;
-    return undefined;
-}
-
-function includePackageJsonForVariant(variant: SensorVariant | undefined): boolean {
-    if (!variant) return false;
-    if (variant.command.packageManager) return true;
-    if (variant.requirements.packageJsonFields && variant.requirements.packageJsonFields.length > 0) return true;
-    if (variant.probe.kind === 'package-script-present') return true;
-    return false;
+function declaresInputs(manifestInputs: string[] | undefined, variant?: SensorVariant): boolean {
+    return (manifestInputs?.length ?? 0) > 0 || (variant?.inputs?.length ?? 0) > 0;
 }
 
 function sliceSkipExecution(name: string, requestedScope: PreparedSensorExecution['requestedScope']): PreparedSensorExecution {
@@ -192,182 +123,14 @@ function usableSliceCommand(
     return command;
 }
 
-function buildCachePlan(args: {
-    gitRoot: string;
-    packageRoot: string;
-    manifestPath: string;
-    sensorId: string;
-    inputGlobs: string[];
-    variant: SensorVariant | undefined;
-    liveState: CompatibilityEvidence | undefined;
-    assets: string[] | undefined;
-    /** Project-declared command when no pack variant exists. */
-    command?: StructuredCommand;
-    /** Scoped cache mode (RF-2.2). Defaults to full-gate keys. */
-    cacheMode?: 'full' | 'slice';
-    sliceCommand?: StructuredCommand;
-    /** Resolved slice file paths (post packageRoot + extension filters; existing only). */
-    slicePaths?: string[];
-    /** Deleted slice paths for RF-1.8 digest markers (never argv). */
-    sliceDeletedPaths?: string[];
-    /** Shared by every plan: they are all built before the first sensor runs. */
-    scan: ScanMemo;
-    /** Sensors whose inputs could not be listed; their results say so. */
-    unlistable: Set<string>;
-}): CachePlan | null {
-    const toolVersion = args.liveState?.toolVersion;
-    const runtimeVersion = args.liveState?.runtimeVersion;
-    const command = args.variant?.command ?? args.command ?? null;
-    const cacheMode = args.cacheMode ?? 'full';
-    if (cacheMode === 'slice') {
-        if (!args.sliceCommand || !Array.isArray(args.slicePaths)) return null;
-    }
-    const sliceDigest = (): string => digestSortedSlicePaths(args.slicePaths as string[], {
-        root: args.packageRoot,
-        deletedPaths: args.sliceDeletedPaths,
-    });
-    const slicePathsDigest = cacheMode === 'slice' ? sliceDigest() : undefined;
-    const fingerprintParts = {
-        variantId: args.liveState?.variantId ?? args.variant?.id ?? null,
-        command,
-        changedCommand: args.variant?.changedCommand,
-        cliVersion: cliVersion(),
-        inputs: args.inputGlobs,
-        toolVersion,
-        runtimeVersion,
-        formatter: args.variant?.formatter,
-        ...(cacheMode === 'slice'
-            ? { cacheMode: 'slice' as const, sliceCommand: args.sliceCommand, slicePathsDigest }
-            : {}),
-    };
-    // Cache requires live versions (RF-2.10). Receipt measurements still need a fingerprint
-    // when versions are absent so project-declared sensors with inputs do not demote RF-4.6.
-    const cacheFingerprint = computeSensorFingerprint(fingerprintParts);
-    const fingerprint = cacheFingerprint
-        ?? computeSensorFingerprint(fingerprintParts, { allowMissingLiveVersions: true });
-    if (fingerprint === null) return null;
-
-    const packageRootRel = posixJoinRel(args.gitRoot, args.packageRoot);
-    const sensorsJsonRel = posixJoinRel(args.gitRoot, args.manifestPath);
-    const includePackageJson = args.variant
-        ? includePackageJsonForVariant(args.variant)
-        : Boolean(args.command?.packageManager);
-    const alwaysMeasuredRepoRels = buildAlwaysMeasuredPaths({
-        sensorsJsonRel,
-        assetRels: args.assets ?? args.variant?.assets ?? [],
-        configFileRels: args.variant?.requirements.configFiles ?? [],
-        includePackageJson,
-        packageRootRel: packageRootRel === '' ? '' : packageRootRel,
-    });
-    const digest = computeCacheInputDigest({
-        gitRoot: args.gitRoot,
-        packageRoot: args.packageRoot,
-        inputGlobs: args.inputGlobs,
-        alwaysMeasuredRepoRels,
-        scan: args.scan,
-    });
-    if (!digest.ok) {
-        if (digest.reason === 'git-listing-too-large') args.unlistable.add(args.sensorId);
-        return null;
-    }
-    const projectKey = `sha256:${crypto.createHash('sha256').update(`${args.manifestPath}\0${args.packageRoot}`).digest('hex')}`;
-    // Baseline is excluded from the cache digest but required for validate (RF-2.12 / RF-4.5).
-    // Derive from the already-safe packageRootRel — do NOT posixJoinRel an absolute path to a
-    // often-missing baseline file (realpath falls back → Windows path.relative goes absolute).
-    const baselineForValidate = packageRootRel === ''
-        ? CACHE_DIGEST_BASELINE_REL
-        : joinRepoRel(packageRootRel, CACHE_DIGEST_BASELINE_REL);
-    const validateAlwaysMeasuredRepoRels = [...new Set([
-        ...alwaysMeasuredRepoRels,
-        baselineForValidate,
-    ])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const rootRel = packageRootRel === '' ? '' : packageRootRel;
-    return {
-        gitRoot: args.gitRoot,
-        projectKey,
-        sensorFingerprint: fingerprint,
-        inputDigest: digest.digest,
-        inputGlobs: args.inputGlobs,
-        packageRootRel: rootRel,
-        alwaysMeasuredRepoRels,
-        measuredPaths: digest.matchedPaths,
-        validateAlwaysMeasuredRepoRels,
-        cacheable: cacheFingerprint !== null && digest.unobserved.length === 0,
-        unobserved: digest.unobserved.length > 0,
-        slicePathsUnchanged: slicePathsDigest === undefined ? null : () => sliceDigest() === slicePathsDigest,
-    };
-}
-
-function measurementFromPlan(plan: CachePlan): SensorMeasurement {
-    return {
-        inputs: [...plan.inputGlobs],
-        packageRootRel: plan.packageRootRel,
-        inputDigest: plan.inputDigest,
-        sensorFingerprint: plan.sensorFingerprint,
-        measuredPaths: [...plan.measuredPaths],
-        alwaysMeasuredPaths: [...plan.validateAlwaysMeasuredRepoRels],
-        ...(plan.unobserved ? { unobserved: true as const } : {}),
-    };
-}
-
+/** Always executes: no earlier result answers a request (CAC-01). */
 async function runPreparedSlot(
     slot: PreparedSlot,
     projectCwd: string,
     baseline: ReturnType<typeof readBaseline>,
-    cacheEnabled: boolean,
-    writeCache: boolean,
     readOnly: boolean,
 ): Promise<SensorResult> {
-    const { execution, cachePlan } = slot;
-    // RF-2.2/2.6/6.1: synthetic skip/disabled/inconclusive prepare results must not
-    // be overridden by a prior cache hit. Full and slice each read/write only their
-    // own key space (fingerprint encodes cacheMode; lookup is same-mode only).
-    const synthetic = execution.syntheticStatus !== undefined;
-    const sameModeCache = execution.requestedScope === 'full' || execution.requestedScope === 'slice';
-    // RF-2.10: cacheable is false without live versions — still attach measurements below.
-    if (cacheEnabled && cachePlan?.cacheable && !synthetic && sameModeCache) {
-        const cached = readResultCache(cachePlan.gitRoot, {
-            sensorId: execution.name,
-            projectKey: cachePlan.projectKey,
-            sensorFingerprint: cachePlan.sensorFingerprint,
-            inputDigest: cachePlan.inputDigest,
-            certification: execution.certification,
-        });
-        if (cached) {
-            const raw: SensorResult = {
-                name: cached.raw.name,
-                status: cached.raw.status,
-                errors: cached.raw.errors,
-                ...(cached.raw.failureKind ? { failureKind: cached.raw.failureKind } : {}),
-                ...(cached.raw.certification ? { certification: cached.raw.certification } : {}),
-                ...(cached.raw.skipReason ? { skipReason: cached.raw.skipReason } : {}),
-                cached: true,
-                cacheProvenance: {
-                    ...(cached.originCommit ? { originCommit: cached.originCommit } : {}),
-                    originDirty: cached.originDirty,
-                    inputDigest: cached.inputDigest,
-                    sensorFingerprint: cached.sensorFingerprint,
-                },
-                measurement: measurementFromPlan(cachePlan),
-                // RF-1.8 / A6: cache hits must keep live prepare provenance (scope + files +
-                // scopeReason) so drop diagnostics stay visible on the hit path.
-                ...(execution.effectiveScope === 'changed' || execution.effectiveScope === 'slice'
-                    ? { scope: execution.effectiveScope }
-                    : {}),
-                execution: {
-                    timeoutMs: execution.timeoutMs,
-                    timeoutSource: execution.timeoutSource,
-                    elapsedMs: 0,
-                    requestedScope: execution.requestedScope,
-                    effectiveScope: execution.effectiveScope,
-                    ...(execution.files !== undefined ? { files: execution.files } : {}),
-                    ...(execution.scopeReason ? { scopeReason: execution.scopeReason } : {}),
-                },
-            };
-            return baseline ? applyBaseline(raw, baseline[execution.name]) : raw;
-        }
-    }
-
+    const { execution } = slot;
     let executionForRun = execution;
     if (readOnly && execution.command?.kind === 'structured') {
         const { value } = execution.command;
@@ -382,43 +145,15 @@ async function runPreparedSlot(
             },
         };
     }
-    const raw = await executePrepared(executionForRun, projectCwd, { readOnly });
-    let cacheDiagnostic: string | undefined;
-    // Scoped writes only for slice executions; full writes only for full (RF-2.2 / RF-2.6).
-    // Top-level writeCache is already false for --changed.
-    if (cacheEnabled && writeCache && cachePlan?.cacheable && !synthetic && canCacheRawResult(raw) && sameModeCache) {
-        const after = computeCacheInputDigest({
-            gitRoot: cachePlan.gitRoot,
-            packageRoot: projectCwd,
-            inputGlobs: cachePlan.inputGlobs,
-            alwaysMeasuredRepoRels: cachePlan.alwaysMeasuredRepoRels,
-        });
-        if (!after.ok && after.reason === 'git-listing-too-large') cacheDiagnostic = LISTING_TOO_LARGE;
-        if (after.ok && after.digest === cachePlan.inputDigest && after.unobserved.length === 0 && (cachePlan.slicePathsUnchanged?.() ?? true)) {
-            const state = gitState(cachePlan.gitRoot, true);
-            const originCommit = state.kind === 'ok' ? state.commit : null;
-            const originDirty = state.kind === 'ok' ? state.dirty : true;
-            try {
-                writeResultCache(cachePlan.gitRoot, {
-                    schema: 1,
-                    sensorId: execution.name,
-                    projectKey: cachePlan.projectKey,
-                    sensorFingerprint: cachePlan.sensorFingerprint,
-                    inputDigest: cachePlan.inputDigest,
-                    originCommit,
-                    originDirty,
-                    raw: toCacheRaw(raw),
-                });
-            } catch {
-                // Cache write is best-effort beside the verdict; never fail the run.
-            }
-        }
-    }
-    const measured: SensorResult = cachePlan
-        ? { ...raw, measurement: measurementFromPlan(cachePlan) }
-        : raw;
-    const withMeasurement: SensorResult = cacheDiagnostic ? { ...measured, cacheDiagnostic } : measured;
-    return baseline ? applyBaseline(withMeasurement, baseline[execution.name]) : withMeasurement;
+    const result: SensorResult = {
+        ...await executePrepared(executionForRun, projectCwd, { readOnly }),
+        reuse: decideReuse({
+            control: 'sensor',
+            ran: execution.syntheticStatus === undefined && execution.command !== undefined,
+            declaresInputs: slot.declaresInputs,
+        }),
+    };
+    return baseline ? applyBaseline(result, baseline[execution.name]) : result;
 }
 
 async function resolveLiveFromSource(cwd: string, source: PackSource, packSelection?: 'explicit'): Promise<Awaited<ReturnType<typeof resolveParsedPackCompatibility>> | null> {
@@ -596,10 +331,6 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
     const drift = parsed.kind === 'legacy' ? detectPackDrift(manifestDir, parsed.pack) : undefined;
     const requestedScope = opts.changed ? 'changed' as const : 'full' as const;
     const prepared: PreparedSlot[] = [];
-    const scan = newScanMemo();
-    const unlistable = new Set<string>();
-    const cacheEnabled = opts.useCache === true && !opts.ignoreBaseline && !opts.readOnly;
-    const writeCache = cacheEnabled && requestedScope === 'full';
     // Lazily resolve slice file scope only when a selected sensor will execute sliceCommand.
     let sliceChanged: ReturnType<typeof changedFiles> | null = null;
     let sliceDeleted: ReturnType<typeof changedDeletedFiles> | null = null;
@@ -613,7 +344,7 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
         sliceDeleted = changedDeletedFiles(manifestDir, opts.base as string);
         return sliceDeleted;
     };
-    // Realpath so Windows git toplevel / Node path forms agree before cache digests.
+    // Realpath so Windows git toplevel / Node path forms agree before containment checks.
     const gitRootRaw = resolveGitRoot(manifestDir) ?? manifestDir;
     let gitRoot = gitRootRaw;
     try {
@@ -658,11 +389,11 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
             if (opts.slice && effectiveClosureOnly(projectEntry, undefined)) {
                 const projectSlice = usableSliceCommand(undefined, projectEntry.sliceCommand);
                 if (!projectSlice) {
-                    prepared.push({ execution: sliceSkipExecution(name, requestedScope), cachePlan: null });
+                    prepared.push({ execution: sliceSkipExecution(name, requestedScope), declaresInputs: false });
                     continue;
                 }
                 if (typeof opts.base !== 'string' || opts.base.trim() === '') {
-                    prepared.push({ execution: sliceMissingBaseExecution(name), cachePlan: null });
+                    prepared.push({ execution: sliceMissingBaseExecution(name), declaresInputs: false });
                     continue;
                 }
                 const rawSlice = resolveSliceChanged();
@@ -703,38 +434,7 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
                 const disabled = projectEntry.enabled === false
                     ? { ...withDropNote, command: undefined, syntheticStatus: 'skipped' as const, syntheticReason: 'disabled' }
                     : withDropNote;
-                // Scoped plan for project-declared sliceCommand (RF-2.2 spirit / A4).
-                // Without live tool/runtime versions the plan is not cacheable (RF-2.10)
-                // but still attaches fingerprint/digest measurements when inputs exist.
-                let projectSlicePlan: CachePlan | null = null;
-                const projectSliceInputs = effectiveInputs(projectEntry.inputs, undefined);
-                if (projectSliceInputs && disabled.syntheticStatus === undefined && !('error' in sliceScope && sliceScope.error)) {
-                    const existingPaths = filterByExtension(
-                        filterExistingFiles(projectCwd, contained.files).files,
-                        projectSlice.fileInput?.extensions,
-                    );
-                    const deletedForDigest = filterByExtension(deletedPkg, projectSlice.fileInput?.extensions);
-                    if (existingPaths.length > 0 || deletedForDigest.length > 0) {
-                        projectSlicePlan = buildCachePlan({
-                            scan,
-                            unlistable,
-                            gitRoot,
-                            packageRoot: projectCwd,
-                            manifestPath: configured.manifestPath,
-                            sensorId: name,
-                            inputGlobs: projectSliceInputs,
-                            variant: undefined,
-                            liveState: undefined,
-                            assets: projectEntry.assets,
-                            command: projectEntry.command,
-                            cacheMode: 'slice',
-                            sliceCommand: projectSlice,
-                            slicePaths: existingPaths,
-                            sliceDeletedPaths: deletedForDigest,
-                        });
-                    }
-                }
-                prepared.push({ execution: disabled, cachePlan: projectSlicePlan });
+                prepared.push({ execution: disabled, declaresInputs: declaresInputs(projectEntry.inputs) });
                 continue;
             }
             const markers = [
@@ -757,26 +457,7 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
             const disabled = projectEntry.enabled === false
                 ? { ...execution, command: undefined, syntheticStatus: 'skipped' as const, syntheticReason: 'disabled' }
                 : execution;
-            // Project-declared sensors have no live tool/runtime versions → never cache (RF-2.10),
-            // but still attach digests/measurements when authored inputs exist (RF-4.6).
-            let projectPlan: CachePlan | null = null;
-            const projectInputs = effectiveInputs(projectEntry.inputs, undefined);
-            if (projectInputs) {
-                projectPlan = buildCachePlan({
-                    scan,
-                    unlistable,
-                    gitRoot,
-                    packageRoot: projectCwd,
-                    manifestPath: configured.manifestPath,
-                    sensorId: name,
-                    inputGlobs: projectInputs,
-                    variant: undefined,
-                    liveState: undefined,
-                    assets: projectEntry.assets,
-                    command: projectEntry.command,
-                });
-            }
-            prepared.push({ execution: disabled, cachePlan: projectPlan });
+            prepared.push({ execution: disabled, declaresInputs: declaresInputs(projectEntry.inputs) });
             continue;
         }
 
@@ -823,11 +504,11 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
         if (opts.slice && effectiveClosureOnly(packBoundSensor as { closureOnly?: boolean }, liveSensor)) {
             const projectSliceOverride = (packBoundSensor as PackBoundManifestSensor).sliceCommand;
             if (!usableSliceCommand(variant, projectSliceOverride)) {
-                prepared.push({ execution: sliceSkipExecution(name, requestedScope), cachePlan: null });
+                prepared.push({ execution: sliceSkipExecution(name, requestedScope), declaresInputs: false });
                 continue;
             }
             if (typeof opts.base !== 'string' || opts.base.trim() === '') {
-                prepared.push({ execution: sliceMissingBaseExecution(name), cachePlan: null });
+                prepared.push({ execution: sliceMissingBaseExecution(name), declaresInputs: false });
                 continue;
             }
             const rawSlice = resolveSliceChanged();
@@ -861,37 +542,7 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
             const ready = (packBoundSensor as { enabled?: boolean }).enabled === false
                 ? { ...withDropNote, command: undefined, syntheticStatus: 'skipped' as const, syntheticReason: 'disabled' }
                 : withDropNote;
-            // Scoped cache plan (RF-2.1/2.2): fingerprint includes mode=slice, sliceCommand,
-            // and digest of resolved paths (+ content / deleted markers). Full-gate keys never share this space.
-            let slicePlan: CachePlan | null = null;
-            const sliceInputs = effectiveInputs((packBoundSensor as PackBoundManifestSensor).inputs, variant);
-            const sliceCmd = usableSliceCommand(variant, projectSliceOverride);
-            if (sliceInputs && sliceCmd && ready.syntheticStatus === undefined && !('error' in sliceScope && sliceScope.error)) {
-                const existingPaths = filterByExtension(
-                    filterExistingFiles(projectCwd, contained.files).files,
-                    sliceCmd.fileInput?.extensions,
-                );
-                const deletedForDigest = filterByExtension(deletedPkg, sliceCmd.fileInput?.extensions);
-                if (existingPaths.length > 0 || deletedForDigest.length > 0) {
-                    slicePlan = buildCachePlan({
-                        scan,
-                        unlistable,
-                        gitRoot,
-                        packageRoot: projectCwd,
-                        manifestPath: configured.manifestPath,
-                        sensorId: name,
-                        inputGlobs: sliceInputs,
-                        variant,
-                        liveState,
-                        assets: (packBoundSensor as PackBoundManifestSensor).assets ?? variant?.assets,
-                        cacheMode: 'slice',
-                        sliceCommand: sliceCmd,
-                        slicePaths: existingPaths,
-                        sliceDeletedPaths: deletedForDigest,
-                    });
-                }
-            }
-            prepared.push({ execution: ready, cachePlan: slicePlan });
+            prepared.push({ execution: ready, declaresInputs: declaresInputs((packBoundSensor as PackBoundManifestSensor).inputs, variant) });
             continue;
         }
 
@@ -918,38 +569,16 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
             ? { ...execution, command: undefined, syntheticStatus: 'skipped' as const, syntheticReason: 'disabled' }
             : execution;
 
-        // Measurement (and optional cache) when the sensor has authored inputs — even under
-        // `--no-cache`, so schema-2 receipts still carry digests (RF-4.3 / RF-2.9).
-        let cachePlan: CachePlan | null = null;
-        if (parsed.kind !== 'legacy') {
-            const inputs = effectiveInputs((packBoundSensor as PackBoundManifestSensor).inputs, variant);
-            if (inputs) {
-                cachePlan = buildCachePlan({
-                    scan,
-                    unlistable,
-                    gitRoot,
-                    packageRoot: projectCwd,
-                    manifestPath: configured.manifestPath,
-                    sensorId: name,
-                    inputGlobs: inputs,
-                    variant,
-                    liveState,
-                    assets: (packBoundSensor as PackBoundManifestSensor).assets ?? variant?.assets,
-                });
-            }
-        }
-        prepared.push({ execution: ready, cachePlan });
+        prepared.push({
+            execution: ready,
+            declaresInputs: parsed.kind !== 'legacy' && declaresInputs((packBoundSensor as PackBoundManifestSensor).inputs, variant),
+        });
     }
 
-    const results = await pooled(prepared.map(slot => async () => runPreparedSlot(
-        slot,
-        projectCwd,
-        baseline,
-        cacheEnabled,
-        writeCache,
-        opts.readOnly === true,
-    )), resolveConcurrency(activeManifest, prepared.length))
-        .then((all) => all.map((result) => (unlistable.has(result.name) ? { ...result, cacheDiagnostic: LISTING_TOO_LARGE } : result)));
+    const results = await pooled(
+        prepared.map(slot => async () => runPreparedSlot(slot, projectCwd, baseline, opts.readOnly === true)),
+        resolveConcurrency(activeManifest, prepared.length),
+    );
 
     let overall = reduceVerdict(results);
     // Legacy commands retain operational compatibility but their shell-backed
@@ -974,7 +603,7 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
         ...(changed ? { changedScope: { files: changed.files.length, ...(changed.error ? { error: changed.error } : {}) } } : {}),
     };
     if (readOnlyPolicy) {
-        // Same policy instance: cached verdicts keep both passes consistent.
+        // Same policy instance: its memoized verdicts keep both passes consistent.
         const after = filesystemSnapshot(manifestDir, readOnlyPolicy);
         const readOnlyObservation = readOnlyPolicy.evidence();
         if (!after.ok || after.digest !== beforeReadOnly) {

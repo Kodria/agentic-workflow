@@ -4,7 +4,6 @@ import path from 'path';
 import http from 'http';
 import { execFileSync } from 'child_process';
 import { runEvidenceRun, runEvidenceVerify } from '../../../src/commands/evidence';
-import { decideMechanicalReuse, sealMechanicalRunEvidence, writeMechanicalRunEvidence } from '../../../src/core/evidence/mechanical-run';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], {
@@ -189,29 +188,33 @@ describe('awm evidence verify (RF-3.9 / P7, RF-E.1)', () => {
 
   describe('match is correspondence, never success by itself (CAC-03)', () => {
     const node = (code: string) => [process.execPath, '-e', code];
-    const verifyRun = async (argv: string[], extra: { declaredScope?: string[]; expectScope?: string[] } = {}) => {
-      const run = await runEvidenceRun({ root, argv, ...(extra.declaredScope ? { declaredScope: extra.declaredScope } : {}) });
-      return runEvidenceVerify({ root, receiptPath: run.receiptPath!, expectArgv: argv, ...(extra.expectScope ? { expectScope: extra.expectScope } : {}) });
-    };
+    const verify = (argv: string[], receiptPath: string, expectCwd?: string) =>
+      runEvidenceVerify({ root, receiptPath, expectArgv: argv, ...(expectCwd === undefined ? {} : { expectCwd }) });
     const statusOf = (result: { stdout: string }) => JSON.parse(result.stdout) as { status: string };
+    const receiptOf = (receiptPath: string) => JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+    // Nothing the CLI observes bounds what an arbitrary command reads, so no run is ever reused.
+    const arbitrary = { reusable: false, reason: 'unknown-inputs', detail: 'arbitrary-command' };
 
-    test('CAC-03 match failure: an intact receipt with exit 1 still matches and is not reusable as success', async () => {
-      const matchWithExitOne = await verifyRun(node('process.exit(1)'));
+    test('CAC-03 match failure: an intact receipt with exit 1 still matches and grants no success', async () => {
+      const argv = node('process.exit(1)');
+      const run = await runEvidenceRun({ root, argv });
+      const matchWithExitOne = verify(argv, run.receiptPath!);
       expect(statusOf(matchWithExitOne)).toEqual({ status: 'match' });
       expect(matchWithExitOne.code).toBe(0);
-      expect(matchWithExitOne.reuse).toEqual({ reusable: false, reason: 'invalid-result', detail: 'outcome' });
+      expect(matchWithExitOne.reuse).toEqual(arbitrary);
+      expect(receiptOf(run.receiptPath!).exitCode).toBe(1);
+      expect(run.code).toBe(1);
     });
 
-    // Nothing the CLI observes bounds what an arbitrary command reads, so no run is eligible.
-    const unbounded = { reusable: false, reason: 'unknown-inputs', detail: 'environment-unknown' };
-
-    test('CAC-03: a clean run over an unchanged tree matches and is still not reusable', async () => {
-      const result = await verifyRun(node('process.exit(0)'));
+    test('CAC-03: a clean run over an unchanged tree matches and is still not reused', async () => {
+      const argv = node('process.exit(0)');
+      const run = await runEvidenceRun({ root, argv });
+      const result = verify(argv, run.receiptPath!);
       expect(statusOf(result)).toEqual({ status: 'match' });
-      expect(result.reuse).toEqual(unbounded);
+      expect(result.reuse).toEqual(arbitrary);
     });
 
-    test('CAC-01: a script outside the checkout changes, so the receipt does not stand for a new run', async () => {
+    test('CAC-01: a script outside the checkout changes, so only running it again says what it does now', async () => {
       const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-verify-script-'));
       try {
         const script = path.join(outside, 'check.js');
@@ -219,115 +222,78 @@ describe('awm evidence verify (RF-3.9 / P7, RF-E.1)', () => {
         const argv = [process.execPath, script];
         const run = await runEvidenceRun({ root, argv });
         fs.writeFileSync(script, 'process.exit(1)\n');
-        const result = runEvidenceVerify({ root, receiptPath: run.receiptPath!, expectArgv: argv });
+        const result = verify(argv, run.receiptPath!);
         expect(statusOf(result)).toEqual({ status: 'match' });
-        expect(result.reuse).toEqual(unbounded);
+        expect(result.reuse).toEqual(arbitrary);
+        expect((await runEvidenceRun({ root, argv })).code).toBe(1);
       } finally {
         fs.rmSync(outside, { recursive: true, force: true });
       }
     });
 
-    test('CAC-01: --paths narrows the digest, not what executes', async () => {
-      fs.writeFileSync(path.join(root, 'check.js'), 'process.exit(0)\n');
-      const argv = [process.execPath, 'check.js'];
-      const run = await runEvidenceRun({ root, argv, declaredScope: ['tracked.txt'] });
-      fs.writeFileSync(path.join(root, 'check.js'), 'process.exit(1)\n');
-      const result = runEvidenceVerify({ root, receiptPath: run.receiptPath!, expectArgv: argv, expectScope: ['tracked.txt'] });
-      expect(statusOf(result)).toEqual({ status: 'match' });
-      expect(result.reuse).toEqual(unbounded);
-    });
-
-    test('CAC-01: a command that depends on a service is not reusable', async () => {
+    test('CAC-01: a command that depends on a service is not reused', async () => {
       const server = http.createServer((_request, response) => response.end('ok'));
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       try {
         const { port } = server.address() as { port: number };
         const argv = node(`require('http').get('http://127.0.0.1:${port}', (r) => { r.resume(); r.on('end', () => process.exit(0)); })`);
-        const result = await verifyRun(argv);
+        const run = await runEvidenceRun({ root, argv });
+        const result = verify(argv, run.receiptPath!);
         expect(statusOf(result)).toEqual({ status: 'match' });
-        expect(result.reuse).toEqual(unbounded);
+        expect(result.reuse).toEqual(arbitrary);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     });
 
-    test('CAC-03: a command that changed an input while running has no read guarantee', async () => {
-      // Writes the same bytes back after the run would still be a mutation; this one appends.
-      const argv = node("require('fs').appendFileSync('tracked.txt', 'x')");
-      const run = await runEvidenceRun({ root, argv });
-      // Restore the tree: the receipt corresponds again, but the run was not a read.
-      fs.writeFileSync(path.join(root, 'tracked.txt'), 'alpha\n');
-      const result = runEvidenceVerify({ root, receiptPath: run.receiptPath!, expectArgv: argv });
+    test('CAC-04: a receipt over part of the tree keeps its selection and stands for no other run', async () => {
+      const argv = node('process.exit(0)');
+      const run = await runEvidenceRun({ root, argv, declaredScope: ['*.txt'] });
+      const result = verify(argv, run.receiptPath!);
       expect(statusOf(result)).toEqual({ status: 'match' });
-      expect(result.reuse).toEqual({ reusable: false, reason: 'inputs-changed', detail: 'changed-during-run' });
+      expect(result.reuse).toEqual(arbitrary);
+      expect(receiptOf(run.receiptPath!).scope).toEqual({ declared: ['*.txt'], resolved: ['tracked.txt'] });
+    });
+
+    test('CAC-04: asking from another directory never matches', async () => {
+      const argv = node('process.exit(0)');
+      fs.mkdirSync(path.join(root, 'sub'));
+      const run = await runEvidenceRun({ root, argv });
+      const result = verify(argv, run.receiptPath!, path.join(root, 'sub'));
+      expect(result.code).toBe(2);
+      expect(statusOf(result)).toMatchObject({ status: 'mismatch', reason: 'cwd' });
+      expect(result.reuse).toBeUndefined();
     });
 
     const posixTest = process.platform === 'win32' ? test.skip : test;
-    posixTest('CAC-03: a run ended by a signal is not reusable', async () => {
-      const result = await verifyRun(node("process.kill(process.pid, 'SIGKILL')"));
-      expect(statusOf(result)).toEqual({ status: 'match' });
-      expect(result.reuse).toMatchObject({ reusable: false, reason: 'invalid-result' });
+    posixTest('CAC-03: a run ended by a signal is recorded as a failure', async () => {
+      const argv = node("process.kill(process.pid, 'SIGKILL')");
+      const run = await runEvidenceRun({ root, argv });
+      expect(run.code).toBe(124);
+      expect(receiptOf(run.receiptPath!).exitCode).toBe(124);
+      expect(verify(argv, run.receiptPath!).reuse).toEqual(arbitrary);
     });
 
-    test('CAC-03: a timed out run is not reusable', async () => {
+    test('CAC-03: a timed out run is recorded as a failure', async () => {
       const argv = node('setTimeout(() => {}, 60000)');
       const run = await runEvidenceRun({ root, argv, timeoutMs: 200 });
-      const result = runEvidenceVerify({ root, receiptPath: run.receiptPath!, expectArgv: argv });
-      expect(result.reuse).toMatchObject({ reusable: false, reason: 'invalid-result' });
+      expect(run.code).toBe(124);
+      expect(receiptOf(run.receiptPath!).exitCode).toBe(124);
     });
 
-    posixTest('CAC-03: a run that trapped the deadline and exited 0 did not finish', async () => {
+    posixTest('CAC-03: a run that trapped the deadline and exited 0 did not finish, so it is not recorded as a success', async () => {
       const argv = node("process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 60000)");
       const run = await runEvidenceRun({ root, argv, timeoutMs: 1000 });
-      expect(run.code).toBe(0);
-      const result = runEvidenceVerify({ root, receiptPath: run.receiptPath!, expectArgv: argv });
-      expect(statusOf(result)).toEqual({ status: 'match' });
-      expect(result.reuse).toEqual({ reusable: false, reason: 'invalid-result', detail: 'termination' });
+      expect(run.code).toBe(124);
+      expect(receiptOf(run.receiptPath!).exitCode).toBe(124);
     });
 
-    test('CAC-04: asking from a directory outside the checkout never matches the checkout root', async () => {
-      const argv = node('process.exit(0)');
-      const run = await runEvidenceRun({ root, argv });
-      const evidence = JSON.parse(fs.readFileSync(run.receiptPath!, 'utf8'));
-      const decision = decideMechanicalReuse(root, evidence, { argv, cwd: os.tmpdir(), scope: [] });
-      expect(decision).toEqual({ reusable: false, reason: 'scope-mismatch', detail: 'cwd' });
-    });
-
-    test('CAC-04: a receipt over part of the tree does not cover the full obligation', async () => {
-      const partialForFull = (await verifyRun(node('process.exit(0)'), { declaredScope: ['*.txt'] })).reuse!;
-      expect(partialForFull).toEqual({ reusable: false, reason: 'scope-mismatch', detail: 'coverage' });
-      const sameSelection = await verifyRun(node('process.exit(0)'), { declaredScope: ['*.txt'], expectScope: ['*.txt'] });
-      expect(sameSelection.reuse).toEqual(unbounded);
-    });
-
-    test('the receipt records how the run ended and the inputs after it, and no tool identity', async () => {
+    // A CLI released before this one rejects unknown keys: the receipt holds the released set and nothing else.
+    test('the receipt carries no field an earlier CLI would refuse', async () => {
       const run = await runEvidenceRun({ root, argv: node('process.exit(0)') });
-      const receipt = JSON.parse(fs.readFileSync(run.receiptPath!, 'utf8'));
-      expect(receipt.observed).toEqual({ termination: 'exited', contentDigestAfter: receipt.candidate.contentDigest });
-    });
-
-    test('a receipt written without run observations stays readable and earns no new guarantee', async () => {
-      const argv = node('process.exit(0)');
-      const run = await runEvidenceRun({ root, argv });
-      const { observed: _observed, integrityDigest: _digest, id: _id, ...body } = JSON.parse(fs.readFileSync(run.receiptPath!, 'utf8'));
-      const legacy = writeMechanicalRunEvidence(root, sealMechanicalRunEvidence(body));
-      const result = runEvidenceVerify({ root, receiptPath: legacy, expectArgv: argv });
-      expect(statusOf(result)).toEqual({ status: 'match' });
-      expect(result.reuse).toEqual({ reusable: false, reason: 'ineligible', detail: 'unobserved-run' });
-    });
-
-    test('a receipt whose cwd is outside this checkout is not this obligation', async () => {
-      const argv = node('process.exit(0)');
-      const run = await runEvidenceRun({ root, argv });
-      const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-evidence-elsewhere-'));
-      try {
-        const { integrityDigest: _digest, id: _id, ...body } = JSON.parse(fs.readFileSync(run.receiptPath!, 'utf8'));
-        const moved = writeMechanicalRunEvidence(root, sealMechanicalRunEvidence({ ...body, cwd: fs.realpathSync(elsewhere) }));
-        const result = runEvidenceVerify({ root, receiptPath: moved, expectArgv: argv });
-        expect(result.reuse).toMatchObject({ reusable: false, reason: 'scope-mismatch', detail: 'cwd' });
-      } finally {
-        fs.rmSync(elsewhere, { recursive: true, force: true });
-      }
+      expect(Object.keys(receiptOf(run.receiptPath!)).sort()).toEqual([
+        'argv', 'candidate', 'cwd', 'durationMs', 'exitCode', 'id', 'integrityDigest', 'ranAt', 'resultSummary', 'schema', 'scope',
+      ]);
     });
   });
 });

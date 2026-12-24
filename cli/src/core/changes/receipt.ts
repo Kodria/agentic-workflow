@@ -4,21 +4,18 @@ import crypto from 'crypto';
 import { writeFileAtomic } from '../atomic-file';
 import { cliVersion } from '../cli-version';
 import { sameExistingPath } from '../paths';
-import type { RunOutput, SensorResult } from '../../commands/sensors/types';
+import type { RunOutput } from '../../commands/sensors/types';
 import { MAX_SENSOR_NAME, isCommitId, isOverall, isSensorName, isSensorStatus, type Overall, type SensorStatus } from './types';
 import { esc, isCanonicalIso, isSingleLine } from './text-safety';
-import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } from './worktree';
-import { CACHE_DIGEST_BASELINE_REL, isSafeRepoRel, repoPathMatchesInputGlobs } from '../../commands/sensors/inputs-digest';
+import { REASON_GIT_FAILED, REASON_NOT_REPO, gitState } from './worktree';
+import { isSafeRepoRel } from '../../commands/sensors/inputs-digest';
 import { parseSensorInputs } from '../../commands/sensors/compatibility/contract';
 
-/** Per-sensor measurement recorded on a schema-2 receipt (RF-4.3). */
+/** Per-sensor measurement on a schema-2 receipt. Written by earlier CLI versions; read, never relied on. */
 export interface SensorReceiptMeasurement {
-    /** Effective authored input globs at certification (nonempty), relative to `packageRootRel`. */
+    /** Authored input globs at certification (nonempty), relative to `packageRootRel`. */
     inputs: string[];
-    /**
-     * Repo-root-relative package root at certification (`''` for repository root).
-     * Lets validate rematch `inputs` against late paths that were not yet on disk (RF-4.5).
-     */
+    /** Repo-root-relative package root at certification (`''` for repository root). */
     packageRootRel: string;
     inputDigest: string;
     sensorFingerprint: string;
@@ -39,17 +36,13 @@ export interface SensorReceiptV1 extends SensorReceiptCommon {
     schema: 1;
 }
 
+/**
+ * The form earlier CLI versions wrote. It stays readable so a record that names its digest still
+ * validates; its measurements earn nothing (VAL-05).
+ */
 export interface SensorReceiptV2 extends SensorReceiptCommon {
     schema: 2;
-    /**
-     * Per sensor that had authored inputs at certification.
-     * A sensor listed in `sensors` but missing here had no authored inputs (RF-4.6).
-     */
     measurements: Record<string, SensorReceiptMeasurement>;
-    /**
-     * Validate always-measured paths (RF-2.12 validate set), repo-root POSIX,
-     * including `.awm/sensors.baseline.json`.
-     */
     alwaysMeasuredPaths: string[];
 }
 
@@ -127,64 +120,6 @@ function measurementProblem(name: string, value: unknown): string | null {
         return `measurement measuredPaths for ${name} must be sorted`;
     }
     return null;
-}
-
-/**
- * RF-4.6: schema-2 unmeasured-path relaxation applies only when every sensor on the
- * receipt had effective authored inputs (a nonempty measurement.inputs entry).
- */
-export function allowsUnmeasuredRelaxation(receipt: SensorReceipt): boolean {
-    if (receipt === null || typeof receipt !== 'object') return false;
-    if (receipt.schema !== 2) return false;
-    const names = Object.keys(receipt.sensors);
-    if (names.length === 0) return false;
-    for (const name of names) {
-        const m = receipt.measurements[name];
-        if (!m || !Array.isArray(m.inputs) || m.inputs.length === 0) return false;
-    }
-    return true;
-}
-
-/** Repo-root POSIX paths that count as measured for RF-4.5 late-path checks. */
-export function measuredPathSet(receipt: SensorReceiptV2): Set<string> {
-    const out = new Set<string>();
-    for (const p of receipt.alwaysMeasuredPaths) out.add(p);
-    for (const m of Object.values(receipt.measurements)) {
-        for (const p of m.measuredPaths) out.add(p);
-    }
-    return out;
-}
-
-function isRuntimeStatePath(rel: string): boolean {
-    return RUNTIME_STATE_EXCLUDES.some((ex) => rel === ex || rel.startsWith(`${ex}/`));
-}
-
-/** True when a late path is measured: frozen set OR rematch against any measurement's inputs (RF-4.5). */
-function latePathIsMeasured(repoRel: string, receipt: SensorReceiptV2, frozen: Set<string>): boolean {
-    if (frozen.has(repoRel)) return true;
-    for (const m of Object.values(receipt.measurements)) {
-        if (repoPathMatchesInputGlobs(repoRel, m.packageRootRel, m.inputs)) return true;
-    }
-    return false;
-}
-
-/**
- * Filter late files for Change Record validate (RF-4.5/4.6). Schema 1 and incomplete
- * schema 2 keep today's strict rule (only `docs/changes/` carved out). Complete schema 2
- * keeps paths in the frozen measured ∪ always-measured union OR matching authored inputs
- * globs (so new matching sources after verify are not a false green). Runtime-state never counts.
- */
-export function filterLateFilesForReceipt(
-    files: string[],
-    receipt: SensorReceipt | null,
-    recordDirPrefix: string,
-): string[] {
-    const outsideRecords = files.filter((f) => !f.startsWith(`${recordDirPrefix}/`));
-    if (receipt === null || receipt.schema !== 2 || !allowsUnmeasuredRelaxation(receipt)) {
-        return outsideRecords;
-    }
-    const measured = measuredPathSet(receipt);
-    return outsideRecords.filter((f) => !isRuntimeStatePath(f) && latePathIsMeasured(f, receipt, measured));
 }
 
 /**
@@ -272,67 +207,29 @@ function receiptProblem(x: unknown): string | null {
     return null;
 }
 
-function extractMeasurements(sensors: SensorResult[]): Record<string, SensorReceiptMeasurement> {
-    const out: Record<string, SensorReceiptMeasurement> = {};
-    for (const sensor of sensors) {
-        const m = sensor.measurement;
-        // Without the whole content measured, this sensor gets no measurement and late paths stay strict (RF-4.6).
-        if (!m || typeof m !== 'object' || m.unobserved) continue;
-        if (!Array.isArray(m.inputs) || m.inputs.length === 0) continue;
-        if (!isPackageRootRel(m.packageRootRel)) continue;
-        if (!isSha256Digest(m.inputDigest) || !isSha256Digest(m.sensorFingerprint)) continue;
-        if (!Array.isArray(m.measuredPaths) || m.measuredPaths.some((p) => typeof p !== 'string' || !isSafeRepoRel(p))) continue;
-        out[sensor.name] = {
-            inputs: [...m.inputs],
-            packageRootRel: m.packageRootRel,
-            inputDigest: m.inputDigest,
-            sensorFingerprint: m.sensorFingerprint,
-            measuredPaths: sortedStrings(m.measuredPaths),
-        };
-    }
-    return Object.fromEntries(Object.entries(out).sort(([a], [b]) => byName(a, b)));
-}
-
-/** Builds a schema-2 receipt (RF-4.3). Schema 1 remains readable via `readReceipt` / `writeReceipt`. */
+/**
+ * Builds a schema-1 receipt: the verdict of the whole sensor set for one commit and nothing that could
+ * excuse a later one. Every CLI version judges schema 1 strictly (VAL-05).
+ */
 export function buildReceipt(input: {
     commit: string;
     ranAt: string;
     cliVersion: string;
     output: Pick<RunOutput, 'overall' | 'sensors'>;
-    alwaysMeasuredPaths?: string[];
-}): SensorReceipt {
+}): SensorReceiptV1 {
     const out = input === null || typeof input !== 'object' ? undefined : input.output;
     if (out === null || typeof out !== 'object' || !Array.isArray(out.sensors) || out.sensors.some((s) => s === null || typeof s !== 'object')) {
         throw new Error('invalid receipt: run output must carry a sensors array');
     }
-    const sensors = sortedSensors(Object.fromEntries(out.sensors.map((s) => [s.name, s.status])) as Record<string, SensorStatus>);
-    const measurements = extractMeasurements(out.sensors);
-    const alwaysFromSensors = new Set<string>();
-    for (const sensor of out.sensors) {
-        const extras = sensor.measurement?.alwaysMeasuredPaths;
-        if (!Array.isArray(extras)) continue;
-        for (const p of extras) {
-            if (typeof p === 'string' && isSafeRepoRel(p)) alwaysFromSensors.add(p);
-        }
-    }
-    const provided = Array.isArray(input.alwaysMeasuredPaths) ? input.alwaysMeasuredPaths : [];
-    for (const p of provided) {
-        if (typeof p === 'string' && isSafeRepoRel(p)) alwaysFromSensors.add(p);
-    }
-    // Validate always-measured always includes baseline (RF-2.12 / RF-4.5), even when empty.
-    alwaysFromSensors.add(CACHE_DIGEST_BASELINE_REL);
-    const alwaysMeasuredPaths = sortedStrings([...alwaysFromSensors]);
-    const body: Omit<SensorReceiptV2, 'digest'> = {
-        schema: 2,
+    const body: Omit<SensorReceiptV1, 'digest'> = {
+        schema: 1,
         commit: input.commit,
         ranAt: input.ranAt,
         cliVersion: input.cliVersion,
         overall: out.overall as Overall,
-        sensors,
-        measurements,
-        alwaysMeasuredPaths,
+        sensors: sortedSensors(Object.fromEntries(out.sensors.map((s) => [s.name, s.status])) as Record<string, SensorStatus>),
     };
-    const receipt: SensorReceiptV2 = { ...body, digest: computeReceiptDigest(body) };
+    const receipt: SensorReceiptV1 = { ...body, digest: computeReceiptDigest(body) };
     const problem = receiptProblem(receipt);
     if (problem !== null) throw new Error(`invalid receipt: ${problem}`);
     return receipt;

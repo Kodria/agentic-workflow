@@ -11,7 +11,9 @@ import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
 import { Command } from 'commander';
 import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, type TestRepo } from './helpers';
-import { allowsUnmeasuredRelaxation, buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
+import { buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
+import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
+import { PENDING_MARKER } from '../../../src/core/changes/types';
 import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
 import { resolveSensorProject } from '../../../src/commands/sensors/project';
@@ -104,7 +106,7 @@ describe('receipt', () => {
     test('R2.3 the receipt carries schema, commit, ranAt, cliVersion and overall from the run', () => {
         const head = g('rev-parse', 'HEAD');
         const r = buildReceipt({ commit: head, ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0', output: { overall: 'fail', sensors: [{ name: 'lint', status: 'fail', errors: [] }] } as never });
-        expect(r).toMatchObject({ schema: 2, commit: head, ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0', overall: 'fail', sensors: { lint: 'fail' } });
+        expect(r).toMatchObject({ schema: 1, commit: head, ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0', overall: 'fail', sensors: { lint: 'fail' } });
     });
     posixOnly('R2.1 a receipt replacing an existing 0666 file ends with mode 0600', () => {
         const head = g('rev-parse', 'HEAD');
@@ -868,47 +870,11 @@ describe('sensors run wiring (R2.2, R2.4)', () => {
         });
     });
 
-    test('RF-4.2/4.4: all-cached clean full gate still writes a HEAD receipt (digest is authority)', async () => {
+    test('RF-4.2: a clean full gate writes a strict HEAD receipt for results that reuse nothing', async () => {
+        const reuse = { reusable: false, reason: 'unknown-inputs', detail: 'inputs-not-enumerable' };
         (runSensors as jest.Mock).mockResolvedValue({
             overall: 'pass',
-            sensors: [
-                {
-                    name: 'lint',
-                    status: 'pass',
-                    errors: [],
-                    cached: true,
-                    cacheProvenance: {
-                        originCommit: 'c'.repeat(40),
-                        originDirty: false,
-                        inputDigest: `sha256:${'d'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                    },
-                    measurement: {
-                        inputs: ['src/**/*.ts'],
-                        packageRootRel: '',
-                        inputDigest: `sha256:${'d'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                        measuredPaths: ['a.txt', '.awm/sensors.json'],
-                    },
-                },
-                {
-                    name: 'a-typecheck',
-                    status: 'pass',
-                    errors: [],
-                    cached: true,
-                    cacheProvenance: {
-                        inputDigest: `sha256:${'f'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                    },
-                    measurement: {
-                        inputs: ['src/**/*.ts'],
-                        packageRootRel: '',
-                        inputDigest: `sha256:${'f'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                        measuredPaths: ['a.txt', '.awm/sensors.json'],
-                    },
-                },
-            ],
+            sensors: [{ name: 'lint', status: 'pass', errors: [], reuse }, { name: 'a-typecheck', status: 'pass', errors: [], reuse }],
             manifestPath: rootManifest(),
         });
         await runCli();
@@ -918,50 +884,51 @@ describe('sensors run wiring (R2.2, R2.4)', () => {
         const read = readReceipt(root, head);
         expect(read.ok).toBe(true);
         if (!read.ok) return;
-        expect(read.receipt.schema).toBe(2);
+        expect(read.receipt.schema).toBe(1);
         expect(read.receipt.sensors).toEqual({ 'a-typecheck': 'pass', lint: 'pass' });
     });
 });
 
-describe('RF-4.3 receipt schema 2', () => {
-    test('buildReceipt writes schema 2 with measurements and alwaysMeasuredPaths including baseline', () => {
+describe('receipt schemas: new receipts are strict, older ones stay readable', () => {
+    test('buildReceipt writes schema 1, the form every CLI version judges strictly, and records nothing a run claims to have measured', () => {
         const head = g('rev-parse', 'HEAD');
+        const measurement = {
+            inputs: ['src/**/*.ts'], packageRootRel: '', inputDigest: `sha256:${'1'.repeat(64)}`,
+            sensorFingerprint: `sha256:${'2'.repeat(64)}`, measuredPaths: ['src/a.ts'],
+        };
         const r = buildReceipt({
             commit: head,
             ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '9.21.0',
-            output: {
-                overall: 'pass',
-                sensors: [{
-                    name: 'lint',
-                    status: 'pass',
-                    errors: [],
-                    measurement: {
-                        inputs: ['src/**/*.ts'],
-                        packageRootRel: '',
-                        inputDigest: `sha256:${'1'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                        measuredPaths: ['src/a.ts', '.awm/sensors.json', 'package-lock.json'],
-                    },
-                }],
-            } as never,
-            alwaysMeasuredPaths: ['.awm/sensors.json', '.awm/sensors.baseline.json', 'package-lock.json'],
+            cliVersion: '9.25.0',
+            output: { overall: 'pass', sensors: [{ name: 'lint', status: 'pass', errors: [], measurement }] } as never,
         });
-        expect(r.schema).toBe(2);
+        expect(Object.keys(r).sort()).toEqual(['cliVersion', 'commit', 'digest', 'overall', 'ranAt', 'schema', 'sensors']);
+        expect(r.schema).toBe(1);
         expect(r.sensors).toEqual({ lint: 'pass' });
-        const v2 = r as SensorReceiptV2;
-        expect(v2.measurements).toEqual({
-            lint: {
-                inputs: ['src/**/*.ts'],
-                packageRootRel: '',
-                inputDigest: `sha256:${'1'.repeat(64)}`,
-                sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                measuredPaths: ['.awm/sensors.json', 'package-lock.json', 'src/a.ts'],
+        writeReceipt(root, r);
+        expect(readReceipt(root, head)).toEqual({ ok: true, receipt: r });
+    });
+
+    test('a schema-2 receipt written by an earlier CLI is still read back intact', () => {
+        const head = g('rev-parse', 'HEAD');
+        const body = {
+            schema: 2 as const,
+            commit: head,
+            ranAt: '2026-10-17T10:00:00.000Z',
+            cliVersion: '9.24.3',
+            overall: 'pass' as const,
+            sensors: { lint: 'pass' as const },
+            measurements: {
+                lint: {
+                    inputs: ['src/**/*.ts'], packageRootRel: '', inputDigest: `sha256:${'1'.repeat(64)}`,
+                    sensorFingerprint: `sha256:${'2'.repeat(64)}`, measuredPaths: ['src/a.ts'],
+                },
             },
-        });
-        expect(v2.alwaysMeasuredPaths).toEqual(['.awm/sensors.baseline.json', '.awm/sensors.json', 'package-lock.json']);
-        expect(v2.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-        expect(readReceipt(root, (() => { writeReceipt(root, r); return head; })()).ok).toBe(true);
+            alwaysMeasuredPaths: ['.awm/sensors.baseline.json'],
+        };
+        const receipt = { ...body, digest: computeReceiptDigest(body) };
+        writeReceipt(root, receipt);
+        expect(readReceipt(root, head)).toEqual({ ok: true, receipt });
     });
 
     test('schema 1 receipts remain readable', () => {
@@ -1012,56 +979,6 @@ describe('RF-4.3 receipt schema 2', () => {
         };
         expect(computeReceiptDigest(measuredChanged)).not.toBe(d);
         expect(computeReceiptDigest(alwaysChanged)).not.toBe(d);
-    });
-
-    test('RF-4.6 helper: relaxation only when every recorded sensor has authored inputs', () => {
-        expect(allowsUnmeasuredRelaxation({
-            schema: 2,
-            commit: 'a'.repeat(40),
-            ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '1',
-            overall: 'pass',
-            sensors: { lint: 'pass', test: 'pass' },
-            measurements: {
-                lint: {
-                    inputs: ['src/**'],
-                    packageRootRel: '',
-                    inputDigest: `sha256:${'1'.repeat(64)}`,
-                    sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                    measuredPaths: ['src/a.ts'],
-                },
-            },
-            alwaysMeasuredPaths: [],
-            digest: 'sha256:' + '0'.repeat(64),
-        })).toBe(false);
-        expect(allowsUnmeasuredRelaxation({
-            schema: 2,
-            commit: 'a'.repeat(40),
-            ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '1',
-            overall: 'pass',
-            sensors: { lint: 'pass' },
-            measurements: {
-                lint: {
-                    inputs: ['src/**'],
-                    packageRootRel: '',
-                    inputDigest: `sha256:${'1'.repeat(64)}`,
-                    sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                    measuredPaths: ['src/a.ts'],
-                },
-            },
-            alwaysMeasuredPaths: ['.awm/sensors.baseline.json'],
-            digest: 'sha256:' + '0'.repeat(64),
-        })).toBe(true);
-        expect(allowsUnmeasuredRelaxation({
-            schema: 1,
-            commit: 'a'.repeat(40),
-            ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '1',
-            overall: 'pass',
-            sensors: { lint: 'pass' },
-            digest: 'sha256:' + '0'.repeat(64),
-        })).toBe(false);
     });
 
     test('readReceipt rejects schema-2 measurements with unsorted measuredPaths or malformed measurement shapes', () => {
@@ -1174,25 +1091,62 @@ describe('isRootManifest high-bit inode identity (RF-1.7)', () => {
     });
 });
 
-describe('a receipt attributes no guarantee to inputs that were not observed (CAC-01)', () => {
-    const measured = {
-        inputs: ['src/**'], packageRootRel: '', inputDigest: 'sha256:' + 'a'.repeat(64),
-        sensorFingerprint: 'sha256:' + 'b'.repeat(64), measuredPaths: ['src/a.ts'],
+describe('strict late commit (VAL-05): a receipt certifies the verified commit and nothing after it', () => {
+    const now = () => new Date('2026-10-17T12:00:00.000Z');
+    const REL = 'docs/changes/2026-10-17-rec.md';
+    /** A feature branch with a record created over `receipt` for its verified commit, filled and committed. */
+    const recordOver = (receipt: (head: string) => SensorReceipt): void => {
+        g('checkout', '-q', '-b', 'feat/x');
+        repo.commit({ 'src/a.ts': 'export const a = 1;\n' }, 'feat(changes): a');
+        writeReceipt(root, receipt(g('rev-parse', 'HEAD')));
+        expect(runChangeNew(root, 'rec', {}, { now }).code).toBe(0);
+        const file = path.join(root, ...REL.split('/'));
+        repo.commit({ [REL]: fs.readFileSync(file, 'utf8').split(PENDING_MARKER).join('filled') }, 'docs(changes): rec');
     };
-    const receiptFor = (measurement: Record<string, unknown>) => buildReceipt({
-        commit: 'c'.repeat(40), ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0',
-        output: { overall: 'pass', sensors: [{ name: 'lint', status: 'pass', errors: [], measurement }] } as never,
-    }) as SensorReceiptV2;
-
-    test('a complete measurement keeps the unmeasured-path relaxation', () => {
-        expect(allowsUnmeasuredRelaxation(receiptFor(measured))).toBe(true);
+    const current = (head: string): SensorReceipt => buildReceipt({
+        commit: head, ranAt: '2026-10-17T11:00:00.000Z', cliVersion: '9.25.0',
+        output: { overall: 'pass', sensors: [{ name: 'lint', status: 'pass', errors: [] }] } as never,
     });
+    /** What an earlier CLI wrote when every sensor declared inputs: the form that used to relax late paths. */
+    const measured = (head: string): SensorReceipt => {
+        const body = {
+            schema: 2 as const, commit: head, ranAt: '2026-10-17T11:00:00.000Z', cliVersion: '9.24.3',
+            overall: 'pass' as const, sensors: { lint: 'pass' as const },
+            measurements: {
+                lint: {
+                    inputs: ['src/**/*.ts'], packageRootRel: '', inputDigest: `sha256:${'1'.repeat(64)}`,
+                    sensorFingerprint: `sha256:${'2'.repeat(64)}`, measuredPaths: ['src/a.ts'],
+                },
+            },
+            alwaysMeasuredPaths: ['.awm/sensors.baseline.json'],
+        };
+        return { ...body, digest: computeReceiptDigest(body) };
+    };
+    const validate = () => {
+        const result = runChangeValidate(root, undefined, { json: true });
+        const report = JSON.parse(result.stdout) as { state: string; records: Array<{ diagnostics: Array<{ code: string; message: string }> }> };
+        const late = report.records[0].diagnostics.filter((d) => d.code === 'code-changed-after-verification');
+        return { state: report.state, lateAfterVerified: late.map((d) => d.message).join('\n') };
+    };
 
-    test('a measurement with unobserved inputs is left out, so validation stays strict', () => {
-        const receipt = receiptFor({ ...measured, unobserved: true });
-        expect(receipt.measurements).toEqual({});
-        expect(receipt.sensors).toEqual({ lint: 'pass' });
-        expect(allowsUnmeasuredRelaxation(receipt)).toBe(false);
+    describe.each([['a current receipt', current], ['a receipt carrying measurements', measured]])('%s', (_name, receipt) => {
+        test('the record itself, committed after the run, is not late', () => {
+            recordOver(receipt);
+            expect(validate()).toEqual({ state: 'valid', lateAfterVerified: '' });
+        });
+
+        test.each([
+            ['a file outside every declared pattern', 'banned.json'],
+            ['documentation', 'README.md'],
+            ['the audit log', 'docs/awm/audit/run.jsonl'],
+            ['a file next to the records', 'docs/changes-notes.md'],
+        ])('%s voids it', (_what, late) => {
+            recordOver(receipt);
+            repo.commit({ [late]: '{}\n' }, 'chore: late');
+            const { state, lateAfterVerified } = validate();
+            expect(state).toBe('invalid');
+            expect(lateAfterVerified).toContain(late);
+        });
     });
 });
 

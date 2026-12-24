@@ -12,10 +12,7 @@
  * env via explicit argv.
  *
  * Reuse (CAC-01/03): a match says the receipt corresponds to the current tree, not that
- * it may stand for a new run. No mechanical receipt is reusable today: an arbitrary command
- * can read files outside the checkout, ignored files, installed tools, the environment or
- * a service, and the CLI observes none of that. `decideMechanicalReuse` still asks the
- * common rule, so the answer says what else is wrong with a receipt.
+ * it may stand for a new run. No receipt does: see `./eligibility`.
  *
  * Scope (S4-BQ-1): `--paths` patterns are picomatch globs expanded once via
  * `resolveScopePaths` against the candidate worktree; digests then use exact
@@ -31,7 +28,6 @@ import picomatch from 'picomatch/posix';
 import { writeFileAtomicDurable } from '../atomic-file';
 import { execGit } from '../changes/git-env';
 import { redactArgv, redactText } from '../journal/redact';
-import { decideReuse, type ReuseDecision, type ReuseReceipt } from './eligibility';
 
 /** Same picomatch options as sensor input digests (`dot` + POSIX classes). */
 const SCOPE_MATCH_OPTIONS = { dot: true, posix: true } as const;
@@ -57,13 +53,6 @@ export type MechanicalRunCandidate = {
   contentDigest: string;
 };
 
-/** What the CLI saw of the run itself. Absent on receipts written before it was recorded. */
-export type MechanicalRunObservation = {
-  termination: NonNullable<ReuseReceipt['termination']>;
-  /** Digest of the same scope after the process ended; null when it could not be measured. */
-  contentDigestAfter: string | null;
-};
-
 export type MechanicalRunEvidence = {
   schema: typeof MECHANICAL_RUN_SCHEMA;
   id: string;
@@ -75,7 +64,6 @@ export type MechanicalRunEvidence = {
   exitCode: number;
   resultSummary: string;
   scope: MechanicalRunScope;
-  observed?: MechanicalRunObservation;
   integrityDigest: string;
 };
 
@@ -112,12 +100,6 @@ function canonicalBody(body: MechanicalRunBody): string {
       declared: [...body.scope.declared],
       resolved: [...body.scope.resolved],
     },
-    ...(body.observed === undefined ? {} : {
-      observed: {
-        termination: body.observed.termination,
-        contentDigestAfter: body.observed.contentDigestAfter,
-      },
-    }),
   });
 }
 
@@ -159,24 +141,11 @@ function validateScope(value: unknown): MechanicalRunScope {
   return { declared, resolved };
 }
 
-function validateObserved(value: unknown): MechanicalRunObservation {
-  const observed = record(value, 'observed');
-  keys(observed, 'observed', ['termination', 'contentDigestAfter']);
-  const { termination, contentDigestAfter } = observed;
-  if (termination !== 'exited' && termination !== 'signal' && termination !== 'timeout' && termination !== 'spawn-failed') {
-    throw new Error('observed.termination is invalid');
-  }
-  if (contentDigestAfter !== null && (typeof contentDigestAfter !== 'string' || !DIGEST_SHA.test(contentDigestAfter))) {
-    throw new Error('observed.contentDigestAfter must be sha256:<hex> or null');
-  }
-  return { termination, contentDigestAfter };
-}
-
 /** Strict durable-boundary validator (RF-3.1 / RF-3.6 / RF-3.7 / RF-E.1). */
 export function validateMechanicalRunEvidence(input: unknown): MechanicalRunEvidence {
   const value = record(input, 'mechanical run evidence');
   keys(value, 'mechanical run evidence', [
-    'schema', 'id', 'ranAt', 'durationMs', 'candidate', 'argv', 'cwd', 'exitCode', 'resultSummary', 'scope', 'observed', 'integrityDigest',
+    'schema', 'id', 'ranAt', 'durationMs', 'candidate', 'argv', 'cwd', 'exitCode', 'resultSummary', 'scope', 'integrityDigest',
   ]);
   if (value.schema !== MECHANICAL_RUN_SCHEMA) throw new Error('mechanical run evidence schema must be mechanical-run-evidence/v1');
   if (typeof value.id !== 'string' || !DIGEST_HEX.test(value.id)) throw new Error('id must be a SHA-256 hex digest');
@@ -224,7 +193,6 @@ export function validateMechanicalRunEvidence(input: unknown): MechanicalRunEvid
     exitCode: value.exitCode,
     resultSummary: value.resultSummary,
     scope,
-    ...(value.observed === undefined ? {} : { observed: validateObserved(value.observed) }),
   };
   const expected = computeIntegrityDigest(body);
   if (value.integrityDigest !== expected) throw new Error('integrityDigest mismatch (tampered or corrupt receipt)');
@@ -470,7 +438,6 @@ export function sealMechanicalRunEvidence(input: Omit<MechanicalRunBody, 'id' | 
     exitCode: input.exitCode,
     resultSummary: input.resultSummary,
     scope: input.scope,
-    ...(input.observed === undefined ? {} : { observed: input.observed }),
   };
   const id = crypto.createHash('sha256').update(JSON.stringify(withoutId)).digest('hex');
   const body: MechanicalRunBody = { ...withoutId, id };
@@ -490,46 +457,4 @@ export function readMechanicalRunEvidenceFile(filePath: string): MechanicalRunEv
     throw new Error('receipt is not valid UTF-8 JSON');
   }
   return validateMechanicalRunEvidence(parsed);
-}
-
-/**
- * Whether a receipt may stand for running `expected` now (design §5.3). `expected.scope`
- * is the declared selection the caller asks for; empty asks for the whole tree. The answer
- * is never `reusable`: the selection narrows the digest, not what the command reads.
- */
-export function decideMechanicalReuse(
-  root: string,
-  evidence: MechanicalRunEvidence,
-  expected: { argv: string[]; cwd: string; scope: string[] },
-): ReuseDecision {
-  if (typeof root !== 'string' || root.length === 0) throw new Error('reuse root must be a non-empty string');
-  if (!expected || !Array.isArray(expected.argv) || !Array.isArray(expected.scope) || typeof expected.cwd !== 'string') {
-    throw new Error('reuse requires the expected argv, cwd and scope');
-  }
-  const rootReal = fs.realpathSync(root);
-  const inside = (cwd: string): string | null => {
-    const relative = path.relative(rootReal, fs.realpathSync(cwd));
-    return relative.startsWith('..') || path.isAbsolute(relative) ? null : relative.split(path.sep).join('/') || '.';
-  };
-  const selection = (patterns: readonly string[]): string => (patterns.length === 0 ? 'full' : JSON.stringify([...patterns].sort()));
-  const declared = expected.scope.map((p, i) => assertSafeRepoRel(p, `expected.scope[${i}]`));
-  const observed = evidence.observed;
-  return decideReuse(
-    { command: JSON.stringify(redactMechanicalArgv(expected.argv)), cwd: inside(expected.cwd) ?? '<outside the expected checkout>', scope: selection(declared), guarantee: 'mechanical' },
-    // Nothing the CLI observes bounds what an arbitrary command reads.
-    { environment: null, inputs: null, baseline: null },
-    {
-      command: JSON.stringify(evidence.argv),
-      cwd: inside(evidence.cwd) ?? '<outside this checkout>',
-      // Literals sealed without patterns are still a selection, not the whole tree.
-      scope: selection(evidence.scope.declared.length > 0 ? evidence.scope.declared : evidence.scope.resolved),
-      guarantee: 'mechanical',
-      environment: null,
-      inputsBefore: evidence.candidate.contentDigest,
-      inputsAfter: observed?.contentDigestAfter ?? null,
-      baseline: null,
-      termination: observed?.termination ?? null,
-      outcome: evidence.exitCode === 0 ? 'success' : 'error',
-    },
-  );
 }

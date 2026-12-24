@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { cloneRepo, makeRepo, type TestRepo } from '../../core/changes/helpers';
 import { runChangeNew, runChangeValidate, type ValidateOpts } from '../../../src/commands/change';
-import { buildReceipt, writeReceipt, type SensorReceiptMeasurement } from '../../../src/core/changes/receipt';
+import { computeReceiptDigest, writeReceipt, type SensorReceiptMeasurement, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import * as gitModule from '../../../src/core/changes/git';
@@ -54,32 +54,22 @@ function measurement(overrides: Partial<SensorReceiptMeasurement> = {}): SensorR
     };
 }
 
+/** A schema-2 receipt as an earlier CLI wrote it, measurements and all. */
 function writeSchema2Receipt(args: {
     sensors: string[];
     measurements?: Record<string, SensorReceiptMeasurement>;
-    alwaysMeasuredPaths?: string[];
 }): void {
-    const head = repo.git('rev-parse', 'HEAD');
-    const sensors = args.sensors.map((name) => ({
-        name,
-        status: 'pass' as const,
-        errors: [],
-        ...(args.measurements?.[name]
-            ? { measurement: args.measurements[name] }
-            : {}),
-    }));
-    writeReceipt(repo.root, buildReceipt({
-        commit: head,
+    const body: Omit<SensorReceiptV2, 'digest'> = {
+        schema: 2,
+        commit: repo.git('rev-parse', 'HEAD'),
         ranAt: '2026-10-17T11:00:00.000Z',
         cliVersion: '9.21.0',
-        output: { overall: 'pass', sensors } as never,
-        alwaysMeasuredPaths: args.alwaysMeasuredPaths ?? [
-            '.awm/sensors.json',
-            '.awm/sensors.baseline.json',
-            'cli/package.json',
-            'cli/package-lock.json',
-        ],
-    }));
+        overall: 'pass',
+        sensors: Object.fromEntries(args.sensors.map((name) => [name, 'pass' as const])),
+        measurements: Object.fromEntries(Object.entries(args.measurements ?? {}).map(([name, m]) => [name, { ...m, measuredPaths: [...m.measuredPaths].sort() }])),
+        alwaysMeasuredPaths: ['.awm/sensors.baseline.json', '.awm/sensors.json', 'cli/package-lock.json', 'cli/package.json'],
+    };
+    writeReceipt(repo.root, { ...body, digest: computeReceiptDigest(body) });
 }
 
 function commitRecord(slug = 'rec', receipt: () => void = () => writeSchema2Receipt({
@@ -107,15 +97,15 @@ function diag(r: CommandResult, code: string, field: string | undefined): Diag {
     return found[0];
 }
 
-describe('RF-4.5/4.6 schema 2 unmeasured late paths', () => {
-    test('RF-4.5: README-only after verify is OK when every sensor had authored inputs', () => {
+describe('VAL-05 late paths under a schema-2 receipt from an earlier CLI', () => {
+    test('README-only after verify fails even when every sensor had authored inputs', () => {
         commitRecord();
-        repo.commit({ 'README.md': '# docs only\n' }, 'docs: readme');
-        expect(codesOf(run())).not.toContain('code-changed-after-verification');
         expect(report(run()).state).toBe('valid');
+        repo.commit({ 'README.md': '# docs only\n' }, 'docs: readme');
+        expect(diag(run(), 'code-changed-after-verification', undefined).message).toContain('README.md');
     });
 
-    test('RF-4.6: any sensor without authored inputs keeps schema-1 late rules (README fails)', () => {
+    test('RF-4.6: a sensor without a measurement changes nothing: README fails', () => {
         commitRecord('rec', () => writeSchema2Receipt({
             sensors: ['lint', 'test'],
             measurements: { lint: measurement() }, // test has no measurement / no authored inputs
@@ -125,15 +115,14 @@ describe('RF-4.5/4.6 schema 2 unmeasured late paths', () => {
         expect(diag(run(), 'code-changed-after-verification', undefined).message).toContain('README.md');
     });
 
-    test('RF-4.5: measured path late still fails when relaxation applies', () => {
+    test('a measured path changed late fails', () => {
         commitRecord();
         repo.commit({ 'cli/src/a.ts': '2' }, 'fix: measured');
         expect(codesOf(run())).toContain('code-changed-after-verification');
         expect(diag(run(), 'code-changed-after-verification', undefined).message).toContain('cli/src/a.ts');
     });
 
-    test('RF-4.5: NEW file matching authored inputs globs after verify fails (not frozen measuredPaths only)', () => {
-        // Certify with measuredPaths frozen to a.ts only; a later matching source must still count.
+    test('a new source file after verify fails', () => {
         commitRecord('rec', () => writeSchema2Receipt({
             sensors: ['lint'],
             measurements: {
@@ -149,21 +138,21 @@ describe('RF-4.5/4.6 schema 2 unmeasured late paths', () => {
         expect(diag(run(), 'code-changed-after-verification', undefined).message).toContain('cli/src/brand-new.ts');
     });
 
-    test('RF-4.5: sensors.json late fails (always-measured)', () => {
+    test('sensors.json changed late fails', () => {
         commitRecord();
         repo.commit({ '.awm/sensors.json': '{"schemaVersion":2,"pack":"js-ts","sensors":{"lint":{"enabled":false}}}' }, 'chore: sensors');
         expect(codesOf(run())).toContain('code-changed-after-verification');
         expect(diag(run(), 'code-changed-after-verification', undefined).message).toContain('.awm/sensors.json');
     });
 
-    test('RF-4.5: lockfile late fails (always-measured)', () => {
+    test('a lockfile changed late fails', () => {
         commitRecord();
         repo.commit({ 'cli/package-lock.json': '{"lockfileVersion":3,"x":1}' }, 'chore: lock');
         expect(codesOf(run())).toContain('code-changed-after-verification');
         expect(diag(run(), 'code-changed-after-verification', undefined).message).toContain('cli/package-lock.json');
     });
 
-    test('RF-4.5: baseline.json late fails (validate always-measured includes baseline, unlike cache)', () => {
+    test('the baseline changed late fails', () => {
         commitRecord();
         repo.commit({ '.awm/sensors.baseline.json': '{"lint":[]}' }, 'chore: baseline');
         expect(codesOf(run())).toContain('code-changed-after-verification');
@@ -188,8 +177,6 @@ describe('RF-4.5/4.6 schema 2 unmeasured late paths', () => {
 
     test('schema 1 receipts keep strict late rules (only docs/changes carved out)', () => {
         const head = repo.git('rev-parse', 'HEAD');
-        // Force a schema-1 write through the legacy shape helper used by older tests.
-        const { writeReceipt: write, computeReceiptDigest } = require('../../../src/core/changes/receipt') as typeof import('../../../src/core/changes/receipt');
         const body = {
             schema: 1 as const,
             commit: head,
@@ -198,9 +185,7 @@ describe('RF-4.5/4.6 schema 2 unmeasured late paths', () => {
             overall: 'pass' as const,
             sensors: { lint: 'pass' as const },
         };
-        // buildReceipt now yields schema 2; write a raw schema-1 receipt for this fixture.
-        const digest = computeReceiptDigest(body as never);
-        write(repo.root, { ...body, digest } as never);
+        writeReceipt(repo.root, { ...body, digest: computeReceiptDigest(body) });
         expect(runChangeNew(repo.root, 'rec', {}, { now }).code).toBe(0);
         fs.writeFileSync(abs(REL), fs.readFileSync(abs(REL), 'utf8').split(PENDING_MARKER).join('filled'));
         repo.git('add', '-A');
@@ -221,12 +206,11 @@ describe('RF-4.5/4.6 schema 2 unmeasured late paths', () => {
 });
 
 describe('RF-4.7 change new remedy honesty', () => {
-    test('missing HEAD receipt remedy names full-gate sensors run and does not claim every binary must re-exec', () => {
+    test('missing HEAD receipt remedy names full-gate sensors run and promises no reuse', () => {
         const r = runChangeNew(repo.root, 'rec', {}, { now });
         expect(r.code).toBe(2);
         expect(r.stderr).toMatch(/^receipt-missing: /);
         expect(r.stderr).toMatch(/full-gate awm sensors run/);
-        expect(r.stderr.toLowerCase()).not.toMatch(/every tool|re-exec|reexecute|must re-run every/);
-        expect(r.stderr).toMatch(/cache/i);
+        expect(r.stderr.toLowerCase()).not.toMatch(/cache|reuse/);
     });
 });

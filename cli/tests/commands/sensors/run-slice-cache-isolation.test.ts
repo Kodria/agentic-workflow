@@ -2,12 +2,6 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import {
-    cacheFileName,
-    computeSensorFingerprint,
-    digestSortedSlicePaths,
-} from '../../../src/commands/sensors/result-cache';
-
 const mockRunStructuredCommand = jest.fn();
 const mockRunCommand = jest.fn();
 jest.mock('../../../src/commands/sensors/exec', () => ({
@@ -51,7 +45,8 @@ function git(cwd: string, args: string[]): string {
     });
 }
 
-describe('runSensors scoped vs full cache isolation (RF-2.1, RF-2.2, RF-2.3, RF-2.5, RF-2.6)', () => {
+// A slice and the full set are different requests, and neither is answered by an earlier run (CAC-04).
+describe('a slice run does not answer a full request (CAC-01, CAC-04)', () => {
     let project: string;
     let home: string;
     const version = '10.0.0';
@@ -59,8 +54,8 @@ describe('runSensors scoped vs full cache isolation (RF-2.1, RF-2.2, RF-2.3, RF-
     const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
 
     function writeFixture() {
-        project = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-slice-cache-'));
-        home = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-slice-cache-home-'));
+        project = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-slice-full-'));
+        home = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-slice-full-home-'));
         process.env.HOME = home;
         process.env.AWM_HOME = path.join(home, '.awm');
         fs.mkdirSync(process.env.AWM_HOME, { recursive: true });
@@ -177,421 +172,89 @@ describe('runSensors scoped vs full cache isolation (RF-2.1, RF-2.2, RF-2.3, RF-
     const load = () => require('../../../src/commands/sensors/run');
     const byName = (out: { sensors: Array<{ name: string }> }) =>
         Object.fromEntries(out.sensors.map((s: { name: string }) => [s.name, s])) as Record<string, any>;
-    const cacheFiles = () => {
-        const runs = path.join(project, '.awm', 'sensors', 'runs');
-        return fs.existsSync(runs) ? fs.readdirSync(runs).filter((n) => n.startsWith('cache-')) : [];
+    const runs = () => {
+        const directory = path.join(project, '.awm', 'sensors', 'runs');
+        return fs.existsSync(directory) ? fs.readdirSync(directory) : [];
     };
-    /** Count real sensor executes; ignore compatibility `--version` probes. */
-    const mutationExecCount = () => mockRunStructuredCommand.mock.calls.filter(
+    /** Real sensor executions of one executable; compatibility `--version` probes do not count. */
+    const spawns = (executable: string) => mockRunStructuredCommand.mock.calls.filter(
         (c: unknown[]) => {
             const cmd = c[0] as { executable?: string; args?: string[] };
-            if (cmd?.executable !== 'stryker-slice' && cmd?.executable !== 'stryker-full') return false;
-            if (Array.isArray(cmd.args) && cmd.args.length === 1 && cmd.args[0] === '--version') return false;
-            return true;
+            return cmd?.executable === executable && !(Array.isArray(cmd.args) && cmd.args.length === 1 && cmd.args[0] === '--version');
         },
     ).length;
+    const slice = () => load().runSensors({ cwd: project, slice: true, base: 'slice-base' });
+    const full = () => load().runSensors({ cwd: project });
+    const packFile = () => path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
+    const editPack = (edit: (pack: any) => void) => {
+        const pack = JSON.parse(fs.readFileSync(packFile(), 'utf8'));
+        edit(pack);
+        fs.writeFileSync(packFile(), JSON.stringify(pack));
+    };
+    const NOT_ENUMERABLE = { reusable: false, reason: 'unknown-inputs', detail: 'inputs-not-enumerable' };
 
-    it('RF-2.1/2.2: second identical --slice --base run hits scoped cache (cached:true)', async () => {
-        const { runSensors } = load();
-        const first = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(byName(first).mutation).toMatchObject({ status: 'pass' });
-        expect(byName(first).mutation.cached).toBeUndefined();
-        expect(mutationExecCount()).toBe(1);
+    it('full set: after a slice, the full request runs the full command and every sensor again', async () => {
+        expect(byName(await slice()).mutation).toMatchObject({ status: 'pass', scope: 'slice' });
+        expect(spawns('stryker-slice')).toBe(1);
+        expect(spawns('stryker-full')).toBe(0);
+        expect(spawns('live-eslint')).toBe(1);
 
-        mockRunStructuredCommand.mockClear();
-        const second = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(mutationExecCount()).toBe(0);
-        expect(byName(second).mutation).toMatchObject({
-            status: 'pass',
-            cached: true,
-            cacheProvenance: expect.objectContaining({
-                inputDigest: expect.stringMatching(/^sha256:/),
-                sensorFingerprint: expect.stringMatching(/^sha256:/),
-            }),
-        });
-        expect(second.overall).toBe('pass');
+        const after = byName(await full());
+
+        expect(spawns('stryker-full')).toBe(1);
+        expect(spawns('stryker-slice')).toBe(1);
+        // lint ran a complete command during the slice and still runs again.
+        expect(spawns('live-eslint')).toBe(2);
+        expect(after.mutation).toMatchObject({ status: 'pass' });
+        expect(after.mutation.scope).toBeUndefined();
+        expect(after.mutation.reuse).toEqual(NOT_ENUMERABLE);
+        expect(after.lint.reuse).toEqual(NOT_ENUMERABLE);
     });
 
-    it('RF-1.8/A6: scoped cache hit still exposes scope + files + scopeReason drop diagnostics', async () => {
+    it('a control the slice omitted is deferred there and runs in the full request', async () => {
+        editPack((pack) => { delete pack.sensors.mutation.variants[0].sliceCommand; });
+
+        const partial = byName(await slice()).mutation;
+        expect(partial.status).toBe('skipped');
+        expect(partial.reuse).toEqual({ reusable: false, reason: 'deferred' });
+
+        const complete = byName(await full()).mutation;
+        expect(complete).toMatchObject({ status: 'pass' });
+        expect(complete.reuse).toEqual(NOT_ENUMERABLE);
+        expect(spawns('stryker-full')).toBe(1);
+    });
+
+    it('two identical slice requests each run, with the same drop diagnostics (RF-1.8)', async () => {
         mockChangedFiles.mockReturnValue({ files: ['src/a.ts', '../escape.ts', '/etc/passwd'] });
-        const { runSensors } = load();
-        const first = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        const cold = byName(first).mutation;
-        expect(cold).toMatchObject({
-            status: 'pass',
-            scope: 'slice',
-            execution: expect.objectContaining({
-                files: 1,
-                scopeReason: expect.stringMatching(/dropped \d+ path\(s\) outside packageRoot/i),
-                requestedScope: 'slice',
-                effectiveScope: 'slice',
-            }),
-        });
-        expect(cold.cached).toBeUndefined();
-        expect(mutationExecCount()).toBe(1);
+        const results = [byName(await slice()).mutation, byName(await slice()).mutation];
 
-        mockRunStructuredCommand.mockClear();
-        const second = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(mutationExecCount()).toBe(0);
-        const hit = byName(second).mutation;
-        expect(hit).toMatchObject({
-            status: 'pass',
-            cached: true,
-            scope: 'slice',
-            execution: expect.objectContaining({
-                files: 1,
-                scopeReason: expect.stringMatching(/dropped \d+ path\(s\) outside packageRoot/i),
-                requestedScope: 'slice',
-                effectiveScope: 'slice',
-            }),
-        });
-    });
-
-    it('RF-2.1: changing only a test file under inputs forces scoped miss', async () => {
-        const { runSensors } = load();
-        await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(mutationExecCount()).toBe(1);
-
-        mockRunStructuredCommand.mockClear();
-        const hit = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(byName(hit).mutation).toMatchObject({ status: 'pass', cached: true });
-        expect(mutationExecCount()).toBe(0);
-
-        fs.writeFileSync(path.join(project, 'tests', 'a.test.ts'), 'export const t = 99;\n');
-        mockRunStructuredCommand.mockClear();
-        mockRunStructuredCommand.mockResolvedValue(ok());
-        const miss = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(mutationExecCount()).toBe(1);
-        expect(byName(miss).mutation.cached).toBeUndefined();
-        expect(byName(miss).mutation.status).toBe('pass');
-    });
-
-    it('A5: changing content of a slice file outside inputs forces scoped miss', async () => {
-        // Narrow inputs so src/a.ts is in slice argv but NOT in inputs digests.
-        const sensorsPath = path.join(project, '.awm', 'sensors.json');
-        const manifest = JSON.parse(fs.readFileSync(sensorsPath, 'utf8'));
-        manifest.sensors.mutation.inputs = ['tests/**/*.ts'];
-        fs.writeFileSync(sensorsPath, JSON.stringify(manifest));
-        const packPath = path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
-        const pack = JSON.parse(fs.readFileSync(packPath, 'utf8'));
-        pack.sensors.mutation.variants[0].inputs = ['tests/**/*.ts'];
-        fs.writeFileSync(packPath, JSON.stringify(pack));
-        git(project, ['add', '-A']);
-        git(project, ['commit', '-qm', 'narrow-inputs']);
-
-        const { runSensors } = load();
-        await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(mutationExecCount()).toBe(1);
-        mockRunStructuredCommand.mockClear();
-        const hit = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(byName(hit).mutation).toMatchObject({ status: 'pass', cached: true });
-        expect(mutationExecCount()).toBe(0);
-
-        fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export const a = 42;\n');
-        mockRunStructuredCommand.mockClear();
-        mockRunStructuredCommand.mockResolvedValue(ok());
-        const miss = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(mutationExecCount()).toBe(1);
-        expect(byName(miss).mutation.cached).toBeUndefined();
-    });
-
-    it('RF-2.2: scoped fingerprint includes mode/sliceCommand/paths; dropping them collapses keys (mutation RED)', () => {
-        const slicePathsDigest = digestSortedSlicePaths(['src/a.ts']);
-        const otherPathsDigest = digestSortedSlicePaths(['src/b.ts']);
-        expect(slicePathsDigest).not.toEqual(otherPathsDigest);
-        const live = {
-            variantId: 'stryker',
-            cliVersion: '9.99.0-test',
-            inputs: INPUTS,
-            toolVersion: '1.0.0',
-            runtimeVersion: process.versions.node,
-        };
-        const fullFp = computeSensorFingerprint({
-            ...live,
-            command: FULL_COMMAND,
-        });
-        const scopedFp = computeSensorFingerprint({
-            ...live,
-            command: FULL_COMMAND,
-            cacheMode: 'slice',
-            sliceCommand: SLICE_COMMAND,
-            slicePathsDigest,
-        });
-        const scopedFpOtherPaths = computeSensorFingerprint({
-            ...live,
-            command: FULL_COMMAND,
-            cacheMode: 'slice',
-            sliceCommand: SLICE_COMMAND,
-            slicePathsDigest: otherPathsDigest,
-        });
-        expect(scopedFp).not.toBeNull();
-        expect(fullFp).not.toBeNull();
-        expect(scopedFp).not.toEqual(fullFp);
-        expect(scopedFp).not.toEqual(scopedFpOtherPaths);
-
-        // Mutation: omit mode + slice fields → key collapses toward a non-scoped shape.
-        const collapsed = computeSensorFingerprint({
-            ...live,
-            command: FULL_COMMAND,
-        });
-        expect(collapsed).toEqual(fullFp);
-        expect(collapsed).not.toEqual(scopedFp);
-
-        const fullKey = cacheFileName({
-            sensorId: 'mutation',
-            projectKey: 'proj',
-            sensorFingerprint: fullFp!,
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-        });
-        const scopedKey = cacheFileName({
-            sensorId: 'mutation',
-            projectKey: 'proj',
-            sensorFingerprint: scopedFp!,
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-        });
-        expect(scopedKey).not.toEqual(fullKey);
-    });
-
-    it('RF-2.2: after scoped pass, full gate never reports a hit sourced from the scoped entry', async () => {
-        const { runSensors } = load();
-        const slice1 = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(byName(slice1).mutation.status).toBe('pass');
-        const sliceFp = byName(slice1).mutation.measurement?.sensorFingerprint
-            ?? byName(slice1).mutation.cacheProvenance?.sensorFingerprint;
-
-        mockRunStructuredCommand.mockClear();
-        const slice2 = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(byName(slice2).mutation).toMatchObject({ cached: true });
-        const scopedHitFp = byName(slice2).mutation.cacheProvenance.sensorFingerprint;
-
-        mockRunStructuredCommand.mockClear();
-        mockRunStructuredCommand.mockResolvedValue(ok());
-        const full = await runSensors({ cwd: project, useCache: true });
-        const mutation = byName(full).mutation;
-        expect(mutation.cached).toBeUndefined();
-        expect(mutationExecCount()).toBeGreaterThanOrEqual(1);
-        expect(structuredMutationExe()).toContain('stryker-full');
-        const fullFp = mutation.measurement?.sensorFingerprint;
-        expect(fullFp).toEqual(expect.stringMatching(/^sha256:/));
-        expect(fullFp).not.toEqual(scopedHitFp);
-        if (sliceFp) expect(fullFp).not.toEqual(sliceFp);
-    });
-
-    function structuredMutationExe(): string[] {
-        return mockRunStructuredCommand.mock.calls
-            .map((c: unknown[]) => c[0] as { executable?: string; args?: string[] })
-            .filter((cmd) => {
-                if (typeof cmd?.executable !== 'string' || !cmd.executable.startsWith('stryker-')) return false;
-                if (Array.isArray(cmd.args) && cmd.args.length === 1 && cmd.args[0] === '--version') return false;
-                return true;
-            })
-            .map((cmd) => cmd.executable as string);
-    }
-
-    it('RF-2.3: full-gate with unchanged inputs still hits full cache (#236 regression)', async () => {
-        const { runSensors } = load();
-        const first = await runSensors({ cwd: project, useCache: true });
-        expect(byName(first).mutation).toMatchObject({ status: 'pass' });
-        expect(byName(first).mutation.cached).toBeUndefined();
-        expect(mutationExecCount()).toBe(1);
-        expect(cacheFiles().length).toBeGreaterThan(0);
-
-        mockRunStructuredCommand.mockClear();
-        const hit = await runSensors({ cwd: project, useCache: true });
-        expect(byName(hit).mutation).toMatchObject({
-            status: 'pass',
-            cached: true,
-            cacheProvenance: expect.objectContaining({
-                sensorFingerprint: expect.stringMatching(/^sha256:/),
-            }),
-        });
-        expect(byName(hit).lint).toMatchObject({ status: 'pass', cached: true });
-        expect(mutationExecCount()).toBe(0);
-    });
-
-    it('RF-2.6: --changed still does not write full cache', async () => {
-        const { runSensors } = load();
-        await runSensors({ cwd: project, useCache: true, changed: true });
-        expect(cacheFiles()).toEqual([]);
-    });
-
-    it('RF-2.5: overall pass requires every selected sensor executed or valid same-mode cache hit', async () => {
-        const { runSensors } = load();
-        const { timedOut } = require('./exec-fixtures');
-        const first = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(first.overall).toBe('pass');
-        for (const s of first.sensors) {
-            expect(['pass', 'skipped']).toContain(s.status);
-            if (s.status === 'pass') expect(s.cached).toBeUndefined();
-        }
-
-        mockRunStructuredCommand.mockClear();
-        const second = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(second.overall).toBe('pass');
-        const mutation = byName(second).mutation;
-        expect(mutation).toMatchObject({ status: 'pass', cached: true });
-        // Killing assert: overall pass ⇒ every non-skipped sensor is pass (same-mode hit or exec).
-        for (const s of second.sensors) {
-            if (s.status === 'skipped') continue;
-            expect(s.status).toBe('pass');
-        }
-
-        // Kill false overall-pass: a timed-out slice sensor must demote overall.
-        mockRunStructuredCommand.mockClear();
-        mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string; args?: string[] }) => {
-            if (cmd?.executable === 'stryker-slice' && !(Array.isArray(cmd.args) && cmd.args[0] === '--version')) {
-                return timedOut();
-            }
-            return ok();
-        });
-        // Force miss by changing inputs so the prior scoped hit cannot greenwash a timeout.
-        fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export const a = 2;\n');
-        const failed = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        const failedMutation = byName(failed).mutation;
-        expect(failedMutation.status).not.toBe('pass');
-        expect(failedMutation.cached).toBeUndefined();
-        expect(failed.overall).not.toBe('pass');
-        // A subsequent identical timeout must not suddenly report overall pass via cache.
-        mockRunStructuredCommand.mockClear();
-        mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string; args?: string[] }) => {
-            if (cmd?.executable === 'stryker-slice' && !(Array.isArray(cmd.args) && cmd.args[0] === '--version')) {
-                return timedOut();
-            }
-            return ok();
-        });
-        const again = await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        expect(byName(again).mutation.status).not.toBe('pass');
-        expect(byName(again).mutation.cached).toBeUndefined();
-        expect(again.overall).not.toBe('pass');
-    });
-
-    it('readOnly / useCache:false / ignoreBaseline: no scoped or full cache IO', async () => {
-        const { runSensors } = load();
-        await runSensors({ cwd: project, slice: true, base: 'slice-base' });
-        expect(cacheFiles()).toEqual([]);
-
-        mockRunStructuredCommand.mockClear();
-        await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true, readOnly: true });
-        expect(cacheFiles()).toEqual([]);
-
-        mockRunStructuredCommand.mockClear();
-        await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true, ignoreBaseline: true });
-        expect(cacheFiles()).toEqual([]);
-
-        mockRunStructuredCommand.mockClear();
-        await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: false });
-        expect(cacheFiles()).toEqual([]);
-    });
-
-    describe('two different executions over the same paths do not share a result (CAC-01, CAC-04)', () => {
-        const slice = () => load().runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-        const packFile = () => path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
-        const editPack = (edit: (pack: any) => void) => {
-            const pack = JSON.parse(fs.readFileSync(packFile(), 'utf8'));
-            edit(pack);
-            fs.writeFileSync(packFile(), JSON.stringify(pack));
-        };
-        const rerunsAfter = async (change: () => void) => {
-            await slice();
-            mockRunStructuredCommand.mockClear();
-            expect(byName(await slice()).mutation).toMatchObject({ cached: true });
-            change();
-            mockRunStructuredCommand.mockClear();
-            const after = await slice();
-            expect(mutationExecCount()).toBe(1);
-            expect(byName(after).mutation.cached).toBeUndefined();
-        };
-
-        it('another slice variant', () => rerunsAfter(() => editPack((pack) => {
-            pack.sensors.mutation.variants[0].sliceCommand.args = ['run', '--incremental', '--mutate', '{files}'];
-        })));
-
-        it('another formatter for the same command', () => rerunsAfter(() => editPack((pack) => {
-            pack.sensors.mutation.variants[0].formatter = 'exit-code';
-        })));
-
-        it('a certification that no longer covers the tool version', () => rerunsAfter(() => editPack((pack) => {
-            pack.sensors.mutation.variants[0].certifiedRange = '>=99';
-            pack.sensors.mutation.variants[0].requirements.toolRange = '>=0';
-        })));
-
-        it('a slice file outside inputs that the run itself changed is not certified', async () => {
-            editPack((pack) => { pack.sensors.mutation.variants[0].inputs = ['tests/**/*.ts']; });
-            const manifestFile = path.join(project, '.awm', 'sensors.json');
-            const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
-            manifest.sensors.mutation.inputs = ['tests/**/*.ts'];
-            fs.writeFileSync(manifestFile, JSON.stringify(manifest));
-            const source = path.join(project, 'src', 'a.ts');
-            mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string }) => {
-                if (cmd.executable === 'stryker-slice') fs.writeFileSync(source, 'export const a = 2;\n');
-                return ok();
+        expect(spawns('stryker-slice')).toBe(2);
+        for (const result of results) {
+            expect(result).toMatchObject({
+                status: 'pass',
+                scope: 'slice',
+                execution: expect.objectContaining({
+                    files: 1,
+                    scopeReason: expect.stringMatching(/dropped \d+ path\(s\) outside packageRoot/i),
+                    requestedScope: 'slice',
+                    effectiveScope: 'slice',
+                }),
             });
-            await slice();
-            fs.writeFileSync(source, 'export const a = 1;\n');
-            mockRunStructuredCommand.mockClear();
-            expect(byName(await slice()).mutation.cached).toBeUndefined();
-            expect(mutationExecCount()).toBe(1);
-        });
-
-        it('an input that cannot be observed keeps the measurement and disables reuse', async () => {
-            fs.writeFileSync(path.join(project, 'tests', 'big.ts'), 'x'.repeat(1024 * 1024 + 1));
-            const first = byName(await slice()).mutation;
-            expect(first.measurement).toMatchObject({ unobserved: true, inputDigest: expect.stringMatching(/^sha256:/) });
-            mockRunStructuredCommand.mockClear();
-            expect(byName(await slice()).mutation.cached).toBeUndefined();
-            expect(mutationExecCount()).toBe(1);
-        });
+            expect(result.reuse).toEqual(NOT_ENUMERABLE);
+        }
+        expect(runs()).toEqual([]);
     });
 
-    describe('a repository too large to list says why nothing is cached', () => {
-        /** Index entries without files, past the listing limit. */
-        const trackTooMany = () => {
-            const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: project, input: '', encoding: 'utf8' }).trim();
-            const lines = Array.from({ length: 140_000 }, (_, i) => `100644 ${blob}\tbulk/${String(i).padStart(120, '0')}\n`);
-            execFileSync('git', ['update-index', '--index-info'], { cwd: project, input: lines.join('') });
-        };
-        const slice = async () => byName(await load().runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true })).mutation;
+    it('a slice that times out stays not passing on the next request', async () => {
+        const { timedOut } = require('./exec-fixtures');
+        expect((await slice()).overall).toBe('pass');
+        mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string }) =>
+            (cmd?.executable === 'stryker-slice' ? timedOut() : ok()));
 
-        it('before the run: no measurement, no cache, and the result says it', async () => {
-            trackTooMany();
-            const result = await slice();
-            expect(result.status).toBe('pass');
-            expect(result.measurement).toBeUndefined();
-            expect(result.cacheDiagnostic).toMatch(/16 MiB/);
-            expect(cacheFiles()).toEqual([]);
-        }, 60_000);
-
-        it('after the run: nothing is cached, and the result says it', async () => {
-            mockRunStructuredCommand.mockImplementation(async () => { trackTooMany(); return ok(); });
-            const result = await slice();
-            expect(result.cacheDiagnostic).toMatch(/16 MiB/);
-            expect(cacheFiles()).toEqual([]);
-        }, 60_000);
-    });
-
-    describe('the full obligation accepts from the last slice only what ran in full (CAC-04)', () => {
-        it('a complete command run by a slice answers the full gate; the reduced one does not', async () => {
-            const { runSensors } = load();
-            await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
-            mockRunStructuredCommand.mockClear();
-            const full = byName(await runSensors({ cwd: project, useCache: true }));
-            expect(full.lint).toMatchObject({ status: 'pass', cached: true });
-            expect(full.mutation.cached).toBeUndefined();
-            expect(mutationExecCount()).toBe(1);
-        });
-
-        it('a control the slice omitted is still pending for the full gate', async () => {
-            const packFile = path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
-            const pack = JSON.parse(fs.readFileSync(packFile, 'utf8'));
-            delete pack.sensors.mutation.variants[0].sliceCommand;
-            fs.writeFileSync(packFile, JSON.stringify(pack));
-            const { runSensors } = load();
-            const slice = byName(await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true }));
-            expect(slice.mutation.status).toBe('skipped');
-            const full = byName(await runSensors({ cwd: project, useCache: true }));
-            expect(full.mutation).toMatchObject({ status: 'pass' });
-            expect(full.mutation.cached).toBeUndefined();
-            expect(mutationExecCount()).toBe(1);
-        });
+        for (const output of [await slice(), await slice()]) {
+            expect(byName(output).mutation.status).not.toBe('pass');
+            expect(output.overall).not.toBe('pass');
+        }
+        expect(spawns('stryker-slice')).toBe(3);
     });
 });

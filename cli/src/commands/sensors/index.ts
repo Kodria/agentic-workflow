@@ -66,15 +66,13 @@ export function registerSensorsCommand(program: Command): void {
         .option('--slice', 'run every selected sensor except bare closureOnly; opted-in sliceCommand runs on slice file scope')
         .option('--changed', 'scope sensors that support it to the files changed vs --base')
         .option('--base <ref>', 'comparison point for --changed (default: HEAD); with --slice + sliceCommand, the slice-start SHA')
-        .option('--no-cache', 'ignore fingerprint result cache and execute every selected sensor')
+        .option('--no-cache', 'accepted for compatibility: results are never reused, every selected sensor always executes')
         .action(async (opts) => {
             // R2.2b: the receipt belongs to the manifest that runs (the one `runSensors` resolves from this cwd), not to the cwd.
             const pre = isFullSelection(opts) ? captureReceiptPrecondition(findManifestDir(process.cwd()) ?? process.cwd()) : null;
             const output = await runSensors({
                 fast: opts.fast, slow: opts.slow, all: opts.all, slice: opts.slice,
                 changed: opts.changed, base: opts.base,
-                // RF-2.11: only this CLI action enables the cache (unless --no-cache).
-                useCache: opts.cache !== false,
             });
             // Emit the verdict ALWAYS — an empty `sensors` with overall:'not_certified'
             // must be visible, never a silent exit-0 that reads as "clean".

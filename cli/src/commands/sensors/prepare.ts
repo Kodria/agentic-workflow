@@ -22,8 +22,6 @@ export type PrepareRunOptions = {
     readOnly?: boolean;
     /** Operator `--slice` gate: skip bare `closureOnly`; run opted-in `sliceCommand`. */
     slice?: boolean;
-    /** When true, read/write the fingerprint result cache (RF-2.11). */
-    useCache?: boolean;
 };
 
 type RequestedScope = PreparedSensorExecution['requestedScope'];
@@ -138,7 +136,7 @@ function argvFilesForScope(
     extensions: string[] | undefined,
     worktreeRoot: string | undefined,
     deletedFiles: string[] | undefined,
-): { files: string[]; scopeReason?: string; deletedForDigest: string[] } {
+): { files: string[]; scopeReason?: string } {
     let scoped = filterByExtension(files, extensions);
     const notes: string[] = [];
     if (typeof worktreeRoot === 'string' && worktreeRoot.trim() !== '') {
@@ -148,14 +146,13 @@ function argvFilesForScope(
         }
         scoped = existing.files;
     }
-    const deletedForDigest = filterByExtension(deletedFiles ?? [], extensions);
-    if (deletedForDigest.length > 0) {
-        notes.push(`omitted ${deletedForDigest.length} deleted path(s) from argv`);
+    const deleted = filterByExtension(deletedFiles ?? [], extensions);
+    if (deleted.length > 0) {
+        notes.push(`omitted ${deleted.length} deleted path(s) from argv`);
     }
     return {
         files: scoped,
         ...(notes.length > 0 ? { scopeReason: notes.join('; ') } : {}),
-        deletedForDigest,
     };
 }
 
@@ -170,7 +167,6 @@ export function validateRunOptions(opts: PrepareRunOptions): void {
     if (opts.base !== undefined && (typeof opts.base !== 'string' || opts.base.trim() === '')) throw new Error('run option base must be a nonempty string');
     if (opts.readOnly !== undefined && typeof opts.readOnly !== 'boolean') throw new Error('run option readOnly must be a boolean');
     if (opts.slice !== undefined && typeof opts.slice !== 'boolean') throw new Error('run option slice must be a boolean');
-    if (opts.useCache !== undefined && typeof opts.useCache !== 'boolean') throw new Error('run option useCache must be a boolean');
     if (opts.changed && opts.ignoreBaseline) {
         throw new Error('refusing to combine --changed with a baseline capture: a partial run cannot define the accepted set');
     }
