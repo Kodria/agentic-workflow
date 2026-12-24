@@ -4,7 +4,7 @@
 // sumidero que falla devuelve `false` y nunca cambia la salida ni el código de la
 // operación que observa (OBS-02). No añaden llamadas a modelos ni controles (OBS-04).
 import { appendRunEvents } from './binding';
-import { isModelId, opaqueRef, type AuditOrigin, type SessionProvider } from './schema';
+import { isModelId, opaqueRef, sha256, type AuditOrigin, type SessionProvider } from './schema';
 import { appendSessionEvents, resolveSession } from './sessions';
 
 /** Lo que identifica una revisión reservada; lo demás queda en el registro privado. */
@@ -68,20 +68,41 @@ export function roleUsage(cwd: string, review: ReviewRef, sessionId: string, usa
     });
 }
 
+export interface LocalFactsOptions {
+    env?: NodeJS.ProcessEnv;
+    /** `cli` para lo que el CLI ejecutó o decidió; `agent` para lo que solo le declararon. */
+    origin?: 'cli' | 'agent';
+    /** Reloj monotónico en milisegundos. */
+    clock?: () => number;
+}
+
 /**
  * Ejecución a la que pertenece lo que observa un productor local (job, gate,
  * supervisor): la sesión del host si la expone, si no la pista `AWM_RUN_ID`, que
  * solo vale desde la raíz vinculada. Sin ninguna, no se registra nada.
+ * `build` recibe cuánto llevó la captura hasta ese momento.
  */
-export function recordLocalFacts(cwd: string, inputs: readonly Record<string, unknown>[], env: NodeJS.ProcessEnv = process.env): boolean {
-    if (inputs.length === 0) return false;
+export function recordLocalFacts(
+    cwd: string, build: (captureMs: () => number) => readonly Record<string, unknown>[], options: LocalFactsOptions = {},
+): boolean {
+    const env = options.env ?? process.env;
+    const origin = options.origin ?? 'cli';
+    const clock = options.clock ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
+    const sessionId = env.CLAUDE_CODE_SESSION_ID;
+    const hint = env.AWM_RUN_ID;
+    if (!sessionId && !hint) return false;
     return bestEffort(() => {
-        const sessionId = env.CLAUDE_CODE_SESSION_ID;
-        if (sessionId && resolveSession(cwd, 'claude-code', sessionId).ok) {
-            appendSessionEvents(cwd, 'claude-code', sessionId, 'cli', inputs);
-            return;
-        }
-        if (!env.AWM_RUN_ID) throw new Error('no run to record in');
-        appendRunEvents(cwd, env.AWM_RUN_ID, 'cli', inputs);
+        const started = clock();
+        const session = sessionId && resolveSession(cwd, 'claude-code', sessionId).ok ? sessionId : null;
+        if (session === null && !hint) throw new Error('no run to record in');
+        const inputs = build(() => Math.max(0, Math.round(clock() - started)));
+        if (session !== null) appendSessionEvents(cwd, 'claude-code', session, origin, inputs);
+        else appendRunEvents(cwd, hint!, origin, inputs);
     });
+}
+
+/** ID estable en la forma que admite la auditoría, para identificadores locales de cualquier forma. */
+export function operationOf(kind: string, key: string): string {
+    const hex = sha256(`${kind}\0${key}`);
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }

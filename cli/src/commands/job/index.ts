@@ -5,7 +5,8 @@ import crypto from 'crypto';
 import { requestJob } from './request';
 import { emitHeartbeat } from './heartbeat';
 import { queryPs, queryList, queryShow } from './query';
-import { computeGate, FingerprintNow } from './gate';
+import { computeGate, gateCheckResult, FingerprintNow } from './gate';
+import { recordLocalFacts } from '../../core/audit/events';
 import { reconcileJobs } from './reconcile';
 import { planReap, executeReap } from './reap';
 import { buildExport, BaselineMetrics } from './export';
@@ -330,6 +331,7 @@ export function registerJobCommand(program: Command): void {
                 catch (e) { process.stderr.write(`${(e as Error).message}\n`); process.exit(1); }
             }
             const g = computeGate(r.state, r.corrupt, realFingerprintNow(repo), r.absent);
+            recordLocalFacts(repo, (captureMs) => [gateCheckResult(g, crypto.randomUUID(), captureMs())]);
             process.stdout.write(JSON.stringify(g, null, 2) + '\n');
             if (!g.pass) process.exit(1);   // falla cerrado (R3.2)
         });

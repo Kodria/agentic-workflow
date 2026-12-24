@@ -293,6 +293,7 @@ const SHAPES = {
     'check.result': {
         checkId: req(id), result: req(oneOf('pass', 'fail', 'error', 'skipped', 'interrupted', 'unknown')), exitCode: opt(int(-(2 ** 31), 2 ** 32)),
         signal: opt(signalName), durationMs: opt(count), reason: opt(reasonCode), receiptRef: opt(digest), attempt: opt(int(1, 1000)),
+        captureMs: added(count),
     },
     'review.start': {
         reviewId: req(id), role: req(reviewRole), lens: opt(reviewLens), round: req(int(0, 1000)), candidateDigest: opt(digest),

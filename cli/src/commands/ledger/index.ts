@@ -6,7 +6,8 @@ import {
 import { addReviewRecord, attribute, listReviews } from '../../core/ledger/reviews';
 import { DEFECT_CLASS, DEFERRED_REASONS, LEDGER_REF, RESOLVED_HOWS, REVIEW_RESULTS } from '../../core/ledger/types';
 import { observeEvent } from '../../core/audit/binding';
-import { isModelId, opaqueRef, sha256 } from '../../core/audit/schema';
+import { isModelId, opaqueRef } from '../../core/audit/schema';
+import { operationOf } from '../../core/audit/events';
 import type {
     LedgerEntry, Polarity, LedgerClass, Severity, DeferredReason, ResolvedHow,
 } from '../../core/ledger/types';
@@ -72,12 +73,6 @@ const AUDIT_LENSES = ['security', 'robustness', 'performance', 'maintainability'
 const within = (allowed: string[], value: string | undefined): string | undefined =>
     (value === undefined ? undefined : allowed.includes(value) ? value : 'other');
 
-/** Stable id of one declaration, in the UUID shape the audit accepts: a retry adds nothing. */
-function operationOf(type: string, key: string): string {
-    const hex = sha256(`ledger\0${type}\0${key}`);
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
 /**
  * Declaración del agente en el registro de la ejecución. De mejor esfuerzo: el
  * ledger ya quedó escrito y un sumidero que falla no cambia la salida (OBS-02).
@@ -85,7 +80,7 @@ function operationOf(type: string, key: string): string {
 function declare(cwd: string, runId: string | undefined, type: string, operationId: string, data: Record<string, unknown>): void {
     if (runId === undefined) return;
     try {
-        observeEvent(cwd, runId, { type, operationId: operationOf(type, operationId), data });
+        observeEvent(cwd, runId, { type, operationId: operationOf(`ledger ${type}`, operationId), data });
     } catch {
         process.stderr.write('awm ledger: the run record was not updated\n');
     }
