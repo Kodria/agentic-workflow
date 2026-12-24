@@ -120,8 +120,15 @@ export function journalDeclaresAuditRecord(repoRoot: string): boolean {
  *  hasheado) + digest de contenido por archivo tracked/untracked/deleted. */
 export function computeFingerprint(repoRoot: string, argv: string[], pathGlobs: string[], cwdRel: string): FingerprintResult {
     if (!Array.isArray(argv) || argv.length === 0) throw new Error('argv vacio');
+    return treeFingerprinter(repoRoot, pathGlobs, cwdRel)(argv);
+}
+
+/** El argv con el que el journal sella un dictamen de revisión: identifica la obligación. */
+export const reviewArgv = (obligationId: string): string[] => ['awm-review', obligationId];
+
+/** El árbol se lee una vez; la huella de cada argv sobre él sale sin volver a leerlo. */
+export function treeFingerprinter(repoRoot: string, pathGlobs: string[], cwdRel: string): (argv: string[]) => FingerprintResult {
     const cwdNorm = resolveWorkingDirectory(repoRoot, cwdRel).relative;
-    const commandDigest = sha(argv);
     const head = git(repoRoot, ['rev-parse', 'HEAD']).trim();
     const pathspecs = pathGlobs.length > 0 ? pathGlobs : ['.'];
     // Los hechos que el propio CLI anota tampoco invalidan evidencia (OBS-02), pero
@@ -148,6 +155,9 @@ export function computeFingerprint(repoRoot: string, argv: string[], pathGlobs: 
         }
     });
     const declaredPaths = pathGlobs.length > 0 ? pathGlobs : ['.'];
-    const fingerprint = sha([commandDigest, `cwd:${cwdNorm}`, `paths:${JSON.stringify(declaredPaths)}`, `head:${head}`, `index:${indexDigest}`, ...perFile]);
-    return { fingerprint, commandDigest, expandedPaths };
+    const tree = [`cwd:${cwdNorm}`, `paths:${JSON.stringify(declaredPaths)}`, `head:${head}`, `index:${indexDigest}`, ...perFile];
+    return (argv) => {
+        const commandDigest = sha(argv);
+        return { fingerprint: sha([commandDigest, ...tree]), commandDigest, expandedPaths };
+    };
 }

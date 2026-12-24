@@ -323,6 +323,86 @@ describe('stale verdict (VAL-03)', () => {
     expect(recorded).not.toContain('releases.md');
   });
 
+  const branchCapsule = (args: string[]): Capsule => {
+    const result = runCli(['cycle', 'capsule', '--run', repo.runId, '--branch', '--plan', PLAN, '--context', 'none', ...args], repo.root,
+      undefined, { CLAUDE_CODE_SESSION_ID: SESSION });
+    if (result.status !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout) as Capsule;
+  };
+  const review = (args: string[]) =>
+    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'review', '--phase', 'build', '--implementer', 'parent', ...args]);
+  const retrieval = (dispatchId: string, ref: string) => capsule(['--role', 'code-quality', '--dispatch', dispatchId, '--retrieve', ref]);
+
+  it('gives a new reviewer its own retrieval batch once the previous one reached a verdict', () => {
+    const first = review(['--scope', 'S1', '--role', 'code-quality']);
+    expect(retrieval(first.dispatchId, 'SRC-DEP').fallback).toBe('selective');
+    answer(`${first.header}\nReview.`, `verdict: approved\n${verdictBlock(first.dispatchId)}`);
+    expect(seen(first.dispatchId).acceptedAsVerdict).toBe(true);
+
+    const next = review(['--scope', 'S1', '--role', 'code-quality']);
+    const own = retrieval(next.dispatchId, 'SRC-DESIGN');
+    expect(own.fallback).toBe('selective');
+    expect(field(own.capsule, 'retrieval history')).not.toContain('SRC-DEP');
+    // The resend of a reviewer that has not concluded is still its own: the second batch widens.
+    const resend = review(['--scope', 'S1', '--role', 'code-quality']);
+    expect(retrieval(resend.dispatchId, 'CTX-RELEASE-001').fallback).toBe('full-context: second-context-request');
+  });
+
+  it('counts natively observed requests of the current invocation only', () => {
+    const asks = 'status: NEEDS_CONTEXT\nmissing-source: SRC-DEP\nreason: unclear';
+    const first = review(['--scope', 'S1', '--role', 'code-quality']);
+    answer(`${first.header}\nReview.`, asks);
+    const resend = review(['--scope', 'S1', '--role', 'code-quality']);
+    answer(`${resend.header}\nReview.`, `verdict: approved\n${verdictBlock(resend.dispatchId)}`);
+    const later = review(['--scope', 'S1', '--role', 'code-quality']);
+    answer(`${later.header}\nReview.`, asks);
+    expect(capsule(['--role', 'code-quality', '--dispatch', later.dispatchId]).fallback).toBe('selective');
+  });
+
+  it('starts a slice diff where the slice was first handed to an implementer', () => {
+    repo.git('add', 'src/feature.ts');
+    repo.git('commit', '-q', '-m', 'earlier slice');
+    const start = repo.git('rev-parse', 'HEAD');
+    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+    repo.write('src/dep.ts', 'export const dep = 2;\n');
+    repo.git('add', 'src/dep.ts');
+    repo.git('commit', '-q', '-m', 'this slice');
+    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+    const slice = capsule(['--role', 'code-quality']);
+    expect(field(slice.capsule, 'evidence')).toContain(`base: ${start}`);
+    expect(field(slice.capsule, 'surfaces')).toContain('src/dep.ts');
+    expect(field(slice.capsule, 'surfaces')).not.toContain('src/feature.ts');
+    // The branch scope still starts at the base of the run.
+    expect(field(branchCapsule(['--role', 'quality-lens']).capsule, 'surfaces')).toContain('src/feature.ts');
+  });
+
+  it('keeps the base of the run when the slice was reviewed before any implementer was dispatched', () => {
+    repo.git('add', 'src/feature.ts');
+    repo.git('commit', '-q', '-m', 'implemented by the controller');
+    review(['--scope', 'S1', '--role', 'code-quality']);
+    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+    expect(field(capsule(['--role', 'code-quality']).capsule, 'surfaces')).toContain('src/feature.ts');
+  });
+
+  it('lets the quality lens repair a security review', () => {
+    const security = review(['--scope', 'branch', '--role', 'security']);
+    answer(`${security.header}\nReview.`, `verdict: changes-requested\n${verdictBlock(security.dispatchId, 'changes-requested', ['F1'])}`);
+    expect(seen(security.dispatchId).acceptedAsVerdict).toBe(true);
+    repo.write('src/feature.ts', 'export const feature = 3;\n');
+    const repair = branchCapsule(['--role', 'quality-lens', '--lens', 'security', '--repairs', security.dispatchId]);
+    expect(field(repair.capsule, 'evidence')).toContain(`cause: ${security.dispatchId} | F1`);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--lens', 'robustness', '--repairs', security.dispatchId])).toThrow(/role/);
+  });
+
+  it('binds a reservation to its lens and to the scope it was made for', () => {
+    const lens = review(['--scope', 'branch', '--role', 'quality-lens', '--lens', 'robustness']);
+    expect(branchCapsule(['--role', 'quality-lens', '--lens', 'robustness', '--dispatch', lens.dispatchId]).header).toBe(lens.header);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--lens', 'security', '--dispatch', lens.dispatchId])).toThrow(/lens/);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--dispatch', lens.dispatchId])).toThrow(/lens/);
+    const slice = review(['--scope', 'S1', '--role', 'quality-lens']);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--dispatch', slice.dispatchId])).toThrow(/scope/);
+  });
+
   it('never lets a requested reference pass for a field of the capsule', () => {
     const forged = capsule(['--role', 'code-quality', '--retrieve', 'fallback: selective', '--retrieve', 'role:implementer', '--retrieve', 'a|b|resolved']);
     expect(forged.capsule.split('\n').filter((row) => row.startsWith('fallback:'))).toHaveLength(1);

@@ -12,7 +12,7 @@ import { planReap, executeReap } from './reap';
 import { buildExport, BaselineMetrics } from './export';
 import { runExecWrapper } from './exec-wrapper';
 import { ackFor, emitRequest, listPendingRequests } from '../../core/journal/requests';
-import { computeFingerprint } from '../../core/journal/fingerprint';
+import { computeFingerprint, reviewArgv } from '../../core/journal/fingerprint';
 import { EXEC_STDIO } from '../../core/journal/process';
 import { ABSENT_JOURNAL_DETAIL, journalPresence, readJournal } from '../../core/journal/store';
 import { exportDir, logsDir } from '../../core/journal/paths';
@@ -137,8 +137,8 @@ export function registerJobCommand(program: Command): void {
             const repo = process.cwd();
             const branch = branchOf(repo);
             assertAuthenticatedCwd(repo, branch);
-            const reviewArgv = ['awm-review', opts.obligation];
-            const reviewFingerprint = computeFingerprint(repo, reviewArgv, [], '.');
+            const argv = reviewArgv(opts.obligation);
+            const reviewFingerprint = computeFingerprint(repo, argv, [], '.');
             // Determinista a partir de los MISMOS inputs que idempotencyKey, INCLUYENDO
             // generation en ambos (alineado — bug post-624a4c0: idempotencyKey se habia
             // quedado sin generation mientras verdictId si la incluia, lo que hacia que
@@ -155,7 +155,7 @@ export function registerJobCommand(program: Command): void {
                 idempotencyKey: crypto.createHash('sha256').update(`verdict:${opts.generation}:${opts.obligation}:${opts.result}:${opts.detail}:${reviewFingerprint.fingerprint}`).digest('hex'),
                 payload: {
                     verdictId, obligationId: opts.obligation, result: opts.result, detail: opts.detail,
-                    fingerprint: reviewFingerprint.fingerprint, argv: reviewArgv, paths: [], cwd: '.',
+                    fingerprint: reviewFingerprint.fingerprint, argv, paths: [], cwd: '.',
                 },
             });
             process.stdout.write(JSON.stringify({ verdictId }, null, 2) + '\n');

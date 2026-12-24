@@ -35,6 +35,8 @@ export interface DispatchRecord {
     dispatchId: string; runId: string; kind: DispatchKind; provider: SessionProvider; session: string;
     scope: string; role: string; lens: string | null; round: number; phase: string | null;
     candidateDigest: string | null; planDigest: string | null; requestedModel: string | null;
+    /** `HEAD` al reservar: dice dónde empezó un slice. */
+    head?: string;
     implementers: string[];
     createdAt: string;
     identity: string | null; physical: string | null;

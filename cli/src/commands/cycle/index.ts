@@ -76,7 +76,7 @@ function journalRepair(run: string, verdictId: string): JournalRepair {
         try { return computeFingerprint(root, argv, paths, cwd).fingerprint; } catch { return null; }
     });
     return {
-        verdictId, obligationId: obligation.id, reviewer: obligation.kind === 'spec' ? 'specification' : 'code-quality',
+        verdictId, judged: verdict.fingerprint, obligationId: obligation.id, reviewer: obligation.kind === 'spec' ? 'specification' : 'code-quality',
         renew: affected.map((item) => item.obligationId), beyondTask: affected.some((item) => item.taskId !== task.id),
     };
 }

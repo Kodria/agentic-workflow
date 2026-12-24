@@ -226,6 +226,36 @@ describe('repair delta (EJE-06)', () => {
         expect(field(again.capsule, 'evidence')).toMatch(/consumer: src\/consumer\.ts$/m);
     });
 
+    it('keeps in the delta what a partial fix already delivered', async () => {
+        initJournal(repo.root, branch);
+        register('S1');
+        repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 1;\n");
+        capsuleCli(['--slice', 'S1', '--role', 'code-quality']);
+        const failed = await verdict('g1', 'S1-quality', 'fail');
+        repo.write('src/dep.ts', 'export const dep = 2;\n');
+        capsuleCli(['--slice', 'S1', '--role', 'code-quality']);
+        repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 2;\n");
+        const evidence = field(capsuleCli(['--slice', 'S1', '--role', 'code-quality', '--repairs', failed]).capsule, 'evidence');
+        expect(evidence).toMatch(/delta: src\/dep\.ts$/m);
+        expect(evidence).toMatch(/delta: src\/feature\.ts$/m);
+    });
+
+    it('widens the whole change when what the verdict judged was never delivered', async () => {
+        initJournal(repo.root, branch);
+        register('S1');
+        const version = (n: number) => repo.write('src/feature.ts', `import { dep } from './dep';\nexport const feature = dep + ${n};\n`);
+        version(1);
+        capsuleCli(['--slice', 'S1', '--role', 'code-quality']);
+        version(5);
+        const failed = await verdict('g1', 'S1-quality', 'fail');
+        // The fix takes the judged line back and adds a file: against the delivery it would look bounded.
+        version(1);
+        repo.write('src/extra.ts', 'export const extra = 1;\n');
+        const repair = capsuleCli(['--slice', 'S1', '--role', 'code-quality', '--repairs', failed]);
+        expect(repair.fallback).toBe('full-context: uncertain-cross-cutting-impact');
+        expect(field(repair.capsule, 'evidence')).toMatch(/delta: src\/feature\.ts$/m);
+    });
+
     it('widens when consumers cannot be resolved from relative imports alone', () => {
         const base = repo.git('rev-parse', 'HEAD');
         const widen = (): boolean => repairDelta({

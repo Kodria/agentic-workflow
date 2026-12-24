@@ -14,14 +14,16 @@ const STATE_SCHEMA = 'awm-capsule-state/v1';
 const MAX_STATE_BYTES = 1024 * 1024;
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const MAX_REMEMBERED = 256;
+/** Una huella por obligación y entrega: cabe en el índice y lo olvidado solo amplía. */
+const MAX_TREES = 2048;
 
 export type RetrievalResult = 'resolved' | 'denied' | 'not-found';
 export interface RetrievalEntry { ref: string; source: string; result: RetrievalResult; }
 export interface ObligationState {
-    /** Candidato de la última entrega inicial: el límite que ese rol llegó a examinar. */
+    /** Candidato de la última entrega. */
     candidate: string;
-    /** El de la entrega anterior a esa: sigue siendo lo examinado si ya se entregó el candidato corregido. */
-    prior?: string;
+    /** Dictámenes acreditados de ese revisor al entregar: uno nuevo cierra la invocación. */
+    verdicts: number;
     /** Un elemento por lote recuperado, en orden de petición. */
     batches: RetrievalEntry[][];
 }
@@ -30,6 +32,10 @@ export interface CapsuleState {
     /** Bases de evidencia ya preparadas: identifica la reutilización (LED-04). */
     keys: string[];
     obligations: Record<string, ObligationState>;
+    /** Huella con la que el journal sellaría un dictamen → candidato entregado con ese árbol. */
+    judged: Record<string, string>;
+    /** Base fijada de cada slice en su primera entrega. */
+    sliceBases: Record<string, string>;
     /** `alcance|huella del informe` → candidato para el que se entregó por primera vez. */
     reports: Record<string, string>;
 }
@@ -52,7 +58,7 @@ function readJson<T>(file: string, limit: number): T | null {
     catch { throw new AuditError('invalid-state', 'the capsule index of the run is not valid'); }
 }
 
-const bounded = <T>(entries: Array<[string, T]>): Record<string, T> => Object.fromEntries(entries.slice(-MAX_REMEMBERED));
+const bounded = <T>(entries: Array<[string, T]>, limit = MAX_REMEMBERED): Record<string, T> => Object.fromEntries(entries.slice(-limit));
 
 /** Lee y actualiza el índice bajo el lock del run: dos entregas simultáneas no se pisan. */
 export function withCapsuleStore<T>(cwd: string, runId: string, use: (store: CapsuleStore) => T): T {
@@ -62,13 +68,14 @@ export function withCapsuleStore<T>(cwd: string, runId: string, use: (store: Cap
         const file = path.join(directory, 'state.json');
         const stored = readJson<CapsuleState>(file, MAX_STATE_BYTES);
         if (stored !== null && stored.schema !== STATE_SCHEMA) throw new AuditError('invalid-state', 'the capsule index of the run is not valid');
-        const state: CapsuleState = stored ?? { schema: STATE_SCHEMA, keys: [], obligations: {}, reports: {} };
+        const state: CapsuleState = stored ?? { schema: STATE_SCHEMA, keys: [], obligations: {}, judged: {}, sliceBases: {}, reports: {} };
         return use({
             state,
             manifest: (candidate) => readJson<CandidateManifest>(path.join(directory, manifestName(candidate)), MAX_MANIFEST_BYTES),
             save: (candidate, manifest) => {
                 state.keys = state.keys.slice(-MAX_REMEMBERED);
                 state.reports = bounded(Object.entries(state.reports));
+                state.judged = bounded(Object.entries(state.judged), MAX_TREES);
                 const content = `${JSON.stringify(manifest)}\n`;
                 assertHeld();
                 // Sin manifiesto el siguiente delta es desconocido y amplía: nunca se recorta.
