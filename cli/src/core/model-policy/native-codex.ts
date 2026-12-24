@@ -1,7 +1,8 @@
 import type { Selection } from './types';
 import { spawn } from 'child_process';
 import { readCodexRolloutSelection } from './native-codex-rollout';
-import { dispatchIdOf } from '../evidence/native-verdict';
+import type { ObservedContext } from '../audit/events';
+import { dispatchIdOf, observedContext } from '../evidence/native-verdict';
 export { normalizeCodexRolloutSelection } from './native-codex-rollout';
 
 export type CodexCatalogDiscovery = {
@@ -181,7 +182,11 @@ export type CodexDispatchReturn =
     /** No single parent-child-turn relation can be established for the dispatch. */
     | { status: 'unlinked' | 'ambiguous' }
     /** `text` is the final agent message of the completed reserved turn, never a concatenation. */
-    | { status: 'pending' | 'interrupted' | 'final'; childThreadId: string; turnId: string | null; text: string | null };
+    | {
+        status: 'pending' | 'interrupted' | 'final'; childThreadId: string; turnId: string | null; text: string | null;
+        /** Size and sources of the turn's prompt, and how long the server says the turn took. */
+        context: ObservedContext | null; durationMs: number | null;
+    };
 
 type Row = Record<string, unknown>;
 
@@ -229,18 +234,22 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
     // A spawned child whose only turn exposes no prompt is still the turn the parent opened.
     if (matching.length === 0 && input.spawned && turns.length === 1 && !prompt(turns[0])) matching = turns;
     if (matching.length > 1) return { status: 'ambiguous' };
-    const observed = (status: 'pending' | 'interrupted' | 'final', turnId: string | null, text: string | null): CodexDispatchReturn =>
-        ({ status, childThreadId: input.childThreadId, turnId, text });
+    const observed = (status: 'pending' | 'interrupted' | 'final', turn: (Row & { id: string; items: Row[] }) | null, text: string | null): CodexDispatchReturn => {
+        const content = turn ? prompt(turn)?.content : undefined;
+        const briefing = Array.isArray(content) ? content.filter((part: Row) => part?.type === 'text' && typeof part.text === 'string').map((part: Row) => part.text as string).join('') : '';
+        const durationMs = turn && Number.isSafeInteger(turn.durationMs) && (turn.durationMs as number) >= 0 ? turn.durationMs as number : null;
+        return { status, childThreadId: input.childThreadId, turnId: turn?.id ?? null, text, context: briefing === '' ? null : observedContext(briefing), durationMs };
+    };
     if (matching.length === 0) return turns.length === 0 ? observed('pending', null, null) : { status: 'unlinked' };
     const [turn] = matching;
     if (turn.itemsView !== undefined && turn.itemsView !== 'full') return { status: 'unlinked' };
-    if (turn.status === 'interrupted' || turn.status === 'failed') return observed('interrupted', turn.id, null);
-    if (turn.status !== 'completed') return observed('pending', turn.id, null);
+    if (turn.status === 'interrupted' || turn.status === 'failed') return observed('interrupted', turn, null);
+    if (turn.status !== 'completed') return observed('pending', turn, null);
     const items = turn.items.filter((item) => item.type !== 'reasoning');
     const last = items.filter((item) => item.type === 'agentMessage').pop();
     // Without a declared phase only the closing item of the turn can be its answer.
     const final = last && (last.phase === 'final_answer' || ((last.phase === null || last.phase === undefined) && items[items.length - 1] === last));
-    return observed('final', turn.id, final && typeof last.text === 'string' ? last.text : null);
+    return observed('final', turn, final && typeof last.text === 'string' ? last.text : null);
 }
 
 /** Read-only: initialize, read the parent, then the one child it names. Never starts a thread or turn. */

@@ -12,14 +12,14 @@ import path from 'path';
 import { auditFileAt, assertRootPresent, checkoutAt, locked, lockedRun } from '../audit/custody';
 import { verifiesPrefix } from '../audit/cursor';
 import { samePlace, type Checkout } from '../audit/owner';
-import { AuditError, MAX_AUDIT_BYTES, SESSION_PROVIDERS, isRunId, isSafeId, sha256, type SessionProvider } from '../audit/schema';
+import { AuditError, MAX_AUDIT_BYTES, SESSION_PROVIDERS, isPhaseRef, isRunId, isSafeId, sha256, type SessionProvider } from '../audit/schema';
 import { bindSession } from '../audit/sessions';
 import { publishExclusive, readBounded, replaceFile, safeDirectory, sanitized, toLf } from '../audit/store';
-import { reviewEnded, reviewStarted, roleUsage, type ObservedUsage } from '../audit/events';
+import { contextDelivered, contextRequested, reviewEnded, reviewStarted, roleUsage, type ObservedContext, type ObservedRole } from '../audit/events';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { parseJsonNoDuplicate } from '../plan/json';
 import { reviewCandidateDigest } from './candidate';
-import { dispatchHeader, type ReturnSummary, type Verdict, type VerdictResult } from './native-verdict';
+import { dispatchHeader, type ReturnSummary, type VerdictResult } from './native-verdict';
 
 const DISPATCH_SCHEMA = 'awm-dispatch/v1';
 export const RECEIPT_SCHEMA = 'awm-verdict-receipt/v1';
@@ -35,12 +35,14 @@ export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-t
 type DispatchState = 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
 
 /** Transcript de Cursor aún sin final: ruta privada y prefijo ya verificado. Se borra al resolver. */
-export interface PendingTranscript { file: string; dev: string; ino: string; prefixBytes: number; prefixDigest: string; summary: string | null; sessionId: string; }
+export interface PendingTranscript {
+    file: string; dev: string; ino: string; prefixBytes: number; prefixDigest: string; summary: string | null; sessionId: string; durationMs: number | null;
+}
 
 export interface DispatchRecord {
     schema: typeof DISPATCH_SCHEMA;
     dispatchId: string; runId: string; kind: DispatchKind; provider: SessionProvider; session: string;
-    scope: string; role: string; lens: string | null; round: number;
+    scope: string; role: string; lens: string | null; round: number; phase: string | null;
     candidateDigest: string | null; planDigest: string | null; requestedModel: string | null;
     implementers: string[];
     createdAt: string;
@@ -48,11 +50,16 @@ export interface DispatchRecord {
     state: DispatchState; reason: string | null; fingerprint: string | null; receiptDigest: string | null;
     result: VerdictResult | null; findingIds: string[];
     pending: PendingTranscript | null;
+    /** Versión que informó el host, donde la acreditación la exige. */
+    hostVersion: string | null;
+    /** Cuántos cierres de revisión se han registrado: cada uno es un hecho distinto. */
+    ends: number;
+    delivered: boolean; contextRequests: number; reuseRefused: boolean;
 }
 
 export interface ReservationInput {
     kind: DispatchKind; provider: SessionProvider; sessionId: string; scope: string;
-    role?: string; lens?: string; round?: number; implementers?: readonly string[]; planRef?: string; requestedModel?: string;
+    phase?: string; role?: string; lens?: string; round?: number; implementers?: readonly string[]; planRef?: string; requestedModel?: string;
 }
 
 export interface Reservation {
@@ -65,8 +72,8 @@ export interface ReturnObservation {
     provider: SessionProvider;
     sessionId: string;
     dispatchId: string;
-    /** Referencia opaca del hijo que identifica el host. */
-    identity: string;
+    /** Referencia opaca del hijo que identifica el host; `null` solo en una interrupción sin transcript legible. */
+    identity: string | null;
     /** Identidad física del archivo del hijo, donde el host solo da un archivo. */
     physical: string | null;
     source: ReturnSource;
@@ -76,7 +83,9 @@ export interface ReturnObservation {
     conflict: boolean;
     interrupted: boolean;
     observedModel?: string | null;
-    usage?: ObservedUsage | null;
+    usage?: ObservedRole | null;
+    context?: ObservedContext | null;
+    hostVersion?: string | null;
     pending?: PendingTranscript | null;
 }
 
@@ -181,6 +190,8 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         const lens = input.lens === undefined ? null : ENUM(REVIEW_LENSES, input.lens, '--lens');
         const round = input.round ?? 1;
         if (!Number.isSafeInteger(round) || round < 0 || round > 1000) throw new AuditError('invalid-event', '--round must be an integer between 0 and 1000');
+        if (review && input.phase === undefined) throw new AuditError('invalid-event', '--phase is required for a review');
+        if (input.phase !== undefined && !isPhaseRef(input.phase)) throw new AuditError('invalid-event', '--phase must be a lowercase flow step');
         if (input.requestedModel !== undefined && !isSafeId(input.requestedModel)) throw new AuditError('invalid-event', '--requested-model is not an accepted value');
         const declared = [...(input.implementers ?? [])];
         if (review && (declared.length === 0 || declared.length > MAX_IMPLEMENTERS)) throw new AuditError('invalid-event', 'a review needs at least one --implementer (parent or an implementation dispatch id)');
@@ -208,10 +219,11 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
                 return implementation.identity;
             });
             const created: DispatchRecord = {
-                schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round,
+                schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
                 candidateDigest, planDigest, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
                 fingerprint: null, receiptDigest: null, result: null, findingIds: [], pending: null,
+                hostVersion: null, ends: 0, delivered: false, contextRequests: 0, reuseRefused: false,
             };
             assertHeld();
             saveRecord(directory, created);
@@ -246,7 +258,8 @@ function receiptFile(root: string, runId: string, dispatchId: string, create: bo
 function receiptContent(record: DispatchRecord, source: ReturnSource, receivedAt: string): string {
     return `${JSON.stringify({
         schema: RECEIPT_SCHEMA, runId: record.runId, dispatchId: record.dispatchId, reviewId: record.dispatchId, scope: record.scope,
-        role: record.role, lens: record.lens, round: record.round, provider: record.provider, sessionRef: `sha256:${record.session}`,
+        role: record.role, lens: record.lens, round: record.round, phase: record.phase, provider: record.provider, sessionRef: `sha256:${record.session}`,
+        hostVersion: record.hostVersion,
         candidateDigest: record.candidateDigest, planDigest: record.planDigest, implementers: record.implementers,
         reviewerId: record.identity, result: record.result, findingIds: record.findingIds, receivedAt,
         assurance: 'local-bound', source,
@@ -273,31 +286,70 @@ function view(record: DispatchRecord, status: string = record.state, reason: str
 const refusal = (dispatchId: string, reason: string): VerdictView =>
     ({ dispatchId, status: 'refused', acceptedAsVerdict: false, result: null, findingIds: [], findingCount: null, assurance: null, reason });
 
-interface Settled { view: VerdictView; ended: { record: DispatchRecord; outcome: VerdictResult | 'unknown'; ordinal: number; verdict: Verdict | null } | null; }
+interface Settled { view: VerdictView; record: DispatchRecord | null; effects: Effects; }
 
-function apply(record: DispatchRecord, observation: ReturnObservation, current: string | null, publish: (record: DispatchRecord) => boolean, invalidate: (reason: string) => Settled): Settled {
-    const keep = (): Settled => ({ view: view(record), ended: null });
+/** Lo que este retorno añade al registro de la ejecución, decidido bajo el lock y escrito fuera. */
+interface Effects {
+    end: { outcome: VerdictResult | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null } | null;
+    /** Ordinal del nivel de rol cuando hay consumo que anotar. */
+    usage: number | null;
+    context: boolean;
+    request: number | null;
+}
+
+const NOTHING: Effects = { end: null, usage: null, context: false, request: null };
+const untouched = (view: VerdictView): Settled => ({ view, record: null, effects: NOTHING });
+
+/** Cómo termina una revisión en cada estado; los que faltan no la han terminado. */
+const OUTCOME: Partial<Record<DispatchState, 'interrupted' | 'no-response' | 'unknown' | 'result'>> = {
+    accredited: 'result', interrupted: 'interrupted', 'presence-only': 'no-response', rejected: 'unknown', invalidated: 'unknown',
+};
+
+function endOf(record: DispatchRecord, outcome: VerdictResult | 'no-response' | 'unknown'): NonNullable<Effects['end']> {
+    const findingIds = record.state === 'accredited' ? record.findingIds : null;
+    return { outcome, ordinal: record.ends++, findingIds };
+}
+
+/**
+ * Compara el registro antes y después de un retorno: un cambio de estado es un
+ * hecho nuevo, y repetir el mismo retorno no añade ninguno.
+ */
+function effectsOf(record: DispatchRecord, before: { state: DispatchState; reason: string | null; fingerprint: string | null }, observation: ReturnObservation): Effects {
+    const effects: Effects = { ...NOTHING };
+    const changed = record.state !== before.state || record.reason !== before.reason;
+    const terminal = OUTCOME[record.state];
+    if (changed && terminal !== undefined && record.kind === 'review') {
+        effects.end = endOf(record, terminal === 'result' ? record.result! : terminal);
+    }
+    if (changed && record.state !== 'pending' && observation.usage) effects.usage = effects.end?.ordinal ?? 0;
+    if (observation.context && !record.delivered) { record.delivered = true; effects.context = true; }
+    if (record.reason === 'needs-context' && record.fingerprint !== before.fingerprint) effects.request = record.contextRequests++;
+    return effects;
+}
+
+function apply(record: DispatchRecord, observation: ReturnObservation, current: string | null, publish: (record: DispatchRecord) => boolean, invalidate: (reason: string) => void): void {
     if (observation.interrupted) {
         if (record.state === 'accredited') return invalidate('interrupted');
         record.state = 'interrupted';
         record.reason = 'interrupted';
         record.pending = null;
-        return { view: view(record), ended: { record, outcome: 'interrupted', ordinal: 0, verdict: null } };
+        return;
     }
     if (observation.conflict) return invalidate('conflicting-final');
     // Un NEEDS_CONTEXT no es un final: el mismo hijo puede responder después.
     if (observation.fingerprint !== null && record.fingerprint !== null && observation.fingerprint !== record.fingerprint && record.reason !== 'needs-context') {
         return invalidate('conflicting-final');
     }
-    if (record.state === 'accredited') return keep();
+    if (record.state === 'accredited') return;
     const returned = observation.returned;
-    const settle = (state: DispatchState, reason: string | null): Settled => {
+    const settle = (state: DispatchState, reason: string | null): void => {
         record.state = state;
         record.reason = reason;
         record.pending = state === 'pending' ? observation.pending ?? null : null;
-        return keep();
     };
     record.fingerprint = observation.fingerprint ?? record.fingerprint;
+    // Sin versión del host no se sabe qué contrato cumplió el evento ni el transcript.
+    if (observation.provider === 'cursor' && !observation.hostVersion) return settle('rejected', 'unknown-host-version');
     if (returned?.issue === 'needs-context') return settle('pending', 'needs-context');
     if (!returned || returned.kind === 'none') return observation.pending ? settle('pending', 'final-not-observed') : settle('presence-only', 'no-verdict');
     if (returned.kind === 'invalid' || !returned.verdict) return settle('rejected', 'invalid-block');
@@ -307,17 +359,14 @@ function apply(record: DispatchRecord, observation: ReturnObservation, current: 
     if (current !== record.candidateDigest) return settle('rejected', 'stale-candidate');
     record.result = verdict.result;
     record.findingIds = verdict.findingIds;
-    record.state = 'accredited';
-    record.reason = null;
-    record.pending = null;
-    if (!publish(record)) return invalidate('conflicting-receipt');
-    return { view: view(record), ended: { record, outcome: verdict.result, ordinal: 0, verdict } };
+    settle('accredited', null);
+    if (!publish(record)) invalidate('conflicting-receipt');
 }
 
 /**
  * Cruza un retorno verificado por un adaptador con su reserva. Idempotente para el
- * mismo retorno; un retorno distinto, o una correlación ambigua, invalida sin
- * vuelta atrás.
+ * mismo retorno; un retorno distinto, una correlación ambigua o una interrupción
+ * del host lo cierran sin vuelta atrás.
  */
 export function settleReturn(cwd: string, runId: string, observation: ReturnObservation): VerdictView {
     const started = process.hrtime.bigint();
@@ -325,42 +374,57 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
         assertRunId(runId);
         const { dispatchId } = observation;
         const reserved = readDispatch(cwd, runId, dispatchId);
-        if (!reserved) return { view: refusal(dispatchId, 'unknown-dispatch'), ended: null };
+        if (!reserved) return untouched(refusal(dispatchId, 'unknown-dispatch'));
         // El candidato se calcula fuera del lock: git no puede bloquear a otros hooks.
         const current = reserved.kind === 'review' ? candidateNow(cwd, runId) : null;
         const checkout = checkoutAt(cwd);
         return lockedRun(checkout, runId, ({ owner }, assertHeld): Settled => {
             const directory = recordDir(checkout, runId, false);
             const record = readRecord(directory, runId, dispatchId);
-            if (!record || directory === null) return { view: refusal(dispatchId, 'unknown-dispatch'), ended: null };
+            if (!record || directory === null) return untouched(refusal(dispatchId, 'unknown-dispatch'));
             if (record.provider !== observation.provider || record.session !== sessionRef(observation.provider, observation.sessionId)) {
-                return { view: refusal(dispatchId, 'foreign-session'), ended: null };
+                return untouched(refusal(dispatchId, 'foreign-session'));
             }
-            if (owner.state !== 'bound') return { view: refusal(dispatchId, 'run-not-bound'), ended: null };
+            if (owner.state !== 'bound') return untouched(refusal(dispatchId, 'run-not-bound'));
             assertRootPresent(owner.root);
-            // Un hijo, un encargo: ni el implementador como revisor ni un revisor reutilizado.
-            const taken = listRecords(directory, runId).some((other) => other.dispatchId !== dispatchId
-                && (other.identity === observation.identity || (observation.physical !== null && other.physical === observation.physical)));
-            if (taken || record.implementers.includes(observation.identity)) return { view: refusal(dispatchId, 'identity-reused'), ended: null };
             const persist = (result: Settled): Settled => { assertHeld(); saveRecord(directory, record); return result; };
-            if (record.state === 'invalidated') return { view: view(record), ended: null };
-            const invalidate = (reason: string): Settled => {
-                const accredited = record.state === 'accredited';
+            // Invalidado o interrumpido es definitivo: nada posterior lo reabre.
+            if (record.state === 'invalidated' || record.state === 'interrupted') return untouched(view(record));
+            const { identity, physical } = observation;
+            // Un hijo, un encargo: ni el implementador como revisor ni un revisor reutilizado.
+            const reused = identity !== null && (record.implementers.includes(identity) || listRecords(directory, runId)
+                .some((other) => other.dispatchId !== dispatchId && (other.identity === identity || (physical !== null && other.physical === physical))));
+            if (reused && !observation.interrupted) {
+                const refused = refusal(dispatchId, 'identity-reused');
+                if (record.kind !== 'review' || record.reuseRefused) return untouched(refused);
+                record.reuseRefused = true;
+                return persist({ view: refused, record, effects: { ...NOTHING, end: endOf(record, 'unknown') } });
+            }
+            record.hostVersion = observation.hostVersion ?? record.hostVersion;
+            const before = { state: record.state, reason: record.reason, fingerprint: record.fingerprint };
+            const settledNow = (): Settled => {
+                const effects = effectsOf(record, before, observation);
+                return persist({ view: view(record), record, effects });
+            };
+            const invalidate = (reason: string): void => {
                 record.state = 'invalidated';
                 record.reason = reason;
                 record.pending = null;
                 record.receiptDigest = null;
                 dropReceipt(owner.root.path, record);
-                return { view: view(record), ended: record.kind === 'review' ? { record, outcome: 'unknown', ordinal: accredited ? 1 : 0, verdict: null } : null };
             };
-            if (record.identity !== null && (record.identity !== observation.identity || record.physical !== observation.physical)) {
-                return persist(invalidate('ambiguous-correlation'));
+            if (!observation.interrupted && record.identity !== null && (record.identity !== identity || record.physical !== physical)) {
+                invalidate('ambiguous-correlation');
+                return settledNow();
             }
-            record.identity = observation.identity;
-            record.physical = observation.physical;
+            if (identity !== null && !reused) {
+                record.identity = identity;
+                record.physical = physical;
+            }
             if (record.kind === 'implementation') {
+                if (identity === null) return untouched(view(record));
                 record.state = 'implementer-registered';
-                return persist({ view: view(record), ended: null });
+                return settledNow();
             }
             const publish = (accepted: DispatchRecord): boolean => {
                 const content = receiptContent(accepted, observation.source, new Date().toISOString());
@@ -370,16 +434,23 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 accepted.receiptDigest = sha256(content);
                 return true;
             };
-            return persist(apply(record, observation, current, publish, invalidate));
+            apply(record, observation, current, publish, invalidate);
+            return settledNow();
         });
     });
-    if (settled.ended) {
-        const captureMs = Number((process.hrtime.bigint() - started) / 1_000_000n);
-        const { record, outcome, ordinal, verdict } = settled.ended;
-        reviewEnded(cwd, record, observation.sessionId, { outcome, ordinal, findingIds: verdict?.findingIds ?? null, observedModel: observation.observedModel ?? null, captureMs });
-        if (observation.usage && ordinal === 0) roleUsage(cwd, record, observation.sessionId, observation.usage, observation.observedModel ?? null);
-    }
+    writeFacts(cwd, settled, observation, Number((process.hrtime.bigint() - started) / 1_000_000n));
     return settled.view;
+}
+
+/** Los hechos del retorno en el registro de la ejecución, de mejor esfuerzo (OBS-02). */
+function writeFacts(cwd: string, { record: dispatch, effects }: Settled, observation: ReturnObservation, captureMs: number): void {
+    if (!dispatch) return;
+    const { sessionId } = observation;
+    const observedModel = observation.observedModel ?? null;
+    if (effects.context) contextDelivered(cwd, dispatch, sessionId, observation.context!, observedModel, captureMs);
+    if (effects.request !== null) contextRequested(cwd, dispatch, sessionId, observation.returned?.missingSource ?? null, effects.request, captureMs);
+    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { ...effects.end, observedModel, hostVersion: dispatch.hostVersion, captureMs });
+    if (effects.usage !== null) roleUsage(cwd, dispatch, sessionId, observation.usage!, { ordinal: effects.usage, observedModel, captureMs });
 }
 
 /**

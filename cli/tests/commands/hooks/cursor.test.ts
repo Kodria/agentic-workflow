@@ -3,7 +3,8 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { canCreateSymlinks } from '../../helpers/platform';
-import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, verdictOf, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
+import { readRun } from '../../../src/core/audit/read';
+import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, tempConfig, verdictOf, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
 
 describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', () => {
     let tmpHome: string;
@@ -461,6 +462,128 @@ describe('Cursor IDE subagentStop verdict capture', () => {
             expect(receiptsAt(linked.bound, linked.runId)).toEqual([`${reserved.dispatchId}.json`]);
             expect(receiptsAt(linked.root, linked.runId)).toEqual([]);
         } finally { linked.cleanup(); }
+    });
+
+    const events = (type: string, dispatchId: string) => readRun(repo.root, repo.runId).events
+        .filter((event) => event.type === type && event.ids.dispatch === dispatchId);
+    /** A reservation, its child file and one stop event for it. */
+    const child = (implementer = 'parent') => {
+        const reserved = review(implementer);
+        const file = childFile();
+        write(file, [user(`${reserved.header}\nReview.`), assistant(block(reserved.dispatchId))]);
+        return { reserved, file, value: event(reserved.header, file) };
+    };
+
+    it('never accredits a dispatch the host reported as failed or aborted, even if it later says completed', () => {
+        const attempts = [
+            { status: 'error' },
+            { status: 'aborted' },
+            { status: 'aborted', agent_transcript_path: null },
+        ].map((extra) => {
+            const run = child();
+            stop({ ...run.value, ...extra });
+            stop(run.value);
+            expect(events('review.end', run.reserved.dispatchId).map((item) => item.data.outcome)).toEqual(['interrupted']);
+            return seen(run.reserved.dispatchId);
+        });
+        expect(attempts.map((view) => [view.status, view.acceptedAsVerdict])).toEqual([1, 2, 3].map(() => ['interrupted', false]));
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+
+        // An interruption reported after the accreditation withdraws it, transcript or not.
+        const late = child();
+        stop(late.value);
+        expect(seen(late.reserved.dispatchId).acceptedAsVerdict).toBe(true);
+        stop({ ...late.value, status: 'error', agent_transcript_path: null });
+        expect(seen(late.reserved.dispatchId)).toMatchObject({ status: 'invalidated', reason: 'interrupted', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
+    it('never accredits from a host that reports no usable version, and records the version it observed', () => {
+        const refused = [undefined, '', 'latest', 172, '1.7.2; rm'].map((version) => {
+            const run = child();
+            stop({ ...run.value, cursor_version: version });
+            return seen(run.reserved.dispatchId);
+        });
+        expect(refused.map((view) => [view.status, view.reason])).toEqual(refused.map(() => ['rejected', 'unknown-host-version']));
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+
+        const run = child();
+        stop({ ...run.value, cursor_version: '1.7.2' });
+        const id = run.reserved.dispatchId;
+        expect(seen(id).acceptedAsVerdict).toBe(true);
+        const receipt = JSON.parse(fs.readFileSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts', `${id}.json`), 'utf8'));
+        expect(receipt.hostVersion).toBe('1.7.2');
+        expect(events('review.end', id)[0].data).toMatchObject({ outcome: 'clean', hostVersion: '1.7.2' });
+    });
+
+    it('does not lend the version of an earlier stop to one that reports none', () => {
+        const run = child();
+        write(run.file, [user(`${run.reserved.header}\nReview.`)]);
+        stop(run.value);
+        expect(seen(run.reserved.dispatchId).status).toBe('pending');
+        write(run.file, [user(`${run.reserved.header}\nReview.`), assistant(block(run.reserved.dispatchId))]);
+        stop({ ...run.value, cursor_version: undefined });
+        expect(seen(run.reserved.dispatchId)).toMatchObject({ status: 'rejected', reason: 'unknown-host-version', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
+    it('records the duration and the delivered prompt the event exposes, and no call or token counter', () => {
+        const run = child();
+        stop({ ...run.value, duration_ms: 1500, message_count: 9, tool_call_count: 4 });
+        expect(events('usage', run.reserved.dispatchId).map((item) => item.data)).toEqual([expect.objectContaining({
+            level: 'role', durationMs: 1500, calls: null, inputTokens: null, outputTokens: null, source: 'host',
+        })]);
+        expect(events('context', run.reserved.dispatchId).map((item) => item.data.bytes)).toEqual([Buffer.byteLength(`${run.reserved.header}\nReview.`, 'utf8')]);
+    });
+
+    it('requires the child transcript to sit in the project of the session transcript', () => {
+        const move = (directory: string[]) => {
+            const run = child();
+            const file = path.join(repo.home, '.cursor', ...directory, path.basename(run.file));
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.renameSync(run.file, file);
+            return { run, file };
+        };
+        const otherProject = move(['projects', 'another', 'agent-transcripts', CONVERSATION, 'subagents']);
+        stop({ ...otherProject.run.value, agent_transcript_path: otherProject.file });
+        expect(seen(otherProject.run.reserved.dispatchId).acceptedAsVerdict).toBe(false);
+        const noProject = move(['elsewhere', CONVERSATION]);
+        stop({ ...noProject.run.value, agent_transcript_path: noProject.file, transcript_path: null });
+        expect(seen(noProject.run.reserved.dispatchId).acceptedAsVerdict).toBe(false);
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
+    it('records nothing from another clone, from two checkouts for one conversation or with a stale index', () => {
+        const other = makeNativeRepo();
+        const clone = path.join(tempConfig('awm-cursor-clone-'), 'clone');
+        try {
+            const run = child();
+            const id = run.reserved.dispatchId;
+            repo.git('clone', '-q', repo.root, clone);
+            const from = (roots: string[], cwd: string) => {
+                // The second repository moved HOME: the hook keeps reading this user's Cursor store.
+                stop({ ...run.value, workspace_roots: roots }, cwd, { CURSOR_VERSION: '2.4.0', HOME: repo.home, USERPROFILE: repo.home });
+                return receiptsAt(repo.root, repo.runId);
+            };
+            expect(from([clone], clone)).toEqual([]);
+            expect(receiptsAt(clone, repo.runId)).toEqual([]);
+            reserve(other.root, other.runId, 'cursor', CONVERSATION, reviewArgs());
+            expect(from([repo.root, other.root], repo.root)).toEqual([]);
+            expect(receiptsAt(other.root, other.runId)).toEqual([]);
+
+            const sessions = path.join(repo.root, '.git', 'awm', 'cycles', 'sessions');
+            const [pointer] = fs.readdirSync(sessions);
+            const file = path.join(sessions, pointer);
+            const valid = fs.readFileSync(file, 'utf8');
+            fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(valid), generation: JSON.parse(valid).generation - 1 }));
+            expect(from([repo.root], repo.root)).toEqual([]);
+            // Control: the same event once the index is current and one checkout answers.
+            fs.writeFileSync(file, valid);
+            expect(from([repo.root], repo.root)).toEqual([`${id}.json`]);
+        } finally {
+            fs.rmSync(path.dirname(clone), { recursive: true, force: true });
+            other.cleanup();
+        }
     });
 
     it('status requires the capture entry and uninstall removes it', () => {

@@ -45,7 +45,7 @@ export function reserve(cwd: string, runId: string, provider: string, session: s
 }
 
 export const reviewArgs = (implementer = 'parent') =>
-    ['--kind', 'review', '--scope', 'S5', '--role', 'code-quality', '--lens', 'robustness', '--round', '1', '--implementer', implementer];
+    ['--kind', 'review', '--scope', 'S5', '--phase', 'build', '--role', 'code-quality', '--lens', 'robustness', '--round', '1', '--implementer', implementer];
 export const implementationArgs = ['--kind', 'implementation', '--scope', 'S5'];
 
 export interface VerdictView {

@@ -47,7 +47,7 @@ function optional(value: string | undefined, flag: string): string | undefined {
 const collect = (value: string, previous: string[]): string[] => [...previous, value];
 
 interface ReserveOptions {
-    run?: string; kind?: string; provider?: string; session?: string; scope?: string; role?: string; lens?: string; round?: string;
+    run?: string; kind?: string; provider?: string; session?: string; scope?: string; phase?: string; role?: string; lens?: string; round?: string;
     implementer: string[]; plan?: string; requestedModel?: string;
 }
 
@@ -162,6 +162,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .option('--kind <kind>', 'implementation | review', 'review')
         .option('--provider <provider>', 'claude-code | codex | cursor (default claude-code)')
         .option('--session <id>', 'host session, thread or conversation that will dispatch (default: CLAUDE_CODE_SESSION_ID)')
+        .option('--phase <phase>', 'lifecycle phase of the dispatch (required for reviews)')
         .option('--role <role>', 'reviewer role (reviews only)')
         .option('--lens <lens>', 'review lens')
         .option('--round <n>', 'review round', '1')
@@ -174,7 +175,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             const { provider, sessionId } = reservationSession(options);
             const reservation = reserveDispatch(process.cwd(), runId(options.run), {
                 kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
-                role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
+                phase: optional(options.phase, '--phase'), role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
                 implementers: options.implementer.map((value) => required(value, '--implementer')), planRef: optional(options.plan, '--plan'),
                 requestedModel: optional(options.requestedModel, '--requested-model'),
             });

@@ -2,7 +2,8 @@ import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { dispatchIdOf } from '../evidence/native-verdict';
+import type { ObservedCall, ObservedContext } from '../audit/events';
+import { dispatchIdOf, observedContext } from '../evidence/native-verdict';
 import { readGuardedFile } from '../guarded-read';
 import { secureFs } from '../secure-fs/native-bridge';
 
@@ -72,7 +73,10 @@ export interface ClaudeDispatchTranscript {
     /** Texto del final identificable; `null` si todavía no está escrito. Nunca se persiste. */
     final: string | null;
     model: string | null;
-    usage: { inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null; calls: number | null } | null;
+    /** Tamaño y fuentes del encargo inicial. */
+    context: ObservedContext | null;
+    /** Cada llamada del hijo; `null` mientras su final no esté escrito. */
+    calls: ObservedCall[] | null;
 }
 
 const USAGE_FIELDS = [
@@ -125,8 +129,8 @@ export function readClaudeDispatchTranscript(input: { configDir: string; transcr
     let prompt: string | null | undefined;
     let turn: Array<{ id: unknown; text: string | null; tool: boolean; stop: unknown }> = [];
     let model: string | null | undefined;
-    const usage = new Map<unknown, Record<string, unknown>>();
-    for (const line of lines) {
+    const seen = new Map<string, { model: unknown; usage: Record<string, unknown> }>();
+    for (const [index, line] of lines.entries()) {
         if (line === '') continue;
         const entry = JSON.parse(line) as Record<string, unknown> | null;
         if (!entry || typeof entry !== 'object') throw new Error('Claude child transcript line is invalid');
@@ -141,7 +145,12 @@ export function readClaudeDispatchTranscript(input: { configDir: string; transcr
             const blocks = Array.isArray(message.content) ? message.content : [];
             turn.push({ id: message.id, text: textOf(message.content), tool: blocks.some((block) => block && block.type === 'tool_use'), stop: message.stop_reason });
             if (typeof message.model === 'string' && message.model !== '<synthetic>') model = model === undefined || model === message.model ? message.model : null;
-            if (message.usage && typeof message.usage === 'object') usage.set(message.id ?? entry.uuid, message.usage as Record<string, unknown>);
+            // Los trozos de una respuesta repiten su ID: es una llamada, con sus últimos contadores.
+            if (message.model !== '<synthetic>') {
+                const key = String(message.id ?? entry.uuid ?? `line-${index}`);
+                const usage = message.usage && typeof message.usage === 'object' ? message.usage as Record<string, unknown> : seen.get(key)?.usage ?? {};
+                seen.set(key, { model: message.model, usage });
+            }
         }
     }
     const last = turn[turn.length - 1];
@@ -152,15 +161,14 @@ export function readClaudeDispatchTranscript(input: { configDir: string; transcr
         const ended = group.some((part) => part.stop === 'end_turn' || part.stop === 'stop_sequence') || /(^|\n)AWM-VERDICT\/1 .*\}\s*$/.test(text);
         if (text !== '' && ended && !group.some((part) => part.tool)) final = text;
     }
-    const total = (field: string): number | null => {
-        const values = [...usage.values()].map((value) => value[field]);
-        return values.length > 0 && values.every((value) => Number.isSafeInteger(value) && (value as number) >= 0)
-            ? (values as number[]).reduce((sum, value) => sum + value, 0) : null;
-    };
+    const counter = (value: unknown): number | null => (Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : null);
     return {
         dispatchId: dispatchIdOf(prompt), final, model: model ?? null,
-        // Los contadores solo son del rol completo cuando el final ya está escrito.
-        usage: final === null || usage.size === 0 ? null
-            : { ...Object.fromEntries(USAGE_FIELDS.map(([key, field]) => [key, total(field)])), calls: usage.size } as ClaudeDispatchTranscript['usage'],
+        context: typeof prompt === 'string' ? observedContext(prompt) : null,
+        // Las llamadas solo son las del rol completo cuando el final ya está escrito.
+        calls: final === null ? null : [...seen].map(([key, call]) => ({
+            key, model: typeof call.model === 'string' ? call.model : null,
+            ...Object.fromEntries(USAGE_FIELDS.map(([name, field]) => [name, counter(call.usage[field])])),
+        }) as ObservedCall),
     };
 }

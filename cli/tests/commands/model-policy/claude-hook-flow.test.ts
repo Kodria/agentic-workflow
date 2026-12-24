@@ -7,6 +7,8 @@ import { canonicalPolicyDigest } from '../../../src/core/model-policy/canonical'
 import { ensureMachineKey } from '../../../src/core/model-policy/machine-key';
 import { readStoredEventReceipt } from '../../../src/core/model-policy/event-store';
 import { auditLines } from '../../helpers/audit-fixture';
+import { readRun } from '../../../src/core/audit/read';
+import { accountUsage } from '../../../src/core/audit/usage';
 import { block, CLI, cliEnv, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, tempConfig, verdictOf, writtenState, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('Claude hook to event receipt integration', () => {
@@ -121,8 +123,8 @@ describe('Claude native verdict capture (no journal)', () => {
         transcript_path: path.join(project(), `${SESSION}.jsonl`), ...extra,
     });
 
-    function hook(event: 'start' | 'stop' | 'handback', value: unknown, cwd = repo.root, args: string[] = ['--cwd', cwd]) {
-        const result = runCli(['model-policy', 'hook-event', '--event', event, ...args], cwd, JSON.stringify(value), { CLAUDE_CONFIG_DIR: configDir });
+    function hook(event: 'start' | 'stop' | 'handback', value: unknown, cwd = repo.root, args: string[] = ['--cwd', cwd], env: Record<string, string> = {}) {
+        const result = runCli(['model-policy', 'hook-event', '--event', event, ...args], cwd, JSON.stringify(value), { CLAUDE_CONFIG_DIR: configDir, ...env });
         expect(result.status).toBe(0);
         expect(result.stdout).toBe('');
         return result;
@@ -225,8 +227,10 @@ describe('Claude native verdict capture (no journal)', () => {
         const events = auditLines(repo.bound, repo.runId);
         expect(events.filter((event) => event.type === 'review.end' && (event.data as Record<string, unknown>).reviewId === withVerdict.reserved.reviewId))
             .toEqual([expect.objectContaining({ origin: 'provider', data: expect.objectContaining({ outcome: 'clean', findingCount: 0, observedModel: 'claude-sonnet-4-6' }) })]);
-        expect(events.filter((event) => event.type === 'usage')).toEqual([
-            expect.objectContaining({ origin: 'provider', data: expect.objectContaining({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, source: 'provider', level: 'role' }) }),
+        const used = events.filter((event) => event.type === 'usage' && (event.ids as Record<string, unknown>).dispatch === withVerdict.reserved.dispatchId);
+        expect(used.map((event) => event.data)).toEqual([
+            expect.objectContaining({ level: 'role', calls: 1, inputTokens: null, source: 'provider' }),
+            expect.objectContaining({ level: 'call', inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, source: 'provider' }),
         ]);
     });
 
@@ -364,5 +368,149 @@ describe('Claude native verdict capture (no journal)', () => {
             fs.writeFileSync(path.join(linked.bound, 'change.txt'), 'corrected');
             expect(verdictOf(linked.bound, linked.runId, reserved.dispatchId)).toMatchObject({ status: 'stale-candidate', acceptedAsVerdict: false });
         } finally { linked.cleanup(); }
+    });
+
+    /** Every recorded event of one type that belongs to a dispatch. */
+    const eventsOf = (type: string, dispatchId: string) => readRun(repo.bound, repo.runId).events
+        .filter((event) => event.type === type && event.ids.dispatch === dispatchId);
+
+    it('records phase, role and round, and one review.end for every distinct way a review ends', () => {
+        const withoutPhase = reviewArgs().filter((value, index, all) => value !== '--phase' && all[index - 1] !== '--phase');
+        const refused = runCli(['cycle', 'reserve', '--run', repo.runId, '--session', SESSION, ...withoutPhase], repo.root);
+        expect(refused).toMatchObject({ status: 1, stdout: '' });
+        expect(refused.stderr).toContain('--phase');
+
+        const silent = review();
+        transcript(silent.agent, [silent.prompt]);
+        stop(silent.agent, 'Finished, nothing to add.');
+        stop(silent.agent, 'Finished, nothing to add.');
+        const id = silent.reserved.dispatchId;
+        expect(eventsOf('review.start', id)).toEqual([expect.objectContaining({ phase: 'build', data: expect.objectContaining({ role: 'code-quality', round: 1 }) })]);
+        const ends = () => eventsOf('review.end', id).map((event) => [event.phase, event.data.outcome, event.candidate]);
+        expect(ends()).toEqual([['build', 'no-response', silent.reserved.candidateDigest]]);
+
+        const other = review();
+        const wrong = review();
+        transcript(wrong.agent, [wrong.prompt]);
+        stop(wrong.agent, block(other.reserved.dispatchId));
+        expect(eventsOf('review.end', wrong.reserved.dispatchId).map((event) => event.data.outcome)).toEqual(['unknown']);
+
+        const implementation = reserve(repo.root, repo.runId, 'claude-code', SESSION, implementationArgs);
+        const implementer = nextAgent();
+        start(implementer);
+        transcript(implementer, [userLine(implementer, `${implementation.header}\nImplement.`)]);
+        stop(implementer, 'status: DONE');
+        const own = reserve(repo.root, repo.runId, 'claude-code', SESSION, reviewArgs(implementation.dispatchId));
+        transcript(implementer, [userLine(implementer, `${own.header}\nReview.`)]);
+        stop(implementer, block(own.dispatchId));
+        stop(implementer, block(own.dispatchId));
+        expect(eventsOf('review.end', own.dispatchId).map((event) => event.data.outcome)).toEqual(['unknown']);
+
+        // A later, different final closes it for good: a second end, never a rewrite of the first.
+        transcript(silent.agent, [silent.prompt]);
+        stop(silent.agent, block(id));
+        expect(ends().map(([, outcome]) => outcome)).toEqual(['no-response', 'unknown']);
+        expect(silent.seen()).toMatchObject({ status: 'invalidated', reason: 'conflicting-final', acceptedAsVerdict: false });
+    });
+
+    it('records the usage of every call under its role, on a monotonic interval, without adding anything up', () => {
+        const run = review();
+        const id = run.reserved.dispatchId;
+        const report = block(id);
+        transcript(run.agent, [run.prompt,
+            assistantLine(run.agent, [{ type: 'tool_use', id: 'toolu_9', name: 'Read', input: {} }], 'tool_use', 'msg_1'),
+            assistantLine(run.agent, [{ type: 'text', text: report }], 'end_turn', 'msg_2')]);
+        stop(run.agent, report);
+        const usage = eventsOf('usage', id);
+        const role = usage.filter((event) => event.data.level === 'role');
+        const calls = usage.filter((event) => event.data.level === 'call');
+        expect(role).toHaveLength(1);
+        expect(role[0]).toMatchObject({ origin: 'provider', data: { callId: id, calls: 2, inputTokens: null, outputTokens: null, source: 'provider' } });
+        expect(role[0].data).toMatchObject({ durationMs: expect.any(Number), startedMs: expect.any(Number), endedMs: expect.any(Number), clock: expect.any(String), captureMs: expect.any(Number) });
+        expect(role[0].data).not.toHaveProperty('parentId');
+        expect(calls.map((event) => event.data)).toEqual([1, 2].map(() => expect.objectContaining({
+            parentId: id, calls: 1, inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheWriteTokens: 0, observedModel: 'claude-sonnet-4-6', cost: null,
+        })));
+        expect(new Set(calls.map((event) => event.data.callId)).size).toBe(2);
+        const account = accountUsage(usage);
+        expect(account.inputTokens).toEqual({ total: 20, known: 20, unknown: 0 });
+        expect(account.calls.total).toBe(2);
+        expect(account.busyMs.total).toBe(role[0].data.durationMs);
+        expect(account.elapsedMs).toBe(role[0].data.durationMs);
+        expect(account.cost.total).toBeNull();
+    });
+
+    it('records the sources and bytes delivered to a child, and each request for more context', () => {
+        const run = review();
+        const id = run.reserved.dispatchId;
+        const prompt = `${run.reserved.header}\nReview slice S5.\nsources: SRC-S5, SRC-D4, CTX-PROCESS-001, SRC-S5\nprivate-briefing-words`;
+        transcript(run.agent, [userLine(run.agent, prompt)]);
+        stop(run.agent, 'status: NEEDS_CONTEXT\nmissing-source: SRC-NATIVE\nreason: private-reason-words');
+        const report = block(id);
+        stop(run.agent, report);
+        const context = eventsOf('context', id).map((event) => event.data);
+        expect(context).toEqual(expect.arrayContaining([
+            expect.objectContaining({ sourceIds: ['SRC-S5', 'SRC-D4', 'CTX-PROCESS-001'], bytes: Buffer.byteLength(prompt, 'utf8'), retrievedIds: null, captureMs: expect.any(Number) }),
+            expect.objectContaining({ sourceIds: ['SRC-NATIVE'], expansions: 1, bytes: null }),
+        ]));
+        expect(context).toHaveLength(2);
+        expect(writtenState(repo.root, repo.bound)).not.toMatch(/private-briefing-words|private-reason-words/);
+    });
+
+    it('records nothing when two checkouts answer for one session, or when the index is stale', () => {
+        const other = makeNativeRepo();
+        try {
+            reserve(other.root, other.runId, 'claude-code', SESSION, reviewArgs());
+            const run = review();
+            transcript(run.agent, [run.prompt]);
+            const value = payload('SubagentStop', run.agent, { agent_transcript_path: childPath(run.agent), stop_hook_active: false, last_assistant_message: block(run.reserved.dispatchId) });
+            hook('stop', value, repo.root, [], { CLAUDE_PROJECT_DIR: other.root });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            expect(receiptsAt(other.root, other.runId)).toEqual([]);
+
+            const sessions = path.join(repo.root, '.git', 'awm', 'cycles', 'sessions');
+            const [pointer] = fs.readdirSync(sessions);
+            const file = path.join(sessions, pointer);
+            const valid = fs.readFileSync(file, 'utf8');
+            const parsed = JSON.parse(valid) as { generation: number };
+            fs.writeFileSync(file, JSON.stringify({ ...parsed, generation: parsed.generation - 1 }));
+            hook('stop', value, repo.root, []);
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+
+            // Control: the same event, once the index is current and only one checkout answers.
+            fs.writeFileSync(file, valid);
+            hook('stop', value, repo.root, []);
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([`${run.reserved.dispatchId}.json`]);
+        } finally { other.cleanup(); }
+    });
+
+    it('accredits once a Handback confirmed by the normalized report, launching nothing but git and adding no dispatch', () => {
+        const run = review();
+        const id = run.reserved.dispatchId;
+        transcript(run.agent, [run.prompt]);
+        const log = path.join(configDir, 'launched.log');
+        const preload = path.join(configDir, 'record-launches.cjs');
+        fs.writeFileSync(preload, `
+const fs = require('fs'); const childProcess = require('child_process'); const net = require('net');
+const note = (value) => fs.appendFileSync(${JSON.stringify(log)}, value + '\\n');
+for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
+    const real = childProcess[name];
+    childProcess[name] = function (...args) { note('process ' + String(args[0]).split(/[\\\\/ ]/).pop()); return real.apply(this, args); };
+}
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) { note('network'); return connect.apply(this, args); };
+`);
+        const env = { NODE_OPTIONS: `--require=${JSON.stringify(preload)}` };
+        const records = () => fs.readdirSync(path.join(repo.root, '.git', 'awm', 'cycles', repo.runId, 'native')).filter((name) => name.startsWith('dispatch-')).sort();
+        const before = records();
+        const report = `verdict: approved\n${block(id)}`;
+        hook('handback', payload('PostToolUse', run.agent, { tool_name: 'SubagentHandback', tool_use_id: 'toolu_01', tool_input: { message: report }, tool_response: {} }), repo.root, ['--cwd', repo.root], env);
+        hook('stop', payload('SubagentStop', run.agent, { agent_transcript_path: childPath(run.agent), stop_hook_active: false, last_assistant_message: `Report delivered to the caller.\n\n${report}\n` }), repo.root, ['--cwd', repo.root], env);
+        expect(run.seen()).toMatchObject({ acceptedAsVerdict: true, result: 'clean' });
+        expect(receiptsAt(repo.bound, repo.runId)).toEqual([`${id}.json`]);
+        expect(eventsOf('review.end', id).map((event) => event.data.outcome)).toEqual(['clean']);
+        expect(records()).toEqual(before);
+        const launched = fs.readFileSync(log, 'utf8').trim().split('\n');
+        expect([...new Set(launched)]).toEqual(['process git']);
     });
 });

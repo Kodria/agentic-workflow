@@ -185,6 +185,21 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         expect(verdictOf(repo.root, repo.runId, reserved.dispatchId).acceptedAsVerdict).toBe(true);
     });
 
+    it('records the turn duration and the delivered prompt, and leaves calls and tokens unknown', async () => {
+        const reserved = review();
+        const prompt = `${reserved.header}\nReview.\nsources: SRC-S5`;
+        const child = thread('child-1', PARENT, [{ ...turn('t1', [userItem(prompt), agentItem(block(reserved.dispatchId))]), durationMs: 4200 }]);
+        await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), child);
+        const events = readRun(repo.root, repo.runId).events;
+        expect(events.filter((event) => event.type === 'usage').map((event) => event.data)).toEqual([expect.objectContaining({
+            level: 'role', callId: reserved.dispatchId, durationMs: 4200, calls: null, inputTokens: null, source: 'provider',
+        })]);
+        expect(events.find((event) => event.type === 'usage')!.data).not.toHaveProperty('startedMs');
+        expect(events.filter((event) => event.type === 'context').map((event) => event.data)).toEqual([expect.objectContaining({
+            sourceIds: ['SRC-S5'], bytes: Buffer.byteLength(prompt, 'utf8'),
+        })]);
+    });
+
     it('takes only the reserved turn of a child with two turns and different results', async () => {
         const reserved = review();
         const child = thread('child-1', PARENT, [

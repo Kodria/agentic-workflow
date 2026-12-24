@@ -3,19 +3,56 @@
 // Productores tipados del archivo de auditoría. Todos son de mejor esfuerzo: un
 // sumidero que falla devuelve `false` y nunca cambia la salida ni el código de la
 // operación que observa (OBS-02). No añaden llamadas a modelos ni controles (OBS-04).
+import fs from 'fs';
+import os from 'os';
+import { journalDeclaresAuditRecord } from '../journal/fingerprint';
 import { appendRunEvents } from './binding';
 import { isModelId, opaqueRef, sha256, type AuditOrigin, type SessionProvider } from './schema';
 import { appendSessionEvents, resolveSession } from './sessions';
 
+/** Calls of one role recorded one by one; past this the role states how many and its totals stay unknown. */
+const MAX_CALL_RECORDS = 256;
+/** What one append takes. */
+const BATCH = 64;
+
 /** Lo que identifica una revisión reservada; lo demás queda en el registro privado. */
 export interface ReviewRef {
-    dispatchId: string; provider: SessionProvider; role: string; lens: string | null; round: number; scope: string;
+    dispatchId: string; provider: SessionProvider; role: string; lens: string | null; round: number; scope: string; phase: string | null;
     candidateDigest: string | null; requestedModel: string | null;
 }
 
-/** Contadores que el host expone para una llamada o un rol. `null` es desconocido, no cero. */
-export interface ObservedUsage {
-    inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null; calls: number | null;
+/** Contadores de una llamada tal como el host los expone. `null` es desconocido, no cero. */
+export interface ObservedCall {
+    /** Identificador de la llamada en el host; solo entra como huella. */
+    key: string;
+    model: string | null;
+    inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null;
+}
+
+/** Lo que se observó de la ejecución de un rol. Nada se suma ni se infiere. */
+export interface ObservedRole {
+    source: 'provider' | 'host';
+    /** `null` cuando el host no expone sus llamadas. */
+    calls: ObservedCall[] | null;
+    durationMs: number | null;
+    /** Intervalo sobre un reloj monotónico, cuando se observaron inicio y fin en él. */
+    startedMs: number | null; endedMs: number | null; clock: string | null;
+}
+
+/** Lo entregado a un rol: tamaño y fuentes que nombra, nunca su texto. */
+export interface ObservedContext { bytes: number; sourceIds: string[]; }
+
+export interface Instant { ms: number; clock: string; }
+
+/**
+ * Reloj monotónico del equipo, común a los procesos de un mismo arranque. El
+ * nombre del reloj identifica ese arranque sin publicar su identificador.
+ */
+export function monotonicNow(): Instant {
+    let boot: string;
+    try { boot = operationOf('boot', fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()); }
+    catch { boot = `boot-${Math.round((Date.now() / 1000 - os.uptime()) / 60)}`; }
+    return { ms: Number(process.hrtime.bigint() / 1_000_000n), clock: boot };
 }
 
 function bestEffort(write: () => unknown): boolean {
@@ -23,49 +60,89 @@ function bestEffort(write: () => unknown): boolean {
 }
 
 const known = (value: unknown): string | undefined => (isModelId(value) ? value : undefined);
+const orUnknown = <T>(value: T | null): T | undefined => value ?? undefined;
 
-function emit(cwd: string, provider: SessionProvider, sessionId: string, origin: AuditOrigin, input: Record<string, unknown>): boolean {
-    return bestEffort(() => appendSessionEvents(cwd, provider, sessionId, origin, [input]));
+function emit(cwd: string, provider: SessionProvider, sessionId: string, origin: AuditOrigin, inputs: Record<string, unknown>[]): boolean {
+    return bestEffort(() => appendSessionEvents(cwd, provider, sessionId, origin, inputs));
+}
+
+/** Sobre común de un hecho de un encargo observado en el host. */
+function fact(review: ReviewRef, sessionId: string, type: string, operationId: string, ordinal: number, data: Record<string, unknown>): Record<string, unknown> {
+    return {
+        type, operationId, ordinal, phase: orUnknown(review.phase), candidate: orUnknown(review.candidateDigest),
+        ids: { dispatch: review.dispatchId, session: opaqueRef(sessionId) }, data,
+    };
 }
 
 export function reviewStarted(cwd: string, review: ReviewRef, sessionId: string): boolean {
-    return emit(cwd, review.provider, sessionId, 'cli', {
-        type: 'review.start', operationId: review.dispatchId, candidate: review.candidateDigest ?? undefined,
-        ids: { dispatch: review.dispatchId, session: opaqueRef(sessionId) },
-        data: {
-            reviewId: review.dispatchId, role: review.role, lens: review.lens ?? undefined, round: review.round,
-            candidateDigest: review.candidateDigest ?? undefined, scope: review.scope, requestedModel: known(review.requestedModel),
-        },
-    });
+    return emit(cwd, review.provider, sessionId, 'cli', [fact(review, sessionId, 'review.start', review.dispatchId, 0, {
+        reviewId: review.dispatchId, role: review.role, lens: orUnknown(review.lens), round: review.round,
+        candidateDigest: orUnknown(review.candidateDigest), scope: review.scope, requestedModel: known(review.requestedModel),
+    })]);
 }
 
 export function reviewEnded(
     cwd: string, review: ReviewRef, sessionId: string,
-    end: { outcome: 'clean' | 'changes-requested' | 'interrupted' | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null; observedModel: string | null; captureMs: number },
+    end: {
+        outcome: 'clean' | 'changes-requested' | 'interrupted' | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null;
+        observedModel: string | null; hostVersion: string | null; captureMs: number;
+    },
 ): boolean {
-    return emit(cwd, review.provider, sessionId, 'provider', {
-        type: 'review.end', operationId: review.dispatchId, ordinal: end.ordinal, candidate: review.candidateDigest ?? undefined,
-        ids: { dispatch: review.dispatchId, session: opaqueRef(sessionId) },
-        data: {
-            reviewId: review.dispatchId, outcome: end.outcome,
-            findingCount: end.findingIds === null ? undefined : end.findingIds.length,
-            findingIds: end.findingIds === null || end.findingIds.length === 0 ? undefined : end.findingIds,
-            observedModel: known(end.observedModel), captureMs: end.captureMs,
-        },
-    });
+    return emit(cwd, review.provider, sessionId, 'provider', [fact(review, sessionId, 'review.end', review.dispatchId, end.ordinal, {
+        reviewId: review.dispatchId, outcome: end.outcome,
+        findingCount: end.findingIds === null ? undefined : end.findingIds.length,
+        findingIds: end.findingIds === null || end.findingIds.length === 0 ? undefined : end.findingIds,
+        observedModel: known(end.observedModel), hostVersion: orUnknown(end.hostVersion), captureMs: end.captureMs,
+    })]);
 }
 
-export function roleUsage(cwd: string, review: ReviewRef, sessionId: string, usage: ObservedUsage, observedModel: string | null): boolean {
-    return emit(cwd, review.provider, sessionId, 'provider', {
-        type: 'usage', operationId: review.dispatchId,
-        ids: { dispatch: review.dispatchId, session: opaqueRef(sessionId) },
-        data: {
-            calls: usage.calls ?? undefined, inputTokens: usage.inputTokens ?? undefined, outputTokens: usage.outputTokens ?? undefined,
-            cacheReadTokens: usage.cacheReadTokens ?? undefined, cacheWriteTokens: usage.cacheWriteTokens ?? undefined,
-            source: 'provider', level: 'role', callId: review.dispatchId,
-            requestedModel: known(review.requestedModel), observedModel: known(observedModel),
-        },
+/**
+ * El nivel del rol, sin contadores propios, y debajo cada llamada con su `parentId`.
+ * El rol declara cuántas llamadas hubo: si alguna falta, quien cuente no toma lo
+ * presente por el total.
+ */
+export function roleUsage(
+    cwd: string, review: ReviewRef, sessionId: string, role: ObservedRole,
+    end: { ordinal: number; observedModel: string | null; captureMs: number },
+): boolean {
+    let written = emit(cwd, review.provider, sessionId, 'provider', [fact(review, sessionId, 'usage', review.dispatchId, end.ordinal, {
+        calls: role.calls === null ? undefined : role.calls.length, durationMs: orUnknown(role.durationMs),
+        startedMs: orUnknown(role.startedMs), endedMs: orUnknown(role.endedMs), clock: orUnknown(role.clock),
+        source: role.source, level: 'role', callId: review.dispatchId,
+        requestedModel: known(review.requestedModel), observedModel: known(end.observedModel), captureMs: end.captureMs,
+    })]);
+    if (role.calls === null || role.calls.length > MAX_CALL_RECORDS) return written;
+    const calls = role.calls.map((call) => {
+        const callId = operationOf(`call ${review.dispatchId}`, call.key);
+        // Sin tiempo de captura: la misma llamada vista otra vez es el mismo hecho.
+        return fact(review, sessionId, 'usage', callId, 0, {
+            calls: 1, inputTokens: orUnknown(call.inputTokens), outputTokens: orUnknown(call.outputTokens),
+            cacheReadTokens: orUnknown(call.cacheReadTokens), cacheWriteTokens: orUnknown(call.cacheWriteTokens),
+            source: role.source, level: 'call', callId, parentId: review.dispatchId, observedModel: known(call.model),
+        });
     });
+    for (let at = 0; at < calls.length; at += BATCH) {
+        const batch = calls.slice(at, at + BATCH);
+        // Una llamada ya registrada con otros valores no puede arrastrar a las demás.
+        if (emit(cwd, review.provider, sessionId, 'provider', batch)) continue;
+        for (const call of batch) written = emit(cwd, review.provider, sessionId, 'provider', [call]) && written;
+    }
+    return written;
+}
+
+export function contextDelivered(
+    cwd: string, review: ReviewRef, sessionId: string, context: ObservedContext, observedModel: string | null, captureMs: number,
+): boolean {
+    return emit(cwd, review.provider, sessionId, 'provider', [fact(review, sessionId, 'context', review.dispatchId, 0, {
+        sourceIds: context.sourceIds, bytes: context.bytes, model: known(observedModel), captureMs,
+    })]);
+}
+
+/** El rol pidió más contexto. Solo entra el ID de la fuente, si lo es; su motivo es texto libre. */
+export function contextRequested(cwd: string, review: ReviewRef, sessionId: string, sourceId: string | null, ordinal: number, captureMs: number): boolean {
+    return emit(cwd, review.provider, sessionId, 'provider', [fact(review, sessionId, 'context', operationOf('context request', review.dispatchId), ordinal, {
+        sourceIds: sourceId === null ? undefined : [sourceId], expansions: ordinal + 1, captureMs,
+    })]);
 }
 
 export interface LocalFactsOptions {
@@ -95,6 +172,11 @@ export function recordLocalFacts(
         const started = clock();
         const session = sessionId && resolveSession(cwd, 'claude-code', sessionId).ok ? sessionId : null;
         if (session === null && !hint) throw new Error('no run to record in');
+        if (journalDeclaresAuditRecord(cwd)) {
+            // Escribir invalidaría la evidencia de quien lo declara: la captura se degrada, no se excluye su insumo.
+            process.stderr.write('awm: the run record is a declared input of this journal, so the fact was not recorded in it\n');
+            throw new Error('the run record is a declared input');
+        }
         const inputs = build(() => Math.max(0, Math.round(clock() - started)));
         if (session !== null) appendSessionEvents(cwd, 'claude-code', session, origin, inputs);
         else appendRunEvents(cwd, hint!, origin, inputs);

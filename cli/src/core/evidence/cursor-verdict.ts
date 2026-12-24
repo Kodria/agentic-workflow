@@ -10,18 +10,22 @@
 // forma no acredita.
 import fs from 'fs';
 import path from 'path';
-import { sha256 } from '../audit/schema';
+import type { ObservedRole } from '../audit/events';
+import { isCliVersion, sha256 } from '../audit/schema';
 import { readGuardedFile } from '../guarded-read';
 import { isObservableInode } from '../fs-identity';
 import { childIdentity, readDispatch, settleReturn, type PendingTranscript, type ReturnObservation, type VerdictView } from './dispatch-store';
 import { resolveRun } from './host-run';
-import { VERDICT_TAG, assessReturn, dispatchIdOf, messageDigest, parseNativeReturn, sameVerdict, type Verdict } from './native-verdict';
+import { VERDICT_TAG, assessReturn, dispatchIdOf, messageDigest, observedContext, parseNativeReturn, sameVerdict, type Verdict } from './native-verdict';
 
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 
 export interface CursorStop {
     conversationId: string; dispatchId: string; completed: boolean; summary: string; childFile: string | null; parentFile: string | null;
     workspaces: string[];
+    /** `cursor_version` del evento; `null` si falta o no tiene forma de versión. */
+    hostVersion: string | null;
+    durationMs: number | null;
 }
 
 const bounded = (value: unknown, max: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes('\0');
@@ -38,6 +42,9 @@ export function parseCursorStop(value: unknown): CursorStop | null {
         summary: typeof row.summary === 'string' ? row.summary : '',
         childFile: absolute(row.agent_transcript_path), parentFile: absolute(row.transcript_path),
         workspaces: Array.isArray(row.workspace_roots) ? row.workspace_roots.filter((root): root is string => absolute(root) !== null) : [],
+        hostVersion: isCliVersion(row.cursor_version) ? row.cursor_version : null,
+        durationMs: typeof row.duration_ms === 'number' && Number.isFinite(row.duration_ms) && row.duration_ms >= 0 && row.duration_ms <= Number.MAX_SAFE_INTEGER
+            ? Math.round(row.duration_ms) : null,
     };
 }
 
@@ -78,9 +85,20 @@ function readStored(file: string): ChildFile {
     return { file, dev: stats.dev.toString(), ino: stats.ino.toString(), born: stats.birthtimeNs.toString(), content };
 }
 
+/** El directorio de proyecto de una ruta del almacén: `projects/<slug>/…`. */
+function projectOf(home: string, file: string): string | null {
+    let root: string;
+    try { root = fs.realpathSync.native(path.join(home, '.cursor', 'projects')); } catch { return null; }
+    const segments = inside(root, file)?.split(path.sep) ?? [];
+    return segments.length > 1 ? segments[0] : null;
+}
+
 /**
- * El archivo del hijo: dentro del almacén de Cursor, de esta conversación (su ID en
- * la ruta, o junto al transcript principal que lleva ese ID) y distinto de él.
+ * El archivo del hijo: dentro de un proyecto del almacén de Cursor, de esta
+ * conversación (su ID en la ruta, o junto al transcript principal que lleva ese ID)
+ * y distinto de él. Cursor no documenta cómo nombra un proyecto a partir del
+ * workspace, así que la pertenencia solo se puede comprobar contra el proyecto del
+ * transcript principal: cuando el evento no lo trae, no queda verificada.
  */
 function childTranscript(home: string, stop: CursorStop): ChildFile | null {
     const file = stop.childFile === null ? null : underCursor(home, stop.childFile);
@@ -90,6 +108,8 @@ function childTranscript(home: string, stop: CursorStop): ChildFile | null {
     const besideParent = parent !== null && stem(parent) === stop.conversationId && inside(path.dirname(parent), file) !== null;
     if (!besideParent && !file.split(path.sep).includes(stop.conversationId)) return null;
     if (stem(file) === stop.conversationId || file === parent) return null;
+    const project = projectOf(home, file);
+    if (project === null || (stop.parentFile !== null && (parent === null || projectOf(home, parent) !== project))) return null;
     try {
         const child = readStored(file);
         if (parent !== null) {
@@ -112,6 +132,7 @@ function readTurns(content: Buffer): Turns {
     for (const line of content.subarray(0, bytes).toString('utf8').split('\n')) {
         let entry: Record<string, unknown> | null = null;
         try { entry = line === '' ? null : JSON.parse(line) as Record<string, unknown>; } catch { return { prompt: null, final: null, bytes }; }
+        if (line !== '' && (entry === null || typeof entry !== 'object' || Array.isArray(entry))) return { prompt: null, final: null, bytes };
         const role = entry?.role ?? entry?.type;
         if (role !== 'user' && role !== 'assistant') continue;
         const body = (entry!.message as Record<string, unknown> | undefined)?.content ?? entry!.content;
@@ -137,13 +158,19 @@ function summaryBlock(summary: string): Verdict | null {
     return null;
 }
 
-function observation(sessionId: string, dispatchId: string, child: ChildFile, turns: Turns, summary: Verdict | null): ReturnObservation {
+/** Cursor informa de la duración del subagente; no de sus llamadas ni de sus tokens. */
+const role = (durationMs: number | null): ObservedRole => ({ source: 'host', calls: null, durationMs, startedMs: null, endedMs: null, clock: null });
+
+function observation(
+    sessionId: string, dispatchId: string, child: ChildFile, turns: Turns, summary: Verdict | null,
+    host: { hostVersion: string | null; durationMs: number | null },
+): ReturnObservation {
     const returned = turns.final === null ? null : assessReturn(turns.final);
     // Sin bloque el texto puede ser intermedio: no fija todavía ningún final.
     const concluded = returned !== null && returned.kind !== 'none';
     const pending: PendingTranscript = {
         file: child.file, dev: child.dev, ino: child.ino, prefixBytes: turns.bytes, prefixDigest: sha256(child.content.subarray(0, turns.bytes)),
-        summary: summary === null ? null : JSON.stringify(summary), sessionId,
+        summary: summary === null ? null : JSON.stringify(summary), sessionId, durationMs: host.durationMs,
     };
     return {
         provider: 'cursor', sessionId, dispatchId, identity: childIdentity('cursor', sessionId, child.file),
@@ -151,6 +178,7 @@ function observation(sessionId: string, dispatchId: string, child: ChildFile, tu
         fingerprint: concluded ? messageDigest(turns.final!) : null,
         conflict: concluded && summary !== null && !sameVerdict(summary, returned.verdict), interrupted: false,
         pending: concluded ? null : pending,
+        hostVersion: host.hostVersion, context: turns.prompt === null ? null : observedContext(turns.prompt), usage: role(host.durationMs),
     };
 }
 
@@ -160,12 +188,19 @@ export function captureCursorStop(input: { cwds: readonly string[]; value: unkno
     const run = resolveRun([...stop.workspaces, ...input.cwds], 'cursor', stop.conversationId);
     if (!run || !readDispatch(run.cwd, run.runId, stop.dispatchId)) return null;
     const child = childTranscript(input.home, stop);
-    if (!child) return null;
-    const turns = readTurns(child.content);
+    const turns = child ? readTurns(child.content) : null;
     // El encargo inicial del archivo es el que liga: la cabecera de `task` sola no basta.
-    if (dispatchIdOf(turns.prompt) !== stop.dispatchId) return null;
-    const seen = observation(stop.conversationId, stop.dispatchId, child, turns, summaryBlock(stop.summary));
-    return settleReturn(run.cwd, run.runId, stop.completed ? seen : { ...seen, interrupted: true, pending: null });
+    const bound = child !== null && turns !== null && dispatchIdOf(turns.prompt) === stop.dispatchId;
+    const seen = bound ? observation(stop.conversationId, stop.dispatchId, child, turns, summaryBlock(stop.summary), stop) : null;
+    if (stop.completed) return seen === null ? null : settleReturn(run.cwd, run.runId, seen);
+    // Que el host diera por fallido o abortado el encargo no depende de que su transcript se pueda leer.
+    return settleReturn(run.cwd, run.runId, {
+        ...(seen ?? {
+            provider: 'cursor', sessionId: stop.conversationId, dispatchId: stop.dispatchId, identity: null, physical: null,
+            source: 'cursor-subagent-stop', returned: null, fingerprint: null, conflict: false, hostVersion: stop.hostVersion, usage: role(stop.durationMs),
+        }),
+        interrupted: true, pending: null,
+    });
 }
 
 /**
@@ -189,5 +224,6 @@ export function refreshPendingCursor(cwd: string, runId: string, dispatchId: str
         return;
     }
     // La identidad ya quedó fijada en el cierre; releer el mismo archivo no la cambia.
-    settleReturn(cwd, runId, { ...observation(pending.sessionId, dispatchId, child!, readTurns(child!.content), summary), physical: record.physical });
+    const host = { hostVersion: record.hostVersion, durationMs: pending.durationMs };
+    settleReturn(cwd, runId, { ...observation(pending.sessionId, dispatchId, child!, readTurns(child!.content), summary, host), physical: record.physical });
 }

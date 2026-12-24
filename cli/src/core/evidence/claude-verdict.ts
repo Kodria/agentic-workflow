@@ -5,6 +5,7 @@
 // responde; el mensaje final (o el informe entregado por Handback) es la fuente.
 import { parseClaudeCyclePayload, type ClaudeCycleEvent } from '../model-policy/claude-hook-events';
 import { readClaudeDispatchTranscript, type ClaudeDispatchTranscript } from '../model-policy/native-claude-transcript';
+import { monotonicNow, type Instant, type ObservedRole } from '../audit/events';
 import { sha256 } from '../audit/schema';
 import { resolveRun } from './host-run';
 import { childIdentity, settleReturn, updateChildState, readChildState, type ReturnSource, type VerdictView } from './dispatch-store';
@@ -13,11 +14,20 @@ import { assessReturn, messageDigest, sameVerdict, type ReturnSummary } from './
 /** Lo que se recuerda de un hijo entre eventos: campos validados y huellas, nunca texto. */
 interface ChildState {
     schema: 'awm-claude-child/v1';
+    /** Inicio observado por el hook, sobre el reloj monotónico del equipo. */
+    started: Instant | null;
     handback: { fingerprint: string; summary: ReturnSummary; toolUse: string } | null;
     handbackConflict: boolean;
 }
 
-const fresh = (): ChildState => ({ schema: 'awm-claude-child/v1', handback: null, handbackConflict: false });
+const fresh = (started: Instant | null): ChildState => ({ schema: 'awm-claude-child/v1', started, handback: null, handbackConflict: false });
+
+/** El intervalo entre el inicio observado y ahora, solo si ambos son del mismo arranque. */
+function interval(started: Instant | null): Pick<ObservedRole, 'durationMs' | 'startedMs' | 'endedMs' | 'clock'> {
+    const now = monotonicNow();
+    if (!started || started.clock !== now.clock || now.ms < started.ms) return { durationMs: null, startedMs: null, endedMs: null, clock: null };
+    return { durationMs: now.ms - started.ms, startedMs: started.ms, endedMs: now.ms, clock: now.clock };
+}
 
 export interface ClaudeCaptureInput { cwds: readonly string[]; event: 'start' | 'stop' | 'handback'; value: unknown; configDir: string; }
 
@@ -29,7 +39,7 @@ export function captureClaudeEvent(input: ClaudeCaptureInput): VerdictView | nul
     if (!run) return null;
     const key = sha256(`claude-code\0${payload.sessionId}\0${payload.agentId}`);
     if (payload.kind === 'start') {
-        updateChildState<ChildState>(run.cwd, run.runId, key, (previous) => previous ?? fresh());
+        updateChildState<ChildState>(run.cwd, run.runId, key, (previous) => previous ?? fresh(monotonicNow()));
         return null;
     }
     if (payload.kind === 'handback') {
@@ -37,7 +47,7 @@ export function captureClaudeEvent(input: ClaudeCaptureInput): VerdictView | nul
         const summary = assessReturn(payload.message);
         const toolUse = sha256(payload.toolUseId);
         updateChildState<ChildState>(run.cwd, run.runId, key, (previous) => {
-            const state = previous ?? fresh();
+            const state = previous ?? fresh(null);
             if (!state.handback) return { ...state, handback: { fingerprint, summary, toolUse } };
             return state.handback.fingerprint === fingerprint ? state : { ...state, handbackConflict: true };
         });
@@ -80,6 +90,7 @@ function settleStop(
     return settleReturn(run.cwd, run.runId, {
         provider: 'claude-code', sessionId: stop.sessionId, dispatchId: transcript.dispatchId,
         identity: childIdentity('claude-code', stop.sessionId, stop.agentId), physical: null, source, returned, fingerprint, conflict,
-        interrupted: false, observedModel: transcript.model, usage: transcript.usage,
+        interrupted: false, observedModel: transcript.model, context: transcript.context,
+        usage: { source: 'provider', calls: transcript.calls, ...interval(state.started ?? null) },
     });
 }

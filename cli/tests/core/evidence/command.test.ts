@@ -148,12 +148,12 @@ describe('provider provenance, models and cost of a reviewed role (EJE-02, OBS-0
 
   const review = (over: Partial<ReviewRef> = {}): ReviewRef => ({
     dispatchId: '11111111-1111-4111-8111-111111111111', provider: 'claude-code', role: 'code-quality', lens: 'robustness', round: 1,
-    scope: 'S5', candidateDigest: null, requestedModel: 'claude-opus-4-1', ...over,
+    scope: 'S5', phase: 'build', candidateDigest: null, requestedModel: 'claude-opus-4-1', ...over,
   });
   const events = () => readRun(repo.root, repo.runId).events;
   const ended = (item: ReviewRef, observedModel: string | null) => {
     expect(reviewStarted(repo.root, item, session)).toBe(true);
-    expect(reviewEnded(repo.root, item, session, { outcome: 'clean', ordinal: 0, findingIds: [], observedModel, captureMs: 3 })).toBe(true);
+    expect(reviewEnded(repo.root, item, session, { outcome: 'clean', ordinal: 0, findingIds: [], observedModel, hostVersion: null, captureMs: 3 })).toBe(true);
   };
 
   test('model attribution: the requested model differs from the observed one and an opaque provider stays unknown', () => {
@@ -167,7 +167,7 @@ describe('provider provenance, models and cost of a reviewed role (EJE-02, OBS-0
 
   test('provenance: an agent event is kept as a declaration and never accredits a dispatch', () => {
     const reserved = reserveDispatch(repo.root, repo.runId, {
-      kind: 'review', provider: 'claude-code', sessionId: session, scope: 'S5', role: 'code-quality', lens: 'robustness', round: 1, implementers: ['parent'],
+      kind: 'review', provider: 'claude-code', sessionId: session, scope: 'S5', phase: 'build', role: 'code-quality', lens: 'robustness', round: 1, implementers: ['parent'],
     });
     observeEvent(repo.root, repo.runId, { type: 'review.end', operationId: reserved.dispatchId, data: { reviewId: reserved.dispatchId, outcome: 'clean', findingCount: 0 } });
     expect(events().filter((event) => event.type.startsWith('review.')).map((event) => [event.type, event.origin]))
@@ -180,7 +180,9 @@ describe('provider provenance, models and cost of a reviewed role (EJE-02, OBS-0
     const outcome = () => events().filter((event) => event.type === 'review.end').map((event) => event.data.outcome);
     ended(review(), null);
     const before = outcome();
-    expect(roleUsage(repo.root, review(), session, { inputTokens: null, outputTokens: 0, cacheReadTokens: null, cacheWriteTokens: null, calls: 1 }, null)).toBe(true);
+    const call = { key: 'msg-1', model: null, inputTokens: null, outputTokens: 0, cacheReadTokens: null, cacheWriteTokens: null };
+        const role = { source: 'provider' as const, calls: [call], durationMs: null, startedMs: null, endedMs: null, clock: null };
+        expect(roleUsage(repo.root, review(), session, role, { ordinal: 0, observedModel: null, captureMs: 1 })).toBe(true);
     expect(outcome()).toEqual(before);
     const account = accountUsage(events());
     expect(account.cost).toMatchObject({ total: null, currency: null });

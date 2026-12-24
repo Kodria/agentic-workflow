@@ -18,7 +18,8 @@ function observed(record: DispatchRecord, parentThreadId: string, found: Extract
         identity: childIdentity('codex', parentThreadId, found.childThreadId),
         physical: found.turnId === null ? null : `turn:${sha256(`${found.childThreadId}\0${found.turnId}`)}`,
         source: 'codex-thread-read' as const, returned, fingerprint: found.text === null ? null : messageDigest(found.text),
-        conflict: false, interrupted: found.status === 'interrupted',
+        conflict: false, interrupted: found.status === 'interrupted', context: found.context,
+        usage: { source: 'provider' as const, calls: null, durationMs: found.durationMs, startedMs: null, endedMs: null, clock: null },
     };
 }
 

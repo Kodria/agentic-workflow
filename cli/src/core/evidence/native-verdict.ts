@@ -6,7 +6,7 @@
 // El mensaje del revisor es entrada no confiable. Nada de él se devuelve salvo
 // campos validados y cerrados; los motivos de rechazo son enums, nunca su texto.
 import { parseJsonNoDuplicate } from '../plan/json';
-import { sha256 } from '../audit/schema';
+import { isSourceId, sha256 } from '../audit/schema';
 
 export const VERDICT_PREFIX = 'AWM-VERDICT/';
 export const VERDICT_TAG = 'AWM-VERDICT/1';
@@ -34,9 +34,17 @@ export interface ReturnSummary {
     verdict: Verdict | null;
     reason: InvalidReason | null;
     issue: BodyIssue;
+    /** La fuente que pide un `NEEDS_CONTEXT`, solo si es un ID de fuente. */
+    missingSource: string | null;
 }
 
 export const dispatchHeader = (dispatchId: string): string => `${DISPATCH_TAG} ${dispatchId}`;
+
+/** Lo entregado en un encargo: su tamaño y las fuentes que nombra, nunca sus palabras. */
+export function observedContext(prompt: string): { bytes: number; sourceIds: string[] } {
+    const sourceIds = [...new Set(prompt.split(/[^A-Za-z0-9-]+/).filter(isSourceId))].slice(0, 64);
+    return { bytes: Buffer.byteLength(prompt, 'utf8'), sourceIds };
+}
 
 /** El ID del encargo si la PRIMERA línea es exactamente `AWM-DISPATCH/1 <uuid v4>`. */
 export function dispatchIdOf(text: unknown): string | null {
@@ -133,7 +141,8 @@ export function assessReturn(message: unknown): ReturnSummary {
     if (claim.needsContext) issue = 'needs-context';
     else if (verdict && verdict.result !== 'interrupted'
         && (claim.broken || (claim.approves !== null && claim.approves !== (verdict.result === 'clean')))) issue = 'contradiction';
-    return { kind: parsed.kind, verdict, reason: parsed.kind === 'invalid' ? parsed.reason : null, issue };
+    const requested = issue === 'needs-context' ? /^[ \t]*missing-source:[ \t]*(\S+)[ \t]*$/m.exec(parsed.body)?.[1] : undefined;
+    return { kind: parsed.kind, verdict, reason: parsed.kind === 'invalid' ? parsed.reason : null, issue, missingSource: isSourceId(requested) ? requested : null };
 }
 
 export const sameVerdict = (left: Verdict | null, right: Verdict | null): boolean =>
