@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { sameExistingPath } from '../paths';
 import path from 'path';
 import crypto from 'crypto';
 import { isAgentTarget, providerFor, type AgentTarget } from '../../providers';
@@ -231,7 +232,7 @@ function declaredLimitPolicy(input: AdmissionInput, sensors: RunOutput | undefin
         const commit = found === null ? null : headSha(found);
         if (found === null || commit === null || !sensors.projectRoot) return undefined;
         const root = fs.realpathSync.native(found);
-        if (fs.realpathSync.native(sensors.projectRoot) !== root || !underProtocol(root, input.planPath)) return undefined;
+        if (!sameExistingPath(sensors.projectRoot, root) || !underProtocol(root, input.planPath)) return undefined;
         const limit = declaredLimit(root, commit);
         return limit !== null && limit !== 'unversioned' && limit.mode === sensors.mode ? 'declared-limited' : undefined;
     } catch { return undefined; }

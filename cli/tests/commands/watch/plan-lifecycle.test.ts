@@ -98,6 +98,28 @@ describe('compact lifecycle proof and unused bootstrap archival', () => {
         } finally { fs.rmSync(fresh, { recursive: true, force: true }); }
     });
 
+    // S9: the seal's own marker keeps the execution identity; it must not read as an altered binding.
+    test.each([['sealed', 'continue'], ['active', 'custody']])('a phase marker on the admitted plan of a %s cycle gives %s', async (phase, expected) => {
+        const generation = beginGeneration(repo, 'main');
+        const supervisor = new Supervisor(repo, 'main', { ...DEFAULT_SUPERVISOR_CONFIG, tickMs: 10 }, () => {}, undefined,
+            async () => ({ state: 'admitted', planState: 'valid', executionMode: 'desatendido', journal: 'current', currentness: 'current', sensors: 'pass', diagnostics: [] }));
+        expect(await supervisor.tick()).toBe('continue');
+        const launched = readJournal(repo, 'main').state!;
+        const gen = launched.generations.find(entry => entry.token === generation.token)!;
+        gen.processRef = { pid: process.pid, processGroup: process.pid, startTime: 'fixture',
+            spawnNonce: gen.spawnNonce!, argvDigest: gen.launchArgvDigest!, psArgsDigest: 'b'.repeat(64) };
+        writeJournal(repo, 'main', launched);
+        const adapter = adapterModule.adapterFor('codex');
+        jest.spyOn(adapterModule, 'adapterFor').mockReturnValue({ ...adapter,
+            activity: () => ({ cpuTime: '0', groupSize: 1, descendants: '0:none' }), safeToReplace: () => 'indeterminate' });
+        fs.appendFileSync(path.join(repo, 'docs/plan.md'), '<!-- awm-qa-complete: 2026-12-24 -->\n');
+        const run = '11111111-1111-4111-8111-111111111111';
+        fs.mkdirSync(path.join(repo, '.awm', 'evidence', 'cycles', run), { recursive: true });
+        fs.writeFileSync(path.join(repo, '.awm', 'evidence', 'cycles', run, 'state.json'), JSON.stringify({ schema: 'awm-phase-state/v1', runId: run, state: phase }));
+
+        expect(await supervisor.tick()).toBe(expected);
+    });
+
     test('CLI reconciles proved progress while IN_PROGRESS without fabricating completion', () => {
         fs.writeFileSync(path.join(repo, 'docs/plan.md'), fs.readFileSync(path.join(repo, 'docs/plan.md'), 'utf8')
             .replace('- [ ] Reviewed task.', '- [x] Reviewed task.')

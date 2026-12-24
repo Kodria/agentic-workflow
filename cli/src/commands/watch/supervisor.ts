@@ -4,6 +4,8 @@
 import { readJournal, writeJournal, appendEvent } from '../../core/journal/store';
 import { computeFingerprint, reconcileUnattendedRecovery } from '../../core/journal/fingerprint';
 import { validatePlanFile } from '../../core/plan/validate';
+import type { PlanValidationReport } from '../../core/plan/types';
+import { readPhaseState } from '../../core/evidence/phase-state';
 import { type AdmissionReport } from '../../core/admission';
 import { admitRegistryPlan } from '../../core/admission/registry-contracts';
 import { readPreferences } from '../../utils/config';
@@ -334,6 +336,18 @@ export class Supervisor {
         }
     }
 
+    /**
+     * The plan is still the admitted one. Under a seal its phase markers may differ from the admitted
+     * bytes: the execution identity is what binds, and the admission digest is never replaced.
+     */
+    private sameAdmittedPlan(plan: PlanValidationReport, binding: NonNullable<JournalState['planBinding']>): boolean {
+        if (plan.state !== 'valid' || plan.schema !== binding.schema) return false;
+        if (binding.executionDigest !== undefined && plan.executionDigest !== binding.executionDigest) return false;
+        if (plan.planDigest === binding.digest) return true;
+        const phase = readPhaseState(this.repoRoot);
+        return binding.executionDigest !== undefined && phase.frozen && ['sealing', 'sealed', 'closed'].includes(phase.state);
+    }
+
     async tick(): Promise<TickOutcome> {
         let before0 = readJournal(this.repoRoot, this.branch);
         if (before0.corrupt || before0.state === null) throw new Error('journal corrupto: el supervisor no opera sobre corrupcion (R1.6)');
@@ -372,8 +386,7 @@ export class Supervisor {
         const generationAdmitted = launched?.controllerJobId !== undefined && launched.launchArgvDigest !== undefined && ownedLaunch;
         if (generationAdmitted) {
             const plan = validatePlanFile(binding.path, this.repoRoot);
-            if (plan.state !== 'valid' || plan.planDigest !== binding.digest || plan.schema !== binding.schema
-                || (binding.executionDigest !== undefined && plan.executionDigest !== binding.executionDigest)) {
+            if (!this.sameAdmittedPlan(plan, binding)) {
                 enterCustody(this.repoRoot, this.branch, 'binding del plan alterado durante generacion admitida');
                 return 'custody';
             }
@@ -482,7 +495,7 @@ export class Supervisor {
                 catch { return true; }
             });
             const boundPlan = validatePlanFile(before0.state.planBinding.path, this.repoRoot);
-            const planChanged = boundPlan.state !== 'valid' || boundPlan.planDigest !== before0.state.planBinding.digest || boundPlan.schema !== before0.state.planBinding.schema;
+            const planChanged = !this.sameAdmittedPlan(boundPlan, before0.state.planBinding);
             const passed = (id: string | undefined): boolean => {
                 if (!id) return false;
                 const job = before0.state!.jobs[id];

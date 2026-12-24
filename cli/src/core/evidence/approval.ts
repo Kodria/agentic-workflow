@@ -4,6 +4,7 @@
 // sensor ni una prueba. La fase pasa por `sealing`, publica la aprobación y queda `sealed`; solo
 // entonces se marca el plan. Una interrupción se retoma desde la aprobación publicada, no desde el
 // comentario del plan.
+import { sameExistingPath } from '../paths';
 import fs from 'fs';
 import path from 'path';
 import { appendRunEvents } from '../audit/binding';
@@ -146,7 +147,7 @@ export type DeclaredLimit = { mode: 'native-gate' | 'opt-out'; reason: string; m
  */
 export function declaredLimit(root: string, commit: string): DeclaredLimit | 'unversioned' | null {
     const project = resolveSensorProject(root);
-    if (project.state !== 'configured' || fs.realpathSync.native(project.projectRoot) !== root) return null;
+    if (project.state !== 'configured' || !sameExistingPath(project.projectRoot, root)) return null;
     const manifest = project.manifest;
     if (manifest.kind !== 'v3' || (manifest.pack.mode !== 'native-gate' && manifest.pack.mode !== 'opt-out')) return null;
     const versioned = contentAt(root, commit, '.awm/sensors.json');
@@ -158,7 +159,7 @@ export function declaredLimit(root: string, commit: string): DeclaredLimit | 'un
 function sensorsFor(root: string, runId: string, commit: string): { sensors: SealedSensors | null; reasons: string[] } {
     const refused = (reason: string) => ({ sensors: null, reasons: [reason] });
     const project = resolveSensorProject(root);
-    if (project.state !== 'configured' || fs.realpathSync.native(project.projectRoot) !== root) return refused('sensors-mode-invalid');
+    if (project.state !== 'configured' || !sameExistingPath(project.projectRoot, root)) return refused('sensors-mode-invalid');
     const limit = declaredLimit(root, commit);
     if (limit === 'unversioned') return refused('sensors-manifest-unversioned');
     if (limit !== null) return { sensors: { level: 'limited', overall: 'not_certified', receiptDigest: null, ...limit }, reasons: [] };
@@ -228,6 +229,15 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
 // ---------------------------------------------------------------------------
 // Marcador y registro
 
+/**
+ * La marca como única línea nueva, sin separadores: así la identidad de ejecución del plan, que
+ * ignora esa línea, es la misma que antes de marcar.
+ */
+export function appendMarker(current: string, phase: 'qa' | 'docs', date: string): string {
+    const marker = `<!-- awm-${phase}-complete: ${date} -->`;
+    return current.endsWith('\n') ? `${current}${marker}\n` : `${current}\n${marker}`;
+}
+
 /** Añade el marcador de QA al plan sellado, una sola vez y solo sobre el contenido que se selló. */
 function markPlan(root: string, approval: Approval): string | null {
     const plan = approval.plan;
@@ -237,7 +247,7 @@ function markPlan(root: string, approval: Approval): string | null {
     const current = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
     if (markersIn(current).qa) return null;
     if (current !== contentAt(root, approval.commit, plan.ref)) return 'the bound plan changed after the seal: the QA marker was not written';
-    const marked = `${current}${current.endsWith('\n') ? '' : '\n'}\n<!-- awm-qa-complete: ${approval.sealedAt.slice(0, 10)} -->\n`;
+    const marked = appendMarker(current, 'qa', approval.sealedAt.slice(0, 10));
     if (!markersIn(marked).qa) return 'the plan ends inside a code fence: the QA marker was not written';
     replaceFile(file, marked, 0o644);
     return null;
@@ -334,7 +344,7 @@ export function reopenCycle(cwd: string, runId: string): { state: 'active'; mark
         if (plan !== undefined && isRegularFileInside(root, plan) && !markersIn(contentAt(root, base, plan) ?? '').qa) {
             const file = path.join(root, ...plan.split('/'));
             const text = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
-            const kept = text.split('\n').filter((line) => !QA_MARKER.test(line)).join('\n').replace(/\n+$/, '\n');
+            const kept = text.split('\n').filter((line) => !QA_MARKER.test(line)).join('\n');
             if (markersIn(text).qa) { replaceFile(file, kept, 0o644); markerRemoved = true; }
         }
         writePhase(root, runId, 'active');

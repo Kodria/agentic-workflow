@@ -7,6 +7,7 @@ import path from 'path';
 import { checkoutAt } from '../audit/custody';
 import { readBounded, replaceFile, toLf } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
+import { appendMarker } from './approval';
 import { readApproval } from './approval-record';
 import { verifyDelivery } from './delivery';
 import { markerPhases, markersIn } from './plan-markers';
@@ -50,7 +51,7 @@ export function finishPhase(cwd: string, runId: string, phase: 'docs', now: () =
     const current = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
     if (!markersIn(current).qa) return { status: 'rejected', reasons: ['qa-marker-missing'] };
     if (markerPhases(current).includes(phase)) return { status: 'applied', path: ref };
-    const marked = `${current}${current.endsWith('\n') ? '' : '\n'}<!-- awm-${phase}-complete: ${now().toISOString().slice(0, 10)} -->\n`;
+    const marked = appendMarker(current, phase, now().toISOString().slice(0, 10));
     if (!markerPhases(marked).includes(phase)) return { status: 'rejected', reasons: ['plan-unwritable'] };
     replaceFile(file, marked, 0o644);
     return { status: 'applied', path: ref };

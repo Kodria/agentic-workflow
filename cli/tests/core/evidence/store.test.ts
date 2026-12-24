@@ -8,6 +8,7 @@ import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/cor
 import { childIdentity } from '../../../src/core/evidence/dispatch-record';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
 import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
+import { executionPlanDigest } from '../../../src/core/plan/identity';
 import { readPhaseState } from '../../../src/core/evidence/phase-state';
 import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
 import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
@@ -613,6 +614,8 @@ describe('native seal', () => {
     expect(outcome.warnings.join(' ')).toMatch(/not certified/);
     expect(phaseIs()).toEqual({ frozen: true, state: 'sealed' });
     expect(read(PLAN_FILE).match(/awm-qa-complete/g)).toHaveLength(1);
+    // The marker keeps the execution identity the admission bound.
+    expect(executionPlanDigest(read(PLAN_FILE))).toBe(outcome.approval.plan!.executionDigest);
     const events = auditLines(repo.root, repo.runId);
     expect(events.filter((event) => event.type === 'plan.bound')).toHaveLength(1);
     expect(events.find((event) => event.type === 'qa.approved')).toMatchObject({ data: { identity: commitBefore, result: 'limited' } });

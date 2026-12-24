@@ -36,7 +36,6 @@ const invalid = (why: string): Error => new Error(`invalid workflow policy: ${wh
 /** Una ruta relativa exacta, igual de interpretable en las tres plataformas: sin patrones ni rodeos. */
 export function isExactPath(value: unknown): value is string {
     if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PATH) return false;
-    // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001f\u007f\\:*?[\]{}<>|"!]/.test(value)) return false;
     return value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..' && !/[. ]$/.test(segment));
 }
