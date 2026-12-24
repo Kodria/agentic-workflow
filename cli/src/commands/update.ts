@@ -31,6 +31,7 @@ import { BundleDiagnosticReporter, createBundleDiagnosticReporter } from '../cor
 import { applyInstallPlan as realApplyInstallPlan, InstallSummary } from '../core/install-transaction';
 import { InstallPlan } from '../core/install-planner';
 import { resyncInstalledHooks, ResyncResult } from '../commands/hooks/resync';
+import { migrateSensorHook } from './sensors/install';
 import { migrateCursorMdcSkills } from '../core/init/migrate-cursor-mdc';
 // `core/update-check.ts` imports `@clack/prompts` (ESM-only) at its top level
 // for its interactive confirm() prompt — required lazily below, inside the
@@ -54,6 +55,7 @@ export type RunUpdateDeps = {
     applyInstallPlan: (plan: InstallPlan) => InstallSummary;
     resyncInstalledHooks: (registryRoot: string, targets: AgentTarget[]) => ResyncResult[];
     offerSelfUpdate: (mode?: SelfUpdateMode) => Promise<void>;
+    migrateSensorHook: () => { status: 'migrated' | 'not-needed' };
 };
 
 const defaultDeps: RunUpdateDeps = {
@@ -63,6 +65,7 @@ const defaultDeps: RunUpdateDeps = {
     planReconciliation,
     applyInstallPlan: realApplyInstallPlan,
     resyncInstalledHooks,
+    migrateSensorHook,
     offerSelfUpdate: async (mode?: SelfUpdateMode) => {
         const { offerSelfUpdate: real } = require('../core/update-check');
         await real({ mode });
@@ -241,6 +244,16 @@ export async function runUpdateCore(
             }
         } catch (e) {
             console.error(pc.red(`Hook resync failed: ${(e as Error).message}`));
+            return { code: 1, selectedAgents, registries };
+        }
+    }
+
+    // Solo actualiza la entrada de sensores que AWM ya había instalado; no instala ninguna.
+    if (selectedAgents.includes('claude-code')) {
+        try {
+            if (d.migrateSensorHook().status === 'migrated') console.log(pc.green('  ✓ Updated the sensor hook to `awm sensors hook-fast`'));
+        } catch (e) {
+            console.error(pc.red(`Sensor hook update failed: ${(e as Error).message}`));
             return { code: 1, selectedAgents, registries };
         }
     }

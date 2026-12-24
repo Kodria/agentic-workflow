@@ -7,7 +7,9 @@ import { getSettingsMergeHookConfig } from '../../providers';
 
 const POST_TOOL_USE_EVENT = 'PostToolUse';
 const POST_TOOL_USE_MATCHER = 'Write|Edit|MultiEdit';
-const AWM_SENSOR_CMD = 'awm sensors run --fast';
+const AWM_SENSOR_CMD = 'awm sensors hook-fast';
+/** What AWM installed before; still recognised so it can be migrated and removed. */
+const LEGACY_SENSOR_CMD = 'awm sensors run --fast';
 
 type HookEntry = { type: 'command'; command: string; };
 type HookMatcher = { matcher: string; hooks: HookEntry[]; };
@@ -33,9 +35,38 @@ function readSettings(p: string): any {
     return readStrictJson(p);
 }
 
-function isAwmEntry(e: HookMatcher): boolean {
-    return e.matcher === POST_TOOL_USE_MATCHER &&
-        (e.hooks ?? []).some(h => h.command === AWM_SENSOR_CMD);
+const isManagedCommand = (command: unknown): boolean => command === AWM_SENSOR_CMD || command === LEGACY_SENSOR_CMD;
+
+/** The matcher entry AWM writes its command into; foreign hooks may share it. */
+function isAwmMatcher(entry: HookMatcher): boolean {
+    return entry?.matcher === POST_TOOL_USE_MATCHER && Array.isArray(entry.hooks);
+}
+
+const holds = (entries: HookMatcher[], command: string): boolean =>
+    entries.some(entry => isAwmMatcher(entry) && entry.hooks.some(hook => hook?.command === command));
+
+/** The historical command becomes the current one (or goes, if that one is already there). Nothing else changes. */
+function migrated(entries: HookMatcher[]): HookMatcher[] | null {
+    if (!holds(entries, LEGACY_SENSOR_CMD)) return null;
+    let present = holds(entries, AWM_SENSOR_CMD);
+    return entries.flatMap(entry => {
+        if (!isAwmMatcher(entry)) return [entry];
+        const hooks = entry.hooks.flatMap(hook => {
+            if (hook?.command !== LEGACY_SENSOR_CMD) return [hook];
+            if (present) return [];
+            present = true;
+            return [{ ...hook, command: AWM_SENSOR_CMD }];
+        });
+        return hooks.length === 0 ? [] : [{ ...entry, hooks }];
+    });
+}
+
+function writeEntries(settingsPath: string, settings: any, entries: HookMatcher[]): void {
+    const updated = { ...settings, hooks: { ...(settings.hooks ?? {}), [POST_TOOL_USE_EVENT]: entries } };
+    if (entries.length === 0) delete updated.hooks[POST_TOOL_USE_EVENT];
+    if (Object.keys(updated.hooks).length === 0) delete updated.hooks;
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    writeFileAtomic(settingsPath, `${JSON.stringify(updated, null, 2)}\n`);
 }
 
 function backupSettings(settingsPath: string): string | undefined {
@@ -48,41 +79,42 @@ function backupSettings(settingsPath: string): string | undefined {
     return backupPath;
 }
 
-export function installSensorHook(settingsPath: string = defaultSettingsPath()): { status: 'installed' | 'already-installed'; backupPath?: string } {
+export function installSensorHook(settingsPath: string = defaultSettingsPath()): { status: 'installed' | 'migrated' | 'already-installed'; backupPath?: string } {
     const settings = readSettings(settingsPath);
     const entries: HookMatcher[] = settings?.hooks?.[POST_TOOL_USE_EVENT] ?? [];
 
-    if (entries.some(isAwmEntry)) return { status: 'already-installed' };
+    const replaced = migrated(entries);
+    if (!replaced && holds(entries, AWM_SENSOR_CMD)) return { status: 'already-installed' };
 
     const backupPath = backupSettings(settingsPath);
-    const newEntry: HookMatcher = {
+    writeEntries(settingsPath, settings, replaced ?? [...entries, {
         matcher: POST_TOOL_USE_MATCHER,
         hooks: [{ type: 'command', command: AWM_SENSOR_CMD }],
-    };
-    const updated = {
-        ...settings,
-        hooks: {
-            ...(settings.hooks ?? {}),
-            [POST_TOOL_USE_EVENT]: [...entries, newEntry],
-        },
-    };
+    }]);
+    return { status: replaced ? 'migrated' : 'installed', backupPath };
+}
 
-    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    writeFileAtomic(settingsPath, `${JSON.stringify(updated, null, 2)}\n`);
-    return { status: 'installed', backupPath };
+/** For synchronisation: brings an installed entry up to date and installs nothing where there is none. */
+export function migrateSensorHook(settingsPath: string = defaultSettingsPath()): { status: 'migrated' | 'not-needed'; backupPath?: string } {
+    if (!fs.existsSync(settingsPath)) return { status: 'not-needed' };
+    const settings = readSettings(settingsPath);
+    const replaced = migrated(settings?.hooks?.[POST_TOOL_USE_EVENT] ?? []);
+    if (!replaced) return { status: 'not-needed' };
+    const backupPath = backupSettings(settingsPath);
+    writeEntries(settingsPath, settings, replaced);
+    return { status: 'migrated', backupPath };
 }
 
 export function uninstallSensorHook(settingsPath: string = defaultSettingsPath()): { status: 'removed' | 'not-found' } {
     if (!fs.existsSync(settingsPath)) return { status: 'not-found' };
     const settings = readSettings(settingsPath);
     const entries: HookMatcher[] = settings?.hooks?.[POST_TOOL_USE_EVENT] ?? [];
-    const filtered = entries.filter(e => !isAwmEntry(e));
-    if (filtered.length === entries.length) return { status: 'not-found' };
+    if (!holds(entries, AWM_SENSOR_CMD) && !holds(entries, LEGACY_SENSOR_CMD)) return { status: 'not-found' };
 
-    const updated = { ...settings, hooks: { ...(settings.hooks ?? {}), [POST_TOOL_USE_EVENT]: filtered } };
-    if (updated.hooks[POST_TOOL_USE_EVENT].length === 0) delete updated.hooks[POST_TOOL_USE_EVENT];
-    if (Object.keys(updated.hooks).length === 0) delete updated.hooks;
-
-    writeFileAtomic(settingsPath, `${JSON.stringify(updated, null, 2)}\n`);
+    writeEntries(settingsPath, settings, entries.flatMap(entry => {
+        if (!isAwmMatcher(entry)) return [entry];
+        const hooks = entry.hooks.filter(hook => !isManagedCommand(hook?.command));
+        return hooks.length === 0 ? [] : [{ ...entry, hooks }];
+    }));
     return { status: 'removed' };
 }

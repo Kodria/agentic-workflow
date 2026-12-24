@@ -8,7 +8,7 @@ import { isRegularFileInside } from '../changes/fs-safe';
 import { commonGitDir, currentBranch, headSha, repoRoot } from '../changes/git';
 import { isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place } from './owner';
 import type { AuditCursor } from './cursor';
-import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, buildEvent, isRunId, sanitizeBranch, type AuditEvent, type AuditOrigin } from './schema';
+import { AUDIT_DIR, AuditError, buildEvent, isRunId, sanitizeBranch, type AuditEvent, type AuditOrigin } from './schema';
 import { appendToLog, directoryIdentity, readBounded, realDirectory, replaceFile, safeDirectory, syncLog, withLock, type AppendResult } from './store';
 
 export const MAX_BATCH = 64;

@@ -40,6 +40,7 @@ import {
 } from './read-only-observation';
 import { repoRoot as resolveGitRoot } from '../../core/changes/git';
 import { decideReuse } from '../../core/evidence/eligibility';
+import { readPhaseState, type FrozenState } from '../../core/evidence/phase-state';
 import { isFullSelection } from '../../core/changes/receipt';
 import { checksRequested, type CheckRequester, type RequestedCheck } from '../../core/audit/events';
 
@@ -256,8 +257,9 @@ function hasSelectedPack(manifest: SensorManifestV3ProjectSensors): boolean {
 const CHECK_RESULT = { pass: 'pass', fail: 'fail', inconclusive: 'error', skipped: 'skipped' } as const;
 
 /** What the run's record keeps about one request (CAC-02, CAC-05, OBS-03). */
-function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<string>): RequestedCheck[] {
+function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<string>, frozen: FrozenState | null): RequestedCheck[] {
     const scope = opts.slice ? 'slice' : opts.changed ? 'changed' : isFullSelection(opts) ? 'full' : 'unknown';
+    if (frozen !== null) return [{ name: 'sensor-gate', result: 'skipped', reason: 'deferred', detail: 'frozen', process: false, scope }];
     if (output.sensors.length === 0) {
         const declared = output.mode === 'native-gate' || output.mode === 'opt-out';
         return [{ name: 'sensor-gate', result: declared ? 'skipped' : 'error', reason: 'deferred', process: false, scope }];
@@ -275,21 +277,35 @@ function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<strin
     }));
 }
 
+/**
+ * The fast path is what runs after an edit, so it alone asks whether the cycle is frozen. An explicit
+ * full or slow run stays the caller's own request.
+ */
+function frozenFor(opts: RunOptions, cwd: string): FrozenState | null {
+    const afterEdit = opts.requestedBy === 'hook' || (opts.fast === true && !opts.slow && !opts.all);
+    // A directory that does not exist is diagnosed by the run itself.
+    if (!afterEdit || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
+    const phase = readPhaseState(cwd);
+    return phase.frozen ? phase.state : null;
+}
+
+/** An explicit omission: never a pass. */
+function frozenOutput(state: FrozenState): RunOutput {
+    return { sensors: [], overall: 'skipped', reason: `quality-cycle-${state}` };
+}
+
 /** Every request executes and leaves its cause; recording never changes the outcome. */
 export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
     validateRunOptions(opts);
+    const cwd = opts.cwd ?? process.cwd();
     const started = new Set<string>();
-    const output = await selectAndRun(opts, started);
+    const frozen = frozenFor(opts, cwd);
+    const output = frozen === null ? await selectAndRun(opts, started) : frozenOutput(frozen);
     // Written after any read-only observation window, and held outside the worktree.
-    checksRequested(opts.cwd ?? process.cwd(), opts.requestedBy ?? 'sensors-run', requestedChecks(output, opts, started));
+    checksRequested(cwd, opts.requestedBy ?? 'sensors-run', requestedChecks(output, opts, started, frozen));
     return output;
 }
 
-/**
- * One orchestration path for both manifest contracts. Preparation selects the
- * authorized command; execution, baseline handling, and verdict reduction are
- * deliberately format-agnostic.
- */
 async function selectAndRun(opts: RunOptions, started: Set<string>): Promise<RunOutput> {
     let project: ReturnType<typeof resolveSensorProject>;
     try { project = resolveSensorProject(opts.cwd ?? process.cwd()); }

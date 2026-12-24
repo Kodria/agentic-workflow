@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { spawnSync } from 'child_process';
+import { makeRepo, type TestRepo } from '../../core/changes/helpers';
 
 describe('sensor hook install/uninstall', () => {
     let tmpDir: string;
@@ -22,7 +24,7 @@ describe('sensor hook install/uninstall', () => {
         const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
         expect(settings.hooks.PostToolUse).toHaveLength(1);
         expect(settings.hooks.PostToolUse[0].matcher).toBe('Write|Edit|MultiEdit');
-        expect(settings.hooks.PostToolUse[0].hooks[0].command).toBe('awm sensors run --fast');
+        expect(settings.hooks.PostToolUse[0].hooks[0].command).toBe('awm sensors hook-fast');
     });
 
     it('merges with existing hooks — SessionStart entries preserved', () => {
@@ -59,5 +61,130 @@ describe('sensor hook install/uninstall', () => {
         expect(result.status).toBe('removed');
         const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
         expect(settings.hooks?.PostToolUse ?? []).toHaveLength(0);
+    });
+
+    const foreign = { type: 'command', command: 'prettier --write .' };
+    const settingsWith = (hooks: unknown[]) => fs.writeFileSync(settingsPath, JSON.stringify({
+        hooks: { PostToolUse: [{ matcher: 'Write|Edit|MultiEdit', hooks }, { matcher: 'Bash', hooks: [foreign] }] },
+    }));
+    const postToolUse = () => JSON.parse(fs.readFileSync(settingsPath, 'utf-8')).hooks.PostToolUse;
+    const legacy = { type: 'command', command: 'awm sensors run --fast', timeout: 90 };
+
+    it('migrates only the managed command, keeping foreign hooks and its other settings', () => {
+        settingsWith([foreign, legacy]);
+        const { installSensorHook } = load();
+
+        expect(installSensorHook(settingsPath).status).toBe('migrated');
+        expect(postToolUse()).toEqual([
+            { matcher: 'Write|Edit|MultiEdit', hooks: [foreign, { ...legacy, command: 'awm sensors hook-fast' }] },
+            { matcher: 'Bash', hooks: [foreign] },
+        ]);
+        expect(installSensorHook(settingsPath).status).toBe('already-installed');
+    });
+
+    it('never leaves the managed command twice', () => {
+        settingsWith([legacy, { type: 'command', command: 'awm sensors hook-fast' }]);
+
+        expect(load().installSensorHook(settingsPath).status).toBe('migrated');
+        expect(postToolUse()[0].hooks).toEqual([{ type: 'command', command: 'awm sensors hook-fast' }]);
+    });
+
+    it('synchronising migrates an installed entry and installs nothing where there is none', () => {
+        const { migrateSensorHook } = load();
+        expect(migrateSensorHook(settingsPath).status).toBe('not-needed');
+        expect(fs.existsSync(settingsPath)).toBe(false);
+
+        settingsWith([foreign]);
+        const untouched = fs.readFileSync(settingsPath, 'utf-8');
+        expect(migrateSensorHook(settingsPath).status).toBe('not-needed');
+        expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(untouched);
+
+        settingsWith([legacy]);
+        expect(migrateSensorHook(settingsPath).status).toBe('migrated');
+        expect(postToolUse()[0].hooks[0].command).toBe('awm sensors hook-fast');
+    });
+
+    it.each([['awm sensors run --fast'], ['awm sensors hook-fast']])('uninstall removes %s and keeps the foreign hooks beside it', (command) => {
+        settingsWith([foreign, { type: 'command', command }]);
+
+        expect(load().uninstallSensorHook(settingsPath).status).toBe('removed');
+        expect(postToolUse()).toEqual([{ matcher: 'Write|Edit|MultiEdit', hooks: [foreign] }, { matcher: 'Bash', hooks: [foreign] }]);
+    });
+});
+
+// The real managed entry, launched as the host launches it, around the QA seal (B7).
+describe('the installed PostToolUse command around the QA seal', () => {
+    const CLI = path.resolve(__dirname, '../../../dist/src/index.js');
+    const RUN = '11111111-1111-4111-8111-111111111111';
+    let repo: TestRepo;
+    let counter: string;
+    let command: string;
+
+    beforeEach(() => {
+        repo = makeRepo();
+        counter = path.join(repo.home, 'sensor-spawns');
+        fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({
+            schemaVersion: 3, mode: 'project-sensors', pack: null, sensors: {
+                unit: {
+                    source: 'project', enabled: true, fast: true, formatter: 'exit-code',
+                    command: { executable: 'node', resolution: 'path', args: ['-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'x')`] },
+                },
+            },
+        }));
+        fs.mkdirSync(path.join(repo.root, 'src', 'deep'), { recursive: true });
+        const settings = path.join(repo.home, 'settings.json');
+        require('../../../src/commands/sensors/install').installSensorHook(settings);
+        command = JSON.parse(fs.readFileSync(settings, 'utf-8')).hooks.PostToolUse[0].hooks[0].command;
+    });
+    afterEach(() => { repo.cleanup(); });
+
+    const invoke = (line: string, cwd = repo.root) => {
+        const [bin, ...args] = line.split(' ');
+        expect(bin).toBe('awm');
+        const env: NodeJS.ProcessEnv = { ...process.env, USERPROFILE: repo.home };
+        delete env.AWM_RUN_ID;
+        const before = spawned();
+        const result = spawnSync(process.execPath, [CLI, ...args], { cwd, env, encoding: 'utf8' });
+        return { spawns: spawned() - before, code: result.status, output: JSON.parse(result.stdout) };
+    };
+    const spawned = () => (fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').length : 0);
+    const state = (content: string) => {
+        const directory = path.join(repo.root, '.awm', 'evidence', 'cycles', RUN);
+        fs.mkdirSync(directory, { recursive: true });
+        fs.writeFileSync(path.join(directory, 'state.json'), content);
+    };
+    const phase = (name: string) => state(JSON.stringify({ schema: 'awm-phase-state/v1', runId: RUN, state: name }));
+
+    it('launches the sensor once before QA and never once sealed or in recovery, from any directory and without a run id', () => {
+        const deep = path.join(repo.root, 'src', 'deep');
+        const active = invoke(command);
+        phase('sealed');
+        const sealed = invoke(command);
+        const sealedDeep = invoke(command, deep);
+        state('{ broken');
+        const recovery = invoke(command, deep);
+
+        expect({ active: active.spawns, sealed: sealed.spawns + sealedDeep.spawns, recovery: recovery.spawns }).toEqual({ active: 1, sealed: 0, recovery: 0 });
+        expect(active.output.overall).toBe('pass');
+        for (const [omitted, reason] of [[sealed, 'quality-cycle-sealed'], [sealedDeep, 'quality-cycle-sealed'], [recovery, 'quality-cycle-recovery']] as const) {
+            expect(omitted.output).toMatchObject({ sensors: [], overall: 'skipped', reason });
+            expect(omitted.code).not.toBe(0);
+        }
+    });
+
+    it.each(['sealing', 'sealed', 'closed'])('the historical command launches nothing while the cycle is %s', (name) => {
+        phase(name);
+
+        const legacyFastWhileSealed = invoke('awm sensors run --fast', path.join(repo.root, 'src'));
+
+        expect(legacyFastWhileSealed.spawns).toBe(0);
+        expect(legacyFastWhileSealed.output.overall).toBe('skipped');
+    });
+
+    it('a full run stays an explicit request while sealed', () => {
+        phase('sealed');
+
+        expect(invoke('awm sensors run').spawns).toBe(1);
     });
 });

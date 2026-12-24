@@ -201,6 +201,15 @@ export function registerSensorsCommand(program: Command): void {
         });
 
     sensors
+        .command('hook-fast')
+        .description('run fast sensors after an edit (PostToolUse hook); omitted once the quality cycle is sealed')
+        .action(async () => {
+            const output = await runSensors({ fast: true, requestedBy: 'hook' });
+            process.stdout.write(JSON.stringify(output) + '\n');
+            process.exitCode = exitCodeForVerdict(output.overall);
+        });
+
+    sensors
         .command('install')
         .description('install PostToolUse hook in ~/.claude/settings.json')
         .action(() => {
@@ -208,7 +217,9 @@ export function registerSensorsCommand(program: Command): void {
             if (result.status === 'already-installed') {
                 log.info('PostToolUse hook already installed.');
             } else {
-                log.success('PostToolUse hook installed in ~/.claude/settings.json');
+                log.success(result.status === 'migrated'
+                    ? 'PostToolUse hook updated to `awm sensors hook-fast` in ~/.claude/settings.json'
+                    : 'PostToolUse hook installed in ~/.claude/settings.json');
                 if (result.backupPath) log.info(`  Backup: ${result.backupPath}`);
             }
         });
