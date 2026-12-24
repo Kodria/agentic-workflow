@@ -11,8 +11,9 @@ import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } 
 import { programName } from '../../helpers/program-name';
 import { runCli } from '../../helpers/native-fixture';
 import { symlinkTest } from '../../helpers/platform';
-import { acceptPolicy, parseProposal, policyAt, proposePolicy, writableBy, writeAuthorized } from '../../../src/core/evidence/write-policy';
+import { acceptPolicy, bytesDigest, parseProposal, policyAt, proposePolicy, writableBy, writeAuthorized } from '../../../src/core/evidence/write-policy';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { applyPatch } from '../../../src/core/evidence/post-qa';
 import { makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'];
@@ -481,5 +482,60 @@ describe('local markdown after the seal', () => {
         repo.snapshot('chore: widen after QA');
 
         expect(verifyDelivery(repo.root, repo.runId).reasons).toContain('technical-change');
+    });
+});
+
+// S9 (RET-03): after QA the CLI writes only the exact destinations the sealed policy grants each phase.
+describe('write boundary: apply after the seal', () => {
+    let repo: SealedRepo;
+    beforeEach(() => { repo = makeSealedRepo(); });
+    afterEach(() => { repo.cleanup(); });
+    const digest = (file: string): string => bytesDigest(fs.readFileSync(path.join(repo.root, file)));
+    const apply = (phase: 'docs' | 'retro', patch: unknown) => applyPatch(repo.root, repo.runId, phase, patch);
+    const patch = (file: string, prior: string | null) => ({ path: file, priorDigest: prior, content: 'updated\n' });
+
+    it('writes the approved guide from the content the proposal started from', () => {
+        expect(apply('docs', patch('docs/guide.md', digest('docs/guide.md')))).toEqual({ status: 'applied', path: 'docs/guide.md' });
+        expect(fs.readFileSync(path.join(repo.root, 'docs/guide.md'), 'utf8')).toBe('updated\n');
+        expect(apply('retro', patch('AGENTS.md', null))).toMatchObject({ status: 'applied' });
+    });
+
+    it.each([
+        ['a source file', 'docs' as const, 'src/app.ts'],
+        ['the bound plan', 'docs' as const, 'docs/plans/feature.md'],
+        ['the policy', 'docs' as const, 'docs/awm/workflow.json'],
+        ['a traversal', 'docs' as const, 'docs/../src/app.ts'],
+        ['a destination of the other phase', 'retro' as const, 'docs/guide.md'],
+    ])('rejects %s before writing anything', (_name, phase, file) => {
+        const before = repo.git('status', '--porcelain');
+
+        expect(() => apply(phase, patch(file, null))).toThrow(/destination/);
+        expect(repo.git('status', '--porcelain')).toBe(before);
+    });
+
+    it('rejects a stale prior content, a malformed patch and any delivery that no longer holds', () => {
+        expect(() => apply('docs', patch('docs/guide.md', null))).toThrow(/changed/);
+        expect(() => apply('docs', { path: 'docs/guide.md', content: 'x' })).toThrow(/patch/);
+        repo.put('src/app.ts', 'export const app = 2;\n');
+        expect(apply('docs', patch('docs/guide.md', digest('docs/guide.md')))).toEqual({ status: 'rejected', reasons: ['technical-change'] });
+        expect(fs.readFileSync(path.join(repo.root, 'docs/guide.md'), 'utf8')).toBe('# Guide\n');
+    });
+
+    symlinkTest('rejects a destination that became a link', () => {
+        fs.rmSync(path.join(repo.root, 'docs/guide.md'));
+        fs.symlinkSync(path.join(repo.root, 'src/app.ts'), path.join(repo.root, 'docs/guide.md'), 'file');
+
+        expect(apply('docs', patch('docs/guide.md', null)).status).toBe('rejected');
+        expect(fs.readFileSync(path.join(repo.root, 'src/app.ts'), 'utf8')).toBe('export const app = 1;\n');
+    });
+
+    it('is available from the command line', () => {
+        const file = path.join(repo.home, 'patch.json');
+        fs.writeFileSync(file, JSON.stringify(patch('docs/guide.md', digest('docs/guide.md'))));
+
+        const applied = runCli(['cycle', 'apply', '--run', repo.runId, '--phase', 'docs', '--file', file], repo.root);
+
+        expect({ status: applied.status, output: JSON.parse(applied.stdout) }).toEqual({ status: 0, output: { status: 'applied', path: 'docs/guide.md' } });
+        expect(runCli(['cycle', 'apply', '--run', repo.runId, '--phase', 'close', '--file', file], repo.root).status).not.toBe(0);
     });
 });

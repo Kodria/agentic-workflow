@@ -1,14 +1,16 @@
 // cli/src/commands/cycle/quality.ts
 //
 // Los verbos de la frontera técnica (diseño §6): `policy propose|accept` define dónde puede escribirse
-// después de QA; `seal` sella con lo que ya existe, sin ejecutar nada; `reopen` vuelve a ejecución.
+// después de QA; `seal` sella con lo que ya existe, sin ejecutar nada; `reopen` vuelve a ejecución;
+// `apply` y `finish` son las únicas escrituras que el CLI hace por las fases posteriores a QA.
 import fs from 'fs';
 import { TextDecoder } from 'util';
 import { Command } from 'commander';
 import { AuditError, isRunId } from '../../core/audit/schema';
 import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/approval';
 import { readPhaseState } from '../../core/evidence/phase-state';
-import { MAX_POLICY_BYTES, acceptPolicy, proposePolicy } from '../../core/evidence/write-policy';
+import { applyPatch, finishPhase, type PostQaOutcome } from '../../core/evidence/post-qa';
+import { MAX_POLICY_BYTES, MAX_WRITE_BYTES, acceptPolicy, proposePolicy } from '../../core/evidence/write-policy';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 
 export interface VerbTools {
@@ -93,6 +95,46 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
             }
             for (const warning of outcome.warnings) process.stderr.write(`awm cycle seal: warning: ${warning}\n`);
             emit(sealReport(outcome));
+        }));
+
+    const outcome = (result: PostQaOutcome): void => {
+        emit(result);
+        if (result.status === 'rejected') process.exitCode = 1;
+    };
+    const writeFailure = (action: () => void): void => {
+        try {
+            action();
+        } catch (error) {
+            // Estos motivos no repiten rutas ni contenido.
+            const message = (error as Error).message;
+            if (/destination|^invalid patch|bounded text/.test(message)) throw new AuditError('invalid-event', message);
+            throw error;
+        }
+    };
+
+    cycle
+        .command('apply')
+        .description('after the seal, replace one destination the approved policy grants to the phase')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--phase <phase>', 'docs or retro')
+        .requiredOption('--file <path>', 'JSON {path, priorDigest, content}')
+        .action((options: { run?: string; phase?: string; file?: string }) => guarded('apply', () => {
+            const id = run(options.run);
+            const phase = required(options.phase, '--phase');
+            if (phase !== 'docs' && phase !== 'retro') throw new AuditError('invalid-event', '--phase must be docs or retro');
+            const patch = readDocument(required(options.file, '--file'), 2 * MAX_WRITE_BYTES);
+            writeFailure(() => outcome(applyPatch(process.cwd(), id, phase, patch)));
+        }));
+
+    cycle
+        .command('finish')
+        .description('after the seal, insert the completion marker of the phase into the bound plan')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--phase <phase>', 'docs')
+        .action((options: { run?: string; phase?: string }) => guarded('finish', () => {
+            const id = run(options.run);
+            if (required(options.phase, '--phase') !== 'docs') throw new AuditError('invalid-event', '--phase must be docs');
+            outcome(finishPhase(process.cwd(), id, 'docs'));
         }));
 
     cycle

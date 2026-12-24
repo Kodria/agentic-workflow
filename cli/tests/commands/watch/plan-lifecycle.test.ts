@@ -4,6 +4,10 @@ import { spawnSync } from 'child_process';
 import { initWatch, rebindWatchPlan } from '../../../src/commands/watch/init';
 import { runnerTick } from '../../../src/commands/watch/runner';
 import type { Job } from '../../../src/core/journal/types';
+import { reopenCycle } from '../../../src/core/evidence/approval';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { finishPhase } from '../../../src/core/evidence/post-qa';
+import { makeSealedRepo, runCli, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
 import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import { journalDir, requestsDir, statePath, supervisorLockPath } from '../../../src/core/journal/paths';
 import { validatePlanFile } from '../../../src/core/plan/validate';
@@ -307,5 +311,41 @@ describe('the runner after the QA seal', () => {
         phase('active');
 
         expect(tick()).toEqual({ launched: ['fresh', 'stuck'], omitted: undefined });
+    });
+});
+
+// S9 (RET-04): the only edit of the bound plan after QA is the exact phase marker the CLI inserts.
+describe('marker authority', () => {
+    let repo: SealedRepo;
+    beforeEach(() => { repo = makeSealedRepo(); });
+    afterEach(() => { repo.cleanup(); });
+    const read = () => fs.readFileSync(path.join(repo.root, SEALED_PLAN), 'utf8');
+
+    test('finish inserts the docs marker once and leaves the delivery intact', () => {
+        const sealed = read();
+
+        const first = finishPhase(repo.root, repo.runId, 'docs', () => new Date('2026-12-24T10:00:00.000Z'));
+        const second = finishPhase(repo.root, repo.runId, 'docs');
+
+        expect(first).toEqual({ status: 'applied', path: SEALED_PLAN });
+        expect(second).toEqual({ status: 'applied', path: SEALED_PLAN });
+        expect(read()).toBe(`${sealed}<!-- awm-docs-complete: 2026-12-24 -->\n`);
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
+    });
+
+    test('a plan edited by hand receives no marker', () => {
+        fs.appendFileSync(path.join(repo.root, SEALED_PLAN), '- [ ] sneaked in\n');
+        const edited = read();
+
+        expect(finishPhase(repo.root, repo.runId, 'docs')).toEqual({ status: 'rejected', reasons: ['plan-changed'] });
+        expect(read()).toBe(edited);
+    });
+
+    test('a marker is not written while nothing is sealed, and the command names the phase', () => {
+        reopenCycle(repo.root, repo.runId);
+
+        expect(finishPhase(repo.root, repo.runId, 'docs')).toMatchObject({ status: 'rejected', reasons: ['not-sealed'] });
+        const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'docs'], repo.root);
+        expect({ status: refused.status, output: JSON.parse(refused.stdout) }).toEqual({ status: 1, output: { status: 'rejected', reasons: ['not-sealed'] } });
     });
 });
