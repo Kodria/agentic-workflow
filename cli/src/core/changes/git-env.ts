@@ -72,3 +72,8 @@ export function execGit(cwd: string, args: string[], extras: GitSpawnExtras = {}
 export function execGitBytes(cwd: string, args: string[], extras: GitSpawnExtras = {}): Buffer {
     return execFileSync(programPath('git'), args, { ...gitSpawnOptions(cwd, extras), encoding: 'buffer' as const, stdio: ['ignore', 'pipe', extras.stderr ?? 'pipe'] });
 }
+
+/** Like execGit, but hands `input` to git on stdin: for path lists that would not fit on a command line. */
+export function execGitInput(cwd: string, args: string[], input: string, extras: GitSpawnExtras = {}): string {
+    return execFileSync(programPath('git'), args, { ...gitSpawnOptions(cwd, extras), input, stdio: ['pipe', 'pipe', extras.stderr ?? 'pipe'] });
+}

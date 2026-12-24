@@ -9,13 +9,13 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { diskState, holdsBlob, indexEntries, isRuntimeState, listed, plainGit, treeEntries, type Entry } from '../changes/disk';
+import { diskState, holdsBlob, indexEntries, isRuntimeState, listed, MAX_LISTING, plainGit, treeEntries, type Entry } from '../changes/disk';
 import { runGit, runGitBytes } from '../changes/git';
+import { execGitInput } from '../changes/git-env';
 
 export const WORKTREE_SCHEMA = 'awm-worktree/v1';
 export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_NEW_FILES = 10_000;
-const CHUNK = 200;
 
 /** `files`: `modo huella` de cada ruta rastreada presente; `untracked`: lo no rastreado que ya estaba. */
 export interface WorktreeManifest { schema: typeof WORKTREE_SCHEMA; files: Record<string, string>; untracked: string[]; }
@@ -78,15 +78,19 @@ function sealedRules(root: string, tree: Map<string, Entry>) {
         fs.writeFileSync(target, content);
     }
     const ignored = (files: readonly string[]): Set<string> => {
-        const found = new Set<string>();
-        for (let start = 0; start < files.length; start += CHUNK) {
-            const chunk = files.slice(start, start + CHUNK);
-            for (const file of chunk) if (file.endsWith('/')) fs.mkdirSync(path.join(work, ...file.split('/')), { recursive: true });
-            // Sale con error cuando nada está ignorado.
-            const out = runGit(work, ['-c', `core.excludesFile=${path.join(scratch, 'none')}`, '-c', 'core.quotePath=false', 'check-ignore', '--no-index', '--', ...chunk]);
-            for (const line of (out ?? '').split('\n').filter(Boolean)) found.add(line);
+        if (files.length === 0) return new Set();
+        for (const file of files) if (file.endsWith('/')) fs.mkdirSync(path.join(work, ...file.split('/')), { recursive: true });
+        // Las rutas van por la entrada: no caben en una línea de órdenes. `./` impide que un nombre pase por magia de Git.
+        try {
+            const out = execGitInput(work, ['-c', `core.excludesFile=${path.join(scratch, 'none')}`, 'check-ignore', '--no-index', '--stdin', '-z'],
+                files.map((file) => `./${file}\0`).join(''), { maxBuffer: MAX_LISTING });
+            return new Set(out.split('\0').filter(Boolean).map((name) => name.slice(2)));
+        } catch (error) {
+            // Sale con 1 cuando nada está ignorado; cualquier otro fallo no responde a la pregunta.
+            const { status, code } = error as { status?: number; code?: string };
+            if (status === 1) return new Set();
+            throw new Error(`git check-ignore failed (${code ?? `exit ${status}`})`);
         }
-        return found;
     };
     // Preguntado sin la barra final, solo responde que sí si la regla alcanza al directorio y no
     // únicamente a lo que hay dentro, donde una negación todavía puede salvar un archivo.

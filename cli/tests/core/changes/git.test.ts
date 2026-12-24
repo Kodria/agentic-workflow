@@ -703,6 +703,25 @@ describe('bypass delta: what already existed at the seal, and what the project i
         expect(details.map(({ reason }) => reason)).toEqual(delivery().reasons);
     });
 
+    it('hands check-ignore its paths on stdin and never reads a failure as nothing ignored', () => {
+        repo = makeSealedRepo({ files: { '.gitignore': '*.log\n' } });
+        repo.put('run.log', 'x\n');
+        // A name Git would take for pathspec magic; Windows cannot hold it.
+        if (process.platform !== 'win32') repo.put(':odd.log', 'x\n');
+        const spy = spyOnGit();
+        try {
+            expect(delivery()).toMatchObject({ canDeliver: true });
+            const asked = spy.calls.filter((args) => args.includes('check-ignore'));
+            expect(asked.length).toBeGreaterThan(0);
+            for (const args of asked) expect(args.slice(args.indexOf('check-ignore'))).toEqual(['check-ignore', '--no-index', '--stdin', '-z']);
+        } finally { spy.restore(); }
+
+        const failing = spyOnGit((args) => { if (args.includes('check-ignore')) throw Object.assign(new Error('spawn'), { code: 'E2BIG' }); });
+        try {
+            expect(delivery().reasons).toEqual(['git-unavailable']);
+        } finally { failing.restore(); }
+    });
+
     posixTest('stops at an executable bit removed after the seal', () => {
         repo = makeSealedRepo({
             files: { 'bin/run.sh': '#!/bin/sh\n' },
