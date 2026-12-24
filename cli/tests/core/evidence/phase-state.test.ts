@@ -182,6 +182,21 @@ describe('cycle freeze reader (design 6.2)', () => {
         expect(phase()).toEqual(RECOVERY);
     });
 
+    it('is recovery when git cannot list what the branch changed', () => {
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        mark(NEW, QA);
+        commitAll('docs: qa');
+        fs.writeFileSync(path.join(repo.root, '.git', 'index'), 'not an index');
+        expect(phase()).toEqual(RECOVERY);
+    });
+
+    it('finds a marked plan however many unmarked plans sort before it', () => {
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        for (let index = 0; index < 64; index++) mark(`docs/plans/a-${String(index).padStart(2, '0')}.md`, 'work');
+        mark('docs/plans/z-marked.md', QA);
+        expect(phase()).toEqual(RECOVERY);
+    });
+
     it('stays frozen on the base branch after the marker is committed while a run names the plan', () => {
         execute(NEW);
         mark(NEW, QA);

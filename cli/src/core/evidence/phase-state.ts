@@ -24,7 +24,6 @@ const CYCLES = ['.awm', 'evidence', 'cycles'];
 const PLANS = 'docs/plans';
 const MAX_STATE_BYTES = 4096;
 const MAX_PLAN_BYTES = 1024 * 1024;
-const MAX_PLANS = 64;
 const QA_MARKER = /^\s*<!--\s*awm-qa-complete(?:\s*-->\s*$|\s*:[^\r\n]*?-->\s*$)/;
 const PROTOCOL_MARKER = /^\s*<!--\s*AWM:PROTOCOL quality-evidence\/v1\s*-->\s*$/;
 
@@ -147,11 +146,17 @@ function markedAt(root: string, revision: string | null, name: string): boolean 
 /** Los planes marcados ahora y sin marca en `from`: los que se completaron desde esa revisión. */
 function markedSince(root: string, from: string | null): string[] {
     if (!fs.existsSync(path.join(root, ...PLANS.split('/')))) return [];
+    const list = (args: string[]): string => {
+        const out = runGit(root, args);
+        // No saber qué cambió no es que no haya cambiado nada.
+        if (out === null) throw new Error('git could not list the plans');
+        return out;
+    };
     const listed = [
-        from === null ? '' : runGit(root, ['-c', 'diff.relative=false', 'diff', '--no-renames', '--name-only', '-z', from, '--', PLANS]) ?? '',
-        runGit(root, ['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', PLANS]) ?? '',
+        from === null ? '' : list(['-c', 'diff.relative=false', 'diff', '--no-renames', '--name-only', '-z', from, '--', PLANS]),
+        list(['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', PLANS]),
     ].join('').split('\0').filter((name) => name.endsWith('.md'));
-    return [...new Set(listed)].slice(0, MAX_PLANS).filter((name) => markersOf(root, name)?.qa === true && !markedAt(root, from, name));
+    return [...new Set(listed)].filter((name) => markersOf(root, name)?.qa === true && !markedAt(root, from, name));
 }
 
 function branchBase(root: string): string | null {
