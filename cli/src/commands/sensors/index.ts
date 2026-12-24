@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import pc from 'picocolors';
 import { log } from '@clack/prompts';
-import { runSensors, findManifestDir } from './run';
+import { runSensors, findManifestDir, isFrozenOmission } from './run';
 import { computeSensorStatus } from './status';
 import { installSensorHook } from './install';
 import {
@@ -207,7 +207,8 @@ export function registerSensorsCommand(program: Command): void {
             const output = await runSensors({ fast: true, requestedBy: 'hook' });
             process.stdout.write(JSON.stringify(output) + '\n');
             maybeAdviseTestBaselineRefresh(output.sensors, findManifestDir(process.cwd()) ?? process.cwd());
-            process.exitCode = exitCodeForVerdict(output.overall);
+            // A deliberate omission is not a host error on every edit; its output still never says pass.
+            process.exitCode = isFrozenOmission(output) ? 0 : exitCodeForVerdict(output.overall);
         });
 
     sensors

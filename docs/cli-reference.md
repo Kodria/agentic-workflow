@@ -1208,7 +1208,15 @@ Install the **`PostToolUse`** hook in `~/.claude/settings.json` so fast sensors 
 
 ### `awm sensors hook-fast`
 
-What the `PostToolUse` hook runs: the fast sensors, unless the quality cycle of this checkout is frozen (QA is sealing, sealed or closed, the current branch's plan already carries `awm-qa-complete`, or the cycle's phase record cannot be trusted). Then nothing is launched and the output is `overall: "skipped"` with `reason: "quality-cycle-<state>"`, never a pass.
+What the `PostToolUse` hook runs: the fast sensors, unless the quality cycle of this checkout is frozen. The reason names why:
+
+| `reason` | When |
+|---|---|
+| `quality-cycle-sealing`, `-sealed`, `-closed` | The cycle's phase record says so. `closed` does not carry over to a later explicit run. |
+| `quality-cycle-legacy-complete` | No open run, and this branch committed an `awm-qa-complete` marker on a plan without the new protocol. |
+| `quality-cycle-recovery` | The phase record cannot be trusted, or a marker has no proven seal or provenance: uncommitted, under an open run, or on a `quality-evidence/v1` plan. |
+
+While frozen nothing is launched and the output is `overall: "skipped"` with that reason, never a pass, and the command exits `0` so the host does not report an error on every edit (`awm sensors run --fast` keeps its usual exit code). Known limit: a marker committed directly to the base branch, with no open run or phase record, cannot be told apart from a historical one.
 
 ---
 

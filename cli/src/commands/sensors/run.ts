@@ -289,9 +289,15 @@ function frozenFor(opts: RunOptions, cwd: string): FrozenState | null {
     return phase.frozen ? phase.state : null;
 }
 
+const FROZEN_REASON = 'quality-cycle-';
+
 /** An explicit omission: never a pass. */
 function frozenOutput(state: FrozenState): RunOutput {
-    return { sensors: [], overall: 'skipped', reason: `quality-cycle-${state}` };
+    return { sensors: [], overall: 'skipped', reason: `${FROZEN_REASON}${state}` };
+}
+
+export function isFrozenOmission(output: RunOutput): boolean {
+    return output.overall === 'skipped' && output.sensors.length === 0 && output.reason?.startsWith(FROZEN_REASON) === true;
 }
 
 /** Every request executes and leaves its cause; recording never changes the outcome. */

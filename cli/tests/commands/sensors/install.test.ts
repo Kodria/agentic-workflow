@@ -169,7 +169,8 @@ describe('the installed PostToolUse command around the QA seal', () => {
         expect(active.output.overall).toBe('pass');
         for (const [omitted, reason] of [[sealed, 'quality-cycle-sealed'], [sealedDeep, 'quality-cycle-sealed'], [recovery, 'quality-cycle-recovery']] as const) {
             expect(omitted.output).toMatchObject({ sensors: [], overall: 'skipped', reason });
-            expect(omitted.code).not.toBe(0);
+            // A deliberate omission is not a host error on every edit; the output still never says pass.
+            expect(omitted.code).toBe(0);
         }
     });
 
@@ -180,6 +181,7 @@ describe('the installed PostToolUse command around the QA seal', () => {
 
         expect(legacyFastWhileSealed.spawns).toBe(0);
         expect(legacyFastWhileSealed.output.overall).toBe('skipped');
+        expect(legacyFastWhileSealed.code).toBe(1);
     });
 
     it('a full run stays an explicit request while sealed', () => {
