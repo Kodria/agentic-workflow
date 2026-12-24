@@ -52,8 +52,10 @@ describe('runSensors readOnly tool-cache strip (issue #240)', () => {
 
     afterEach(() => {
         delete process.env.AWM_HOME;
-        fs.rmSync(project, { recursive: true, force: true });
-        fs.rmSync(home, { recursive: true, force: true });
+        // Windows can keep the just-run eslint.exe locked for a moment after it exits (EBUSY).
+        const retry = { recursive: true, force: true, maxRetries: 20, retryDelay: 100 };
+        fs.rmSync(project, retry);
+        fs.rmSync(home, retry);
     });
 
     const load = () => require('../../../src/commands/sensors/run');
