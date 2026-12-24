@@ -9,6 +9,7 @@ import type { RunOutput } from '../../commands/sensors/types';
 import { MAX_SENSOR_NAME, isCommitId, isOverall, isSensorName, isSensorStatus, type Overall, type SensorStatus } from './types';
 import { esc, isCanonicalIso, isSingleLine } from './text-safety';
 import { repoRoot } from './git';
+import { diskDivergence } from './disk';
 import { REASON_GIT_FAILED, REASON_NOT_REPO, gitState, type GitState } from './worktree';
 import { isSafeRepoRel } from '../../commands/sensors/inputs-digest';
 import { parseSensorInputs } from '../../commands/sensors/compatibility/contract';
@@ -324,6 +325,18 @@ function treeState(cwd: string, untracked: boolean): GitState {
     return gitState(cwd, untracked, own === null ? [] : [own]);
 }
 
+const HIDDEN_REASON = 'files Git was told not to check differ from HEAD or are missing (assume-unchanged, skip-worktree or a sparse checkout)';
+
+/** A clean tree says nothing about the files its index flags hide: those are compared byte by byte. */
+function hidesChanges(root: string, commit: string): boolean {
+    try {
+        const found = diskDivergence(root, commit, { flaggedOnly: true });
+        return found.changed.length > 0 || found.absent.length > 0;
+    } catch {
+        return true;
+    }
+}
+
 /** Measured BEFORE the run: a receipt certifies a commit only when the tree equals it. */
 export function captureReceiptPrecondition(cwd: string): Precondition {
     if (typeof cwd !== 'string' || cwd.length === 0) return { eligible: false, reason: 'cwd must be a non-empty string' };
@@ -332,6 +345,7 @@ export function captureReceiptPrecondition(cwd: string): Precondition {
     if (state.kind === 'failed') return { eligible: false, reason: REASON_GIT_FAILED };
     if (state.dirty) return { eligible: false, reason: 'working tree has uncommitted changes (commit them first)' };
     if (!isCommitId(state.commit)) return { eligible: false, reason: 'HEAD is not a full commit id' };
+    if (hidesChanges(state.root, state.commit)) return { eligible: false, reason: HIDDEN_REASON };
     return { eligible: true, root: state.root, commit: state.commit };
 }
 
@@ -344,6 +358,7 @@ export function finalizeReceipt(pre: Precondition, output: Pick<RunOutput, 'over
         if (after.kind === 'failed') return `no sensor receipt written: ${REASON_GIT_FAILED}\n`;
         if (after.kind === 'not-repo') return `no sensor receipt written: ${REASON_NOT_REPO}\n`;
         if (after.commit !== pre.commit || after.dirty) return 'no sensor receipt written: HEAD or tracked files changed during the run\n';
+        if (hidesChanges(pre.root, pre.commit)) return `no sensor receipt written: ${HIDDEN_REASON}\n`;
         writeReceipt(pre.root, buildReceipt({ commit: pre.commit, ranAt: (deps.now ?? (() => new Date()))().toISOString(), cliVersion: (deps.version ?? cliVersion)(), output }));
         return '';
     } catch (error) {

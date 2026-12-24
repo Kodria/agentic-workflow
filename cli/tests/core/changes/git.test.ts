@@ -639,11 +639,69 @@ describe('bypass delta: what already existed at the seal, and what the project i
         repo.put('coverage/lcov.info', 'x\n');
         repo.put('src/debug.log', 'x\n');
         repo.put('logs/run.log', 'x\n');
-        repo.put('local/more.txt', 'x\n');
 
         expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
         repo.put('logs/run.sh', 'x\n');
         expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    // A directory listed as untracked only for what it held is not an ignored directory.
+    it.each([
+        ['beside an ignored log', 'src/gen/evil.js'],
+        ['beside locally ignored settings', '.claude/settings.json'],
+        ['in a new folder under them', '.claude/hooks/start.js'],
+        ['under a directory only a local file ignores', 'local/more.txt'],
+    ])('stops at a new file %s', (_name, file) => {
+        repo = makeSealedRepo({
+            files: { '.gitignore': '*.log\n' },
+            beforeSeal: (built) => {
+                built.put('.git/info/exclude', '**/.claude/settings.local.json\nlocal/\n');
+                built.put('src/gen/build.log', 'x\n');
+                built.put('.claude/settings.local.json', '{}\n');
+                built.put('local/notes.txt', 'mine\n');
+            },
+        });
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+
+        repo.put(file, 'x\n');
+
+        expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    // Git re-includes a file under `out/**`: the directory is not ignored, only what matches in it.
+    it.each([['was already there at the seal', true], ['only appears afterwards', false]])(
+        'judges file by file a directory that %s and that only a content pattern covers', (_name, sealed) => {
+            repo = makeSealedRepo({
+                files: { '.gitignore': 'out/**\n!out/keep.js\n**/cache/**\ndist/\n' },
+                beforeSeal: (built) => {
+                    if (sealed) built.put('out/build.js', 'x\n');
+                    built.put('dist/app.js', 'x\n');
+                },
+            });
+            repo.put('out/other.js', 'x\n');
+            repo.put('pkg/cache/a.bin', 'x\n');
+            repo.put('dist/more.js', 'x\n');
+            expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+
+            repo.put('out/keep.js', 'x\n');
+
+            expect(delivery().reasons).toEqual(['technical-change']);
+        });
+
+    posixTest('stops at an executable bit removed after the seal', () => {
+        repo = makeSealedRepo({
+            files: { 'bin/run.sh': '#!/bin/sh\n' },
+            beforeSeal: (built) => {
+                fs.chmodSync(path.join(built.root, 'bin/run.sh'), 0o755);
+                built.git('update-index', '--chmod=+x', 'bin/run.sh');
+                built.git('commit', '-q', '-m', 'chore: executable');
+            },
+        });
+        expect(delivery()).toMatchObject({ canDeliver: true });
+
+        fs.chmodSync(path.join(repo.root, 'bin/run.sh'), 0o644);
+
+        expect(delivery().reasons).toEqual(['forbidden-change']);
     });
 
     it('admits a tracked file that the checkout left out before the seal', () => {

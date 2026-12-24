@@ -132,6 +132,40 @@ describe('receipt', () => {
         writeValid();
         expect(fs.statSync(path.join(root, '.awm', 'sensors', 'runs')).mode & 0o777).toBe(0o700);
     });
+    test.each([
+        ['a file a sparse checkout left out', () => { g('update-index', '--skip-worktree', 'a.txt'); fs.rmSync(path.join(root, 'a.txt')); }],
+        ['an edit behind assume-unchanged', () => { g('update-index', '--assume-unchanged', 'a.txt'); fs.writeFileSync(path.join(root, 'a.txt'), 'b'); }],
+    ])('a clean tree that hides %s gets no receipt, before the run or during it', (_name, hide) => {
+        const before = captureReceiptPrecondition(root);
+        hide();
+
+        expect(g('status', '--porcelain', '--untracked-files=no')).toBe('');
+        expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
+        expect(finalizeReceipt(before, output as never)).toContain('told not to check');
+    });
+    test.each(['sha1', 'sha256'])('a flagged file that holds its blob with CRLF line ends is faithful (%s objects)', (format) => {
+        const other = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-fmt-'));
+        try {
+            const git = (...args: string[]) => execFileSync('git', args, { cwd: other, env: gitEnv(), encoding: 'utf8' });
+            git('init', '-q', `--object-format=${format}`);
+            fs.writeFileSync(path.join(other, 'a.txt'), 'one\ntwo\n');
+            git('add', 'a.txt');
+            git('commit', '-q', '-m', 'a');
+            git('update-index', '--skip-worktree', 'a.txt');
+            fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\ntwo\r\n');
+            expect(captureReceiptPrecondition(other).eligible).toBe(true);
+
+            fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\nthree\r\n');
+
+            expect(captureReceiptPrecondition(other)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
+        } finally {
+            fs.rmSync(other, { recursive: true, force: true });
+        }
+    });
+    test('an index flag over a file that still holds the commit does not withhold the receipt', () => {
+        g('update-index', '--skip-worktree', 'a.txt');
+        expect(captureReceiptPrecondition(root).eligible).toBe(true);
+    });
     describe('R2.2b receipt hygiene: a receipt can never be committed by git add -A', () => {
         const ignoreFile = () => path.join(root, '.awm', 'sensors', 'runs', '.gitignore');
         const stagedAfterAddAll = () => { g('add', '-A'); return g('diff', '--cached', '--name-only'); };

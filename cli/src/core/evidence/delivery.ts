@@ -8,11 +8,12 @@ import { checkoutAt } from '../audit/custody';
 import { writtenContent } from '../audit/read';
 import { AUDIT_DIR, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
+import { plainGit } from '../changes/disk';
 import { headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { markedPlanProblem, markerLine } from './plan-markers';
-import { plainGit, uncommittedChanges, type Change, type WorktreeManifest } from './worktree-manifest';
+import { uncommittedChanges, type Change, type WorktreeManifest } from './worktree-manifest';
 import { policyAt, writableBy, type PolicyReading } from './write-policy';
 
 export interface Delivery {

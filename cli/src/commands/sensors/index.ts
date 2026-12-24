@@ -18,7 +18,8 @@ import { exitCodeForVerdict } from './verdict';
 import { applySensorBootstrap, planSensorBootstrap, type BootstrapMode } from './bootstrap';
 import { describeUnresolved } from './unresolved';
 import { captureReceiptPrecondition, finalizeRunReceipt, isFullSelection } from '../../core/changes/receipt';
-import { bindReceiptToRun } from '../../core/evidence/approval';
+import { bindReceiptToRun, canBindReceipt } from '../../core/evidence/approval';
+import { boundRunsAt } from '../../core/audit/read';
 
 /** RF-3.1: non-blocking advisory on stderr only — never stdout (I1: clack log.info
  *  writes stdout and would corrupt `sensors run` JSON). Never changes exit/overall. */
@@ -71,6 +72,10 @@ export function registerSensorsCommand(program: Command): void {
         .action(async (opts) => {
             // R2.2b: the receipt belongs to the manifest that runs (the one `runSensors` resolves from this cwd), not to the cwd.
             const pre = isFullSelection(opts) ? captureReceiptPrecondition(findManifestDir(process.cwd()) ?? process.cwd()) : null;
+            // Whether the sensors are about to see the commit itself; what `git status` hides unbinds the receipt.
+            let faithful = false;
+            try { faithful = pre?.eligible === true && canBindReceipt(pre.root, pre.commit); }
+            catch { /* unknown is not faithful: the receipt stays unbound */ }
             const output = await runSensors({
                 fast: opts.fast, slow: opts.slow, all: opts.all, slice: opts.slice,
                 changed: opts.changed, base: opts.base,
@@ -85,8 +90,10 @@ export function registerSensorsCommand(program: Command): void {
                 // The receipt is keyed by commit; this ties it to the run it was produced under.
                 // A side effect too: unbound, the seal rejects the receipt, but the verdict stands.
                 else if (pre.eligible) {
-                    try { bindReceiptToRun(pre.root, pre.commit); }
-                    catch (error) { process.stderr.write(`awm: receipt not bound to the run: ${(error as Error).message}\n`); }
+                    try {
+                        if (faithful) bindReceiptToRun(pre.root, pre.commit);
+                        else if (boundRunsAt(pre.root).length > 0) throw new Error('the disk differed from HEAD before the run');
+                    } catch (error) { process.stderr.write(`awm: receipt not bound to the run: ${(error as Error).message}\n`); }
                 }
             }
             maybeAdviseTestBaselineRefresh(

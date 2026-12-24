@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -255,6 +256,94 @@ describe('after a certified seal', () => {
     });
     afterEach(() => { repo.cleanup(); });
     const spawned = () => (fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').length : 0);
+
+    describe('a commit the sensors did not see', () => {
+        const APP = 'src/app.js';
+        const put = (content: string): void => {
+            fs.mkdirSync(path.join(repo.root, 'src'), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, APP), content);
+        };
+        const commit = (content: string): void => {
+            fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({
+                schemaVersion: 3, mode: 'project-sensors', sensors: {
+                    unit: {
+                        source: 'project', enabled: true, fast: true, formatter: 'exit-code',
+                        command: { executable: 'node', resolution: 'path', args: ['-e', "process.exit(require('fs').readFileSync('src/app.js','utf8').includes('bad') ? 1 : 0)"] },
+                    },
+                },
+            }));
+            put(content);
+            repo.git('add', '-A');
+            repo.git('commit', '-q', '-m', 'feat: app');
+        };
+        const seal = () => {
+            accreditReviews(repo.root, repo.runId);
+            return JSON.parse(runCli(['cycle', 'seal', '--run', repo.runId], repo.root).stdout);
+        };
+        /** Makes Git report the file as committed whatever it holds, without any index flag. */
+        const filtered = (): void => {
+            repo.git('config', 'filter.hide.clean', `git show HEAD:${APP}`);
+            fs.writeFileSync(path.join(repo.root, '.git', 'info', 'attributes'), `${APP} filter=hide\n`);
+        };
+
+        it.each(['--skip-worktree', '--assume-unchanged'])('gets no receipt and no seal when %s hides the edit the sensors ran on', (flag) => {
+            commit('bad\n');
+            repo.git('update-index', flag, APP);
+            put('good\n');
+
+            const run = runCli(['sensors', 'run'], repo.root);
+
+            expect(run.stderr).toContain('no sensor receipt written');
+            expect(seal()).toMatchObject({ status: 'rejected', reasons: expect.arrayContaining(['disk-differs-from-commit', 'sensors-receipt-missing']) });
+        });
+
+        it('is refused at the seal when the edit is hidden after an honest run', () => {
+            commit('good\n');
+            expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
+            repo.git('update-index', '--skip-worktree', APP);
+            put('other\n');
+
+            expect(seal()).toEqual({ status: 'rejected', reasons: ['disk-differs-from-commit'] });
+        });
+
+        it('is refused at the certified seal when a committed file was taken away', () => {
+            commit('good\n');
+            expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
+            repo.git('update-index', '--skip-worktree', APP);
+            fs.rmSync(path.join(repo.root, APP));
+
+            expect(seal()).toEqual({ status: 'rejected', reasons: ['disk-differs-from-commit'] });
+        });
+
+        it('does not bind a run whose disk a setting hid, even once the disk is put back', () => {
+            commit('bad!\n');
+            filtered();
+            put('good\n');
+            // Staged through the filter: Git records the committed blob for what is on disk.
+            repo.git('add', APP);
+            const run = runCli(['sensors', 'run'], repo.root);
+            expect(run.stderr).toContain('not bound');
+            expect(seal()).toMatchObject({ status: 'rejected', reasons: expect.arrayContaining(['disk-differs-from-commit']) });
+
+            put('bad!\n');
+
+            expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'] });
+        });
+
+        it('accepts a large file checked out in place of its pointer', () => {
+            const object = 'large content\n';
+            const oid = crypto.createHash('sha256').update(object).digest('hex');
+            fs.writeFileSync(path.join(repo.root, 'data.bin'), `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${object.length}\n`);
+            commit('good\n');
+            repo.git('config', 'filter.lfs.clean', 'git show HEAD:data.bin');
+            fs.writeFileSync(path.join(repo.root, '.git', 'info', 'attributes'), 'data.bin filter=lfs\n');
+            fs.writeFileSync(path.join(repo.root, 'data.bin'), object);
+            repo.git('add', 'data.bin');
+
+            expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
+            expect(seal()).toMatchObject({ status: 'sealed', level: 'certified' });
+        });
+    });
 
     it('keeps the verdict of a run whose receipt cannot be bound, and says so', () => {
         const cycle = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId);

@@ -15,6 +15,7 @@ import { operationOf } from '../audit/events';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, replaceFile, toLf, withLock } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
+import { diskDivergence, matchesCommit } from '../changes/disk';
 import { currentBranch, headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { gitState } from '../changes/worktree';
@@ -25,7 +26,7 @@ import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
     APPROVAL_SCHEMA, SEAL_PROTOCOL, BINDING_SCHEMA, approvalDigest, cycleDir, publishApproval, readApproval, readPhaseName, readReceiptBinding,
-    rootDigest, writePhase, writeReceiptBinding, writeWorktree, type Approval, type SealedPlan, type SealedSensors, type SealedVerdict,
+    rootDigest, writePhase, writeReceiptBinding, writeWorktree, type Approval, type SealLevel, type SealedPlan, type SealedSensors, type SealedVerdict,
 } from './approval-record';
 import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
@@ -209,6 +210,16 @@ function planFor(root: string, base: string, requested: string | undefined, boun
     }
 }
 
+/**
+ * Lo que `git status` no puede afirmar: que el disco es el commit. Un sello certificado dice además
+ * que los sensores lo vieron entero, así que no admite archivos ausentes; uno limitado sí, porque un
+ * sparse checkout no certifica nada de sensores.
+ */
+function diskIsCommit(root: string, runId: string, commit: string, level: SealLevel): boolean {
+    const found = diskDivergence(root, commit, { skip: [`${AUDIT_DIR}/${runId}.jsonl`] });
+    return found.changed.length === 0 && (level === 'limited' || found.absent.length === 0);
+}
+
 type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;
 
 function assess(root: string, runId: string, base: string, options: SealOptions): { reasons: string[] } | { reasons: []; draft: Draft; bound: string | null } {
@@ -230,6 +241,7 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
     if (policy.state === 'invalid') reasons.push('policy-invalid');
     if (journal.executionDigest !== null && planned.plan !== null && planned.plan.executionDigest !== journal.executionDigest) reasons.push('plan-mismatch');
+    if (!diskIsCommit(root, runId, commit, sensors.sensors?.level ?? 'certified')) reasons.push('disk-differs-from-commit');
     if (reasons.length > 0 || sensors.sensors === null) return { reasons };
 
     const flow = flowFromEvents(events);
@@ -328,7 +340,8 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
         writePhase(root, runId, 'sealing');
         const own = ownAuditDelta(root);
         const again = gitState(root, true, own === null ? [] : [own]);
-        if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit) {
+        if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit
+            || !diskIsCommit(root, runId, assessed.draft.commit, assessed.draft.level)) {
             writePhase(root, runId, 'active');
             return { status: 'rejected', reasons: ['candidate-changed'] } as const;
         }
@@ -374,6 +387,15 @@ export function reopenCycle(cwd: string, runId: string): { state: 'active'; mark
 // ---------------------------------------------------------------------------
 // Recibo de sensores
 
+/**
+ * Si antes de una corrida completa el disco es el commit, en un checkout que alguna ejecución
+ * vaya a poder sellar. Sin ejecución vinculada no hay nada que atar, ni nada que leer.
+ */
+export function canBindReceipt(root: string, commit: string): boolean {
+    const real = fs.realpathSync.native(root);
+    return boundRunsAt(real).some(({ runId }) => matchesCommit(real, commit, [`${AUDIT_DIR}/${runId}.jsonl`]));
+}
+
 /** Ata el recibo recién escrito a la ejecución que corría: otra ejecución no puede sellar con él. */
 export function bindReceiptToRun(root: string, commit: string): void {
     const receipt = readReceipt(root, commit);
@@ -382,6 +404,7 @@ export function bindReceiptToRun(root: string, commit: string): void {
     for (const { runId } of boundRunsAt(real)) {
         const phase = readPhaseName(real, runId);
         if (phase !== null && phase !== 'active') continue;
+        if (!matchesCommit(real, commit, [`${AUDIT_DIR}/${runId}.jsonl`])) throw new Error('the disk differs from HEAD');
         writeReceiptBinding(real, { schema: BINDING_SCHEMA, runId, phase: 'qa', commit, receiptDigest: receipt.receipt.digest });
     }
 }
