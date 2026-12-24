@@ -27,8 +27,9 @@ import {
     rootDigest, writePhase, writeReceiptBinding, type Approval, type SealedPlan, type SealedSensors, type SealedVerdict,
 } from './approval-record';
 import { reviewCandidateDigest } from './candidate';
+import { refreshPendingCursor } from './cursor-verdict';
 import { consumeVerdict } from './dispatch-store';
-import { boundRun, listRecords, recordDir, type DispatchRecord } from './dispatch-record';
+import { boundRun, listRecords, readDispatch, recordDir, type DispatchRecord } from './dispatch-record';
 import { QA_MARKER, markersIn } from './plan-markers';
 import { policyAt } from './write-policy';
 
@@ -84,7 +85,13 @@ function nativeVerdicts(root: string, runId: string): { reasons: string[]; verdi
     const reasons = new Set<string>();
     const current: DispatchRecord[] = [];
     let stale = false;
-    for (const record of latestByObligation(records)) {
+    for (const reserved of latestByObligation(records)) {
+        // El final de Cursor puede llegar al transcript después del cierre: se relee antes de juzgar.
+        let record = reserved;
+        if (record.state === 'pending' && record.provider === 'cursor') {
+            refreshPendingCursor(root, runId, record.dispatchId);
+            record = readDispatch(root, runId, record.dispatchId) ?? record;
+        }
         if (record.state !== 'accredited') { reasons.add('verdict-pending'); continue; }
         if (record.result !== 'clean') { reasons.add('verdict-blocker'); continue; }
         const status = consumeVerdict(root, runId, record.dispatchId).status;

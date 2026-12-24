@@ -7,6 +7,7 @@ import { posixOnly } from '../../helpers/platform';
 import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
 import { childIdentity } from '../../../src/core/evidence/dispatch-record';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
+import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
 import { readPhaseState } from '../../../src/core/evidence/phase-state';
 import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
 import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
@@ -271,6 +272,47 @@ describe('stale verdict (VAL-03)', () => {
     expect([absent, selfReported, fromImplementer, stale].map((r) => r.accepted)).toEqual([false, false, false, false]);
     expect(() => capsule(['--role', 'specification', '--dispatch', results[0].dispatchId])).toThrow(/stale|candidate/);
     expect(() => capsule(['--role', 'code-quality', '--dispatch', absentReview.dispatchId])).toThrow(/role|candidate/);
+  });
+
+  // S9 (B3): the seal consumes what the real host adapters captured, without a journal.
+  it('seals from a Claude return with a delayed transcript and a Cursor IDE return with an abbreviated summary', () => {
+    repo.write('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    repo.git('add', '-f', '.awm/sensors.json');
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'feat: candidate');
+
+    // Claude: the stop event carries the final message before the transcript has it.
+    const claude = reviewOf('specification');
+    const agent = nextAgent();
+    fs.mkdirSync(path.dirname(childFile(agent)), { recursive: true });
+    hook('start', agent);
+    fs.writeFileSync(childFile(agent), `${JSON.stringify({
+      type: 'user', isSidechain: true, agentId: agent, sessionId: SESSION, timestamp: new Date().toISOString(),
+      message: { role: 'user', content: `${claude.header}\nReview.` },
+    })}\n`);
+    hook('stop', agent, { agent_transcript_path: childFile(agent), stop_hook_active: false, last_assistant_message: verdictBlock(claude.dispatchId) });
+
+    // Cursor IDE: the summary is abbreviated and the literal end reaches the transcript after the stop.
+    const CONVERSATION = '5f0c2a7e-1b7d-4a53-9d0c-2f4b8e6a1c90';
+    const quality = reserve(repo.root, repo.runId, 'cursor', CONVERSATION, ['--kind', 'review', '--scope', 'S1', '--phase', 'build', '--role', 'code-quality', '--implementer', 'parent']);
+    const project = path.join(repo.home, '.cursor', 'projects', 'repo', 'agent-transcripts', CONVERSATION);
+    fs.mkdirSync(path.join(project, 'subagents'), { recursive: true });
+    fs.writeFileSync(path.join(project, `${CONVERSATION}.jsonl`), '');
+    const child = path.join(project, 'subagents', 'child.jsonl');
+    const line = (role: string, text: string) => `${JSON.stringify({ role, message: { content: [{ type: 'text', text }] } })}\n`;
+    fs.writeFileSync(child, line('user', `<user_query>\n${quality.header}\nReview.\n</user_query>`));
+    captureCursorStop({ cwds: [repo.root], home: repo.home, value: {
+      hook_event_name: 'subagentStop', conversation_id: CONVERSATION, task: `${quality.header}\nReview.`, status: 'completed',
+      summary: 'Reviewed the slice.', agent_transcript_path: child, transcript_path: path.join(project, `${CONVERSATION}.jsonl`),
+      cursor_version: '2.4.0', workspace_roots: [repo.root],
+    } });
+    expect(seen(quality.dispatchId)).toMatchObject({ status: 'pending' });
+    fs.appendFileSync(child, line('assistant', `Approved.\n${verdictBlock(quality.dispatchId)}`));
+
+    const outcome = sealCycle(repo.root, repo.runId);
+
+    if (outcome.status !== 'sealed') throw new Error(outcome.reasons.join(', '));
+    expect(outcome.approval.verdicts.map((verdict) => verdict.dispatchId).sort()).toEqual([claude.dispatchId, quality.dispatchId].sort());
   });
 
   it('keeps a result of an earlier candidate out of the second projection', () => {
