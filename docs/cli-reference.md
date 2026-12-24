@@ -1452,6 +1452,8 @@ inspecting Codex explicitly.
 
 A persistent, per-branch findings ledger — ephemeral working memory for `harness-retro`. Stored at `.awm/ledger/<branch>.jsonl`, gitignored, and **never injected into agent context**. Skills append to it during development; you rarely call `add` by hand. All subcommands accept `--branch <branch>` to override the auto-detected git branch.
 
+`add` and `resolve` only write to a real directory inside the project. A symlinked `.awm/ledger`, or an `.awm` that resolves outside the project, is refused and nothing is written, because a repository can ship such a link to redirect writes. If you linked the ledger to share it between checkouts, replace the link with a real directory and move the files into it.
+
 ### `awm ledger add`
 
 Append one finding or win to the current branch's ledger. Every entry receives a

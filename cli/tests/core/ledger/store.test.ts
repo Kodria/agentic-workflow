@@ -6,6 +6,8 @@ import { LEDGER_RESOLVE_KIND, parseLedgerEntry } from '../../../src/core/ledger/
 import type { LedgerEntry } from '../../../src/core/ledger/types';
 import { canCreateSymlinks, symlinkTest } from '../../helpers/platform';
 import { bindRun, closeRun, observeEvent, openRun, resumeRun } from '../../../src/core/audit/binding';
+import { readRun } from '../../../src/core/audit/read';
+import { opaqueRef } from '../../../src/core/audit/schema';
 import { auditFile, auditLines, check, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 
 function mkTmp(): string {
@@ -360,7 +362,7 @@ describe('ledger writes are confined to the project ledger', () => {
     symlinkTest.each(['.awm', path.join('.awm', 'ledger')])('a %s symlinked outside the project is refused before anything is created there', (link) => {
         fs.mkdirSync(path.join(cwd, path.dirname(link)), { recursive: true });
         fs.symlinkSync(outside, path.join(cwd, link), 'dir');
-        expect(() => addEntry(cwd, entry())).toThrow(/ledger/);
+        expect(() => addEntry(cwd, entry())).toThrow(/unsafe ledger directory: .*(?:symbolic link|outside the project).*real directory/);
         expect(fs.readdirSync(outside)).toEqual([]);
     });
 
@@ -516,5 +518,66 @@ describe('execution audit — no free-form field reaches the tracked file (OBS-0
         if (!canCreateSymlinks) return;
         fs.symlinkSync(path.join(repo.root, 'README.md'), path.join(repo.root, 'docs', 'plans', 'linked.md'), 'file');
         expect(() => observe('plan.bound', { planRef: 'docs/plans/linked.md' })).toThrow(/not an accepted value/);
+    });
+});
+
+describe('ledger writes and audit fields under review', () => {
+    let repo: AuditRepo; let runId: string;
+    beforeEach(() => {
+        repo = makeAuditRepo();
+        runId = openRun(repo.root, openOptions()).runId;
+        bindRun(repo.root, runId, repo.root);
+    });
+    afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+
+    const text = (): string => fs.readFileSync(auditFile(repo.root, runId), 'utf8');
+    let sequence = 0;
+    const observe = (type: string, data: Record<string, unknown>) => observeEvent(repo.root, runId, { type, operationId: `review-${sequence++}`, data });
+    const finding = (findingId: string) => observe('finding', { reviewId: 'r1', findingId, severity: 'minor' });
+
+    test('a short write does not truncate the ledger line', () => {
+        const real = fs.writeSync;
+        jest.spyOn(fs, 'writeSync').mockImplementationOnce(((fd: number, data: unknown) =>
+            (typeof data === 'string' ? real(fd, data.slice(0, 10)) : real(fd, data as Buffer, 0, 10))) as typeof fs.writeSync);
+        addEntry(repo.root, {
+            ts: new Date().toISOString(), branch: 'main', phase: 'build', source_skill: 'x', polarity: 'finding',
+            class: 'logica', signature: 'short-write', severity: 'minor', desc: 'a complete line',
+        });
+        expect(listEntries(repo.root, 'main').map((entry) => entry.signature)).toEqual(['short-write']);
+    });
+
+    test.each(['claude-sonnet-5-6[1m]', 'claude-opus-4-1-20250805[1m]', 'gpt-5-codex[200k]'])('the model id %s is recorded', (model) => {
+        observe('context', { model });
+        expect(text()).toContain(model);
+    });
+
+    test.each(['claude[hunter2]', 'claude-sonnet[1m][1m]', 'claude-sonnet-[password]'])('the model id %s is not', (model) => {
+        expect(() => observe('context', { model })).toThrow(/not an accepted value/);
+    });
+
+    test('a ledger entry id is a finding id', () => {
+        const id = '20261224T072452Z-95b2bb5605a5';
+        finding(id);
+        observe('resolution', { findingId: id, how: 'fixed' });
+        expect(auditLines(repo.root, runId).filter((e) => (e.data as { findingId?: string }).findingId === id)).toHaveLength(2);
+    });
+
+    test.each([
+        ['a long report id', 'code-quality:audit-lockfree-read-race:src.core.audit.binding.ts:555'],
+        ['an id of 96 characters', `R1.${'observation.'.repeat(7)}abcdefghi`],
+        ['a 32-hex key', '9f8c2a7b4d1e6f3a5c0b9d8e7f6a5b4c'],
+        ['a token with a known prefix', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789'.replace('_', '-').replace('ghp-', 'sk-')],
+    ])('%s is accepted as a finding id but only its digest reaches the file', (_name, id) => {
+        expect(id.length).toBeLessThanOrEqual(96);
+        finding(id);
+        observe('resolution', { findingId: id, how: 'fixed' });
+        expect(text()).not.toContain(id);
+        const stored = auditLines(repo.root, runId).slice(-2).map((e) => (e.data as { findingId: string }).findingId);
+        expect(stored).toEqual([opaqueRef(id), opaqueRef(id)]);
+        expect(readRun(repo.root, runId).diagnostics).toEqual([]);
+    });
+
+    test.each(['two words', 'docs/path', 'a'.repeat(97), ''])('a finding id outside the design shape (%p) is rejected', (id) => {
+        expect(() => finding(id)).toThrow(/not an accepted value|required/);
     });
 });

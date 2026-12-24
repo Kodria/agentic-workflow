@@ -22,6 +22,7 @@ const MAX_DIAGNOSTICS = 50;
 const LOCK_TIMEOUT_MS = 10_000;
 const LOCK_ORPHAN_MS = 30_000;
 const TRANSIENT = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const READ_ATTEMPTS = 25;
 
 export interface FileIdentity { dev: string; ino: string; }
 
@@ -95,20 +96,32 @@ export function leafStat(file: string): fs.BigIntStats | null {
     return stats;
 }
 
+/**
+ * Lectura guardada y acotada. Otro escritor puede anexar o sustituir el archivo
+ * entre inspeccionarlo y abrirlo: la guarda lo detecta y aquí se vuelve a mirar,
+ * un número acotado de veces.
+ */
 export function readBounded(file: string, maxBytes: number): Buffer | null {
-    const stats = leafStat(file);
-    if (!stats) return null;
-    if (stats.size > BigInt(maxBytes)) throw new AuditError('limit-exceeded', 'file exceeds its size limit');
-    return readGuardedFile(file, (descriptor, size) => {
-        const content = Buffer.alloc(Number(size));
-        let offset = 0;
-        while (offset < content.length) {
-            const read = fs.readSync(descriptor, content, offset, content.length - offset, offset);
-            if (read === 0) throw new AuditError('unsafe-path', 'file changed while being read');
-            offset += read;
+    for (let attempt = 1; ; attempt++) {
+        const stats = leafStat(file);
+        if (!stats) return null;
+        if (stats.size > BigInt(maxBytes)) throw new AuditError('limit-exceeded', 'file exceeds its size limit');
+        try {
+            return readGuardedFile(file, (descriptor, size) => {
+                const content = Buffer.alloc(Number(size));
+                let offset = 0;
+                while (offset < content.length) {
+                    const read = fs.readSync(descriptor, content, offset, content.length - offset, offset);
+                    if (read === 0) throw new AuditError('unsafe-path', 'file changed while being read');
+                    offset += read;
+                }
+                return content;
+            }, maxBytes);
+        } catch (error) {
+            if (attempt >= READ_ATTEMPTS) throw error;
+            sleep(Math.min(attempt, 10));
         }
-        return content;
-    }, maxBytes);
+    }
 }
 
 /** Sustitución atómica y durable; reintenta los bloqueos transitorios de Windows. */
@@ -308,6 +321,8 @@ export function readAuditLog(content: Buffer, runId: string): { events: AuditEve
     const seen = new Map<string, string>();
     let offset = 0;
     for (let line = 1; offset < content.length; line++) {
+        // Con el cupo de diagnósticos lleno, el archivo ya no es fiable: seguir solo cuesta tiempo.
+        if (diagnostics.length >= MAX_DIAGNOSTICS) { diagnostics.push(`line ${line}: further lines were not checked`); break; }
         const end = content.indexOf(0x0a, offset);
         if (end < 0) { report(line, 'incomplete line'); break; }
         const bytes = content.subarray(offset, end);

@@ -5,6 +5,7 @@ import { spawn } from 'child_process';
 import { symlinkTest } from '../../helpers/platform';
 import { appendRunEvents, bindRun, closeRun, observeEvent, openRun, resumeRun } from '../../../src/core/audit/binding';
 import { flowFromEvents } from '../../../src/core/audit/flow-events';
+import { appendSessionEvents, bindSession, resolveSession } from '../../../src/core/audit/sessions';
 import { readRun } from '../../../src/core/audit/read';
 import { looksSecret, sanitizeBranch } from '../../../src/core/audit/schema';
 import { withLock } from '../../../src/core/audit/store';
@@ -358,20 +359,30 @@ describe('custody records and verifies the branch (design section 4)', () => {
         const destination = repo.worktree('feat/dest');
         repo.git('checkout', '-q', '-b', 'other-work');
         expect(() => bindRun(repo.root, run.runId, destination)).toThrow(/branch/);
-        expect(() => bindRun(repo.root, run.runId, repo.root)).toThrow(/branch/);
         expect(fs.existsSync(auditFile(destination, run.runId))).toBe(false);
         repo.git('checkout', '-q', 'main');
         expect(bindRun(repo.root, run.runId, destination).state).toBe('bound');
     });
 
-    test('a run opened on a detached HEAD binds only while the emitter stays detached', () => {
+    test('the current checkout binds after the execution branch is created, and the new branch is recorded', () => {
+        const run = openRun(repo.root, openOptions());
+        repo.git('checkout', '-q', '-b', 'feat/execution');
+        expect(bindRun(repo.root, run.runId, repo.root).state).toBe('bound');
+        expect(record(run.runId).branch).toBe('feat/execution');
+        const transfer = auditLines(repo.root, run.runId).find((event) => event.type === 'custody.transfer')!;
+        expect(transfer.data).toMatchObject({ fromBranch: 'main', toBranch: 'feat/execution' });
+        expect(bindRun(repo.root, run.runId, repo.root).state).toBe('bound');
+    });
+
+    test('a run opened on a detached HEAD moves elsewhere only while the emitter stays detached', () => {
         repo.git('checkout', '-q', '--detach');
         const run = openRun(repo.root, openOptions());
         expect(record(run.runId).branch).toBeNull();
+        const destination = repo.worktree('feat/elsewhere');
         repo.git('checkout', '-q', 'main');
-        expect(() => bindRun(repo.root, run.runId, repo.root)).toThrow(/branch/);
-        repo.git('checkout', '-q', '--detach');
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow(/branch/);
         expect(bindRun(repo.root, run.runId, repo.root).state).toBe('bound');
+        expect(record(run.runId).branch).toBe('main');
     });
 
     test('an interrupted transfer and a repeated bind require the recorded destination branch', () => {
@@ -405,3 +416,135 @@ test.each(['mi registro/skills/development-process', 'equipo-ñandú/skills/deve
         expect(flowFromEvents(readRun(repo.root, run.runId).events)?.source).toMatch(/^sha256:[0-9a-f]{64}$/);
     },
 );
+
+describe('reads that collide with a writer', () => {
+    /** Another process atomically replaces the file between its inspection and its open. */
+    const replaceOnOpen = (match: (file: string) => boolean): void => {
+        const open = fs.openSync;
+        let done = false;
+        jest.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+            if (!done && typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0 && match(String(file))) {
+                done = true;
+                fs.writeFileSync(`${String(file)}.swap`, fs.readFileSync(file));
+                fs.renameSync(`${String(file)}.swap`, file);
+            }
+            return open(file, flags, mode);
+        });
+    };
+    const session = (): string => {
+        const runId = bound();
+        bindSession(repo.root, runId, 'claude-code', 'session-1');
+        return runId;
+    };
+
+    test.each([
+        ['the session index', (file: string) => file.includes(`${path.sep}sessions${path.sep}`)],
+        ['the custody record', (file: string) => file.endsWith('owner.json')],
+    ])('a replaced %s is read again instead of losing the hook event', (_name, match) => {
+        session();
+        replaceOnOpen(match);
+        expect(resolveSession(repo.root, 'claude-code', 'session-1').ok).toBe(true);
+        jest.restoreAllMocks();
+        replaceOnOpen(match);
+        expect(appendSessionEvents(repo.root, 'claude-code', 'session-1', 'provider', [check('hook')])).toHaveLength(1);
+    });
+
+    test.each([['owner.json'], ['.jsonl']])('reading a run survives a replaced %s', (suffix) => {
+        const runId = session();
+        replaceOnOpen((file) => file.endsWith(suffix));
+        expect(readRun(repo.root, runId)).toMatchObject({ runId, diagnostics: [] });
+    });
+
+    test('concurrent hook writers and a reader lose no event and see no spurious problem', async () => {
+        const runId = session();
+        const root = path.resolve(__dirname, '../../..');
+        const load = (name: string): string => `require(${JSON.stringify(path.join(root, 'src/core/audit', name))})`;
+        const setup = "require('ts-node').register({ transpileOnly: true });";
+        const writer = `${setup}
+            const { appendSessionEvents } = ${load('sessions')};
+            for (let i = 0; i < 20; i++) appendSessionEvents(${JSON.stringify(repo.root)}, 'claude-code', 'session-1', 'provider',
+                [{ type: 'check.result', operationId: process.argv[1] + '-' + i, data: { checkId: 'unit', result: 'pass' } }]);
+        `;
+        const reader = `${setup}
+            const { resolveSession } = ${load('sessions')};
+            const { readRun } = ${load('read')};
+            const stop = ${JSON.stringify(path.join(repo.root, '.stop-reader'))};
+            for (let i = 0; i < 2000 && !require('fs').existsSync(stop); i++) {
+                const resolved = resolveSession(${JSON.stringify(repo.root)}, 'claude-code', 'session-1');
+                if (!resolved.ok) throw new Error('unresolved ' + resolved.reason);
+                const read = readRun(${JSON.stringify(repo.root)}, ${JSON.stringify(runId)});
+                if (read.diagnostics.length) throw new Error(read.diagnostics.join(';'));
+            }
+        `;
+        const run = (script: string, name: string) => new Promise<void>((resolve, reject) => {
+            const child = spawn(process.execPath, ['-e', script, name], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] });
+            let stderr = '';
+            child.stderr.on('data', (chunk) => { stderr += chunk; });
+            child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(stderr))));
+        });
+        const reading = run(reader, 'reader');
+        await Promise.all(['w1', 'w2', 'w3', 'w4'].map((name) => run(writer, name)));
+        fs.writeFileSync(path.join(repo.root, '.stop-reader'), '');
+        await reading;
+        expect(auditLines(repo.root, runId)).toHaveLength(2 + 80);
+    }, 180_000);
+});
+
+test('a 16 MiB file of empty lines is reported without parsing all of it', () => {
+    const runId = '11111111-1111-4111-8111-111111111111';
+    fs.mkdirSync(path.dirname(auditFile(repo.root, runId)), { recursive: true });
+    fs.writeFileSync(auditFile(repo.root, runId), Buffer.alloc(16 * 1024 * 1024, 0x0a));
+    const started = Date.now();
+    const result = readRun(repo.root, runId);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(result.diagnostics).toHaveLength(51);
+    expect(result.diagnostics.at(-1)).toMatch(/not checked/);
+}, 120_000);
+
+describe('another run with an unreadable custody record', () => {
+    const corrupt = (runId: string, change: (text: string) => string): void => {
+        const file = path.join(commonCycleDir(repo.root, runId), 'owner.json');
+        fs.writeFileSync(file, change(fs.readFileSync(file, 'utf8')));
+    };
+    const elsewhere = (): string => {
+        const other = openRun(repo.root, openOptions());
+        bindRun(repo.root, other.runId, repo.worktree('feat/other'));
+        return other.runId;
+    };
+
+    test('does not block a destination it provably does not claim', () => {
+        const other = elsewhere();
+        corrupt(other, (text) => text.replace('awm-cycle-owner/v1', 'awm-cycle-owner/v9'));
+        expect(() => bound()).not.toThrow();
+    });
+
+    test.each([
+        ['truncated', (text: string) => text.slice(0, 40)],
+        ['without a root', (text: string) => text.replace('"root":', '"toor":')],
+    ])('%s blocks the bind and names the run', (_name, change) => {
+        const other = elsewhere();
+        corrupt(other, change);
+        expect(() => bound()).toThrow(other);
+    });
+
+    test('that claims the destination blocks the bind and names the run', () => {
+        const other = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/claimed');
+        bindRun(repo.root, other.runId, destination);
+        corrupt(other.runId, (text) => text.replace('awm-cycle-owner/v1', 'awm-cycle-owner/v9'));
+        const run = openRun(repo.root, openOptions());
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow(other.runId);
+        expect(() => resumeRun(destination, other.runId)).toThrow(other.runId);
+    });
+});
+
+test('a clone with no cursor rejects a stored finding id that is not in its canonical form', () => {
+    const runId = bound();
+    observeEvent(repo.root, runId, { type: 'finding', operationId: 'f1', data: { reviewId: 'r1', findingId: 'F1', severity: 'minor' } });
+    fs.writeFileSync(auditFile(repo.root, runId), read(runId).replace('"findingId":"F1"', '"findingId":"9f8c2a7b4d1e6f3a5c0b9d8e7f6a5b4c"'));
+    fs.rmSync(path.join(repo.root, '.git', 'awm'), { recursive: true, force: true });
+    const result = readRun(repo.root, runId);
+    expect(result.custody).toBe('none');
+    expect(result.diagnostics.join(' ')).toMatch(/not a valid/);
+    expect(JSON.stringify(result.events)).not.toContain('findingId');
+});

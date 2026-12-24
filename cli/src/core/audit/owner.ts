@@ -2,6 +2,7 @@
 //
 // Registro de custodia: `<git-common-dir>/awm/cycles/<runId>/owner.json`. Forma,
 // lectura estricta y publicación atómica; no decide quién puede escribir.
+import fs from 'fs';
 import path from 'path';
 import { parseCursor, type AuditCursor } from './cursor';
 import { AuditError, CYCLE_PROTOCOL } from './schema';
@@ -79,10 +80,27 @@ export function readOwner(directory: string, runId: string): Owner | null {
     const raw = readJson(path.join(directory, 'owner.json'), MAX_OWNER_BYTES);
     if (raw === null) return null;
     const owner = parseOwner(raw, runId);
-    if (!owner) throw new AuditError('invalid-state', 'cycle record is invalid; it is preserved untouched');
+    if (!owner) throw new AuditError('invalid-state', `cycle record of run ${runId} is invalid; it is preserved untouched`);
     return owner;
 }
 
 export function saveOwner(directory: string, owner: Owner): void {
     replaceFile(path.join(directory, 'owner.json'), `${JSON.stringify(owner)}\n`);
+}
+
+/**
+ * Lectura mínima de un registro que no valida (otra versión, daño parcial): cierto
+ * solo si consta cada raíz que puede reclamar y ninguna es `target`.
+ */
+export function claimsOnlyOthers(directory: string, target: FileIdentity): boolean {
+    try {
+        if (!fs.lstatSync(directory).isDirectory()) return false;
+        const raw = readJson(path.join(directory, 'owner.json'), MAX_OWNER_BYTES);
+        if (!isPlain(raw) || (raw.state === 'moving' && !isPlain(raw.transfer))) return false;
+        const places = [parsePlace(raw.root)];
+        if (raw.transfer !== null && raw.transfer !== undefined) places.push(parsePlace(isPlain(raw.transfer) ? raw.transfer.target : undefined));
+        return places.every((place) => place !== undefined && !samePlace(place, target));
+    } catch {
+        return false;
+    }
 }

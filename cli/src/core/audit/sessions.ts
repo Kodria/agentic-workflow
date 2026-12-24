@@ -5,11 +5,11 @@
 import fs from 'fs';
 import path from 'path';
 import {
-    assertBatch, assertOpen, assertRootPresent, checkoutAt, locked, lockedRun, withProducer, write,
+    assertBatch, assertOpen, assertRootPresent, checkoutAt, locked, withProducer, write,
 } from './custody';
 import { MAX_SESSIONS, isPlain, readJson, readOwner, samePlace, saveOwner, type Checkout, type Owner } from './owner';
 import { AuditError, SESSION_PROVIDERS, auditRelativePath, isRunId, sha256, type AuditOrigin, type SessionProvider } from './schema';
-import { publishExclusive, replaceFile, safeDirectory, sanitized, type AppendResult } from './store';
+import { publishExclusive, replaceFile, safeDirectory, sanitized, withLock, type AppendResult } from './store';
 
 const SESSION_SCHEMA = 'awm-cycle-session/v1';
 
@@ -79,26 +79,46 @@ export function bindSession(cwd: string, runId: string, provider: SessionProvide
     });
 }
 
+interface LockedRun { directory: string; owner: Owner; assertHeld: () => void; }
+
+/**
+ * Resuelve la sesión bajo el lock de su ejecución: el registro no cambia entre
+ * resolver y lo que haga `use`, y un escritor concurrente no se ve a medias.
+ */
+function withSession<T>(cwd: string, provider: SessionProvider, sessionId: string, use: (resolution: SessionResolution, run?: LockedRun) => T): T {
+    const key = sessionKey(provider, sessionId);
+    const checkout = checkoutAt(cwd);
+    const file = pointerFile(checkout, key);
+    const refuse = (reason: Extract<SessionResolution, { ok: false }>['reason']): T => use({ ok: false, reason });
+    const seen = file === null ? null : readPointer(file);
+    if (seen === null) return refuse('no-binding');
+    if (seen === undefined) return refuse('invalid-index');
+    const directory = safeDirectory(checkout.commonDir, ['awm', 'cycles', seen.runId], false);
+    if (directory === null) return refuse('invalid-index');
+    return withLock(path.join(directory, 'lock'), (assertHeld) => {
+        const pointer = readPointer(file!);
+        if (pointer === null) return refuse('no-binding');
+        if (pointer === undefined) return refuse('invalid-index');
+        // El puntero cambió de ejecución mientras se esperaba el lock.
+        if (pointer.runId !== seen.runId) return refuse('stale-generation');
+        const owner = readOwner(directory, pointer.runId);
+        if (!owner || !samePlace(owner.repository, checkout.repository) || !owner.sessions.includes(key)) return refuse('invalid-index');
+        if (owner.state !== 'bound') return refuse('not-bound');
+        if (owner.generation !== pointer.generation) return refuse('stale-generation');
+        try { assertRootPresent(owner.root); } catch { return refuse('destination-unavailable'); }
+        return use(
+            { ok: true, runId: owner.runId, generation: owner.generation, root: owner.root.path, auditPath: auditRelativePath(owner.runId) },
+            { directory, owner, assertHeld },
+        );
+    });
+}
+
 /**
  * Para hooks: desde cualquier checkout del mismo repositorio devuelve el destino
  * vinculado. Resolver no concede `resume` ni escritura al checkout que pregunta.
  */
 export function resolveSession(cwd: string, provider: SessionProvider, sessionId: string): SessionResolution {
-    return sanitized((): SessionResolution => {
-        const key = sessionKey(provider, sessionId);
-        const checkout = checkoutAt(cwd);
-        const file = pointerFile(checkout, key);
-        const pointer = file === null ? null : readPointer(file);
-        if (pointer === null) return { ok: false, reason: 'no-binding' };
-        if (pointer === undefined) return { ok: false, reason: 'invalid-index' };
-        const directory = safeDirectory(checkout.commonDir, ['awm', 'cycles', pointer.runId], false);
-        const owner = directory === null ? null : readOwner(directory, pointer.runId);
-        if (!owner || !samePlace(owner.repository, checkout.repository) || !owner.sessions.includes(key)) return { ok: false, reason: 'invalid-index' };
-        if (owner.state !== 'bound') return { ok: false, reason: 'not-bound' };
-        if (owner.generation !== pointer.generation) return { ok: false, reason: 'stale-generation' };
-        try { assertRootPresent(owner.root); } catch { return { ok: false, reason: 'destination-unavailable' }; }
-        return { ok: true, runId: owner.runId, generation: owner.generation, root: owner.root.path, auditPath: auditRelativePath(owner.runId) };
-    });
+    return sanitized(() => withSession(cwd, provider, sessionId, (resolution) => resolution));
 }
 
 /** Escritura desde un hook: resuelve la sesión y anexa solo en el destino vinculado. */
@@ -107,11 +127,9 @@ export function appendSessionEvents(
 ): AppendResult[] {
     return sanitized(() => {
         assertBatch(inputs);
-        const resolved = resolveSession(cwd, provider, sessionId);
-        if (!resolved.ok) throw new AuditError('invalid-session', `session binding is not usable: ${resolved.reason}`);
-        return lockedRun(checkoutAt(cwd), resolved.runId, ({ directory, owner }, assertHeld) => {
-            if (owner.state !== 'bound' || owner.generation !== resolved.generation) throw new AuditError('stale-generation', 'writer generation is stale');
-            return write(directory, owner, origin, withProducer(inputs, origin), assertHeld);
+        return withSession(cwd, provider, sessionId, (resolution, run) => {
+            if (!resolution.ok) throw new AuditError('invalid-session', `session binding is not usable: ${resolution.reason}`);
+            return write(run!.directory, run!.owner, origin, withProducer(inputs, origin), run!.assertHeld);
         });
     });
 }

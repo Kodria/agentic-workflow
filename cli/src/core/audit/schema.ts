@@ -86,7 +86,11 @@ const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}(?:\/[A-Za-z0-9][A-Za-z0-9
 /** `CTX-PROCESS-001`, `SRC-S4`, `SRC-CURSOR-HOOK`: palabras y, al final, un número corto. */
 const SOURCE_ID = /^(?:CTX|SRC)(?=-)(?:-[A-Z]{1,16}){0,3}(?:-[A-Z]{0,4}[0-9]{1,4})?$/;
 const MODEL_PART = '(?:[a-z]{1,12}|[0-9]{1,8}|[0-9][a-z]|v[0-9]{1,2})';
-const MODEL_ID = new RegExp(`^(?:claude|gpt|gemini|grok|composer|codex|o[0-9]|us\\.anthropic\\.claude)(?:[.:-]${MODEL_PART}){0,8}$`);
+const MODEL_ID = new RegExp(`^(?:claude|gpt|gemini|grok|composer|codex|o[0-9]|us\\.anthropic\\.claude)(?:[.:-]${MODEL_PART}){0,8}(?:\\[[0-9]{1,4}[km]\\])?$`);
+/** ID de una entrada del ledger (`generateLedgerEntryId`). */
+const LEDGER_ID = /^20[0-9]{6}T[0-9]{6}Z-[0-9a-f]{12}$/;
+/** Forma con la que el diseño (§3.2) refiere un hallazgo. */
+const FINDING_ID = /^[A-Za-z0-9._:-]{1,96}$/;
 const PLAN_NAME = '[a-z0-9]{1,20}(?:[.-][a-z0-9]{1,20})*';
 const PLAN_REF = new RegExp(`^docs/plans/(?:${PLAN_NAME}/){0,2}${PLAN_NAME}\\.md$`);
 const SEMVER = /^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[a-z]{1,12}(?:\.[0-9]{1,6})?)?$/;
@@ -120,6 +124,11 @@ const isLabel = (value: unknown): value is string =>
  * forma segura; si no, su huella. El de una excepción, que relaja una obligación, se rechaza.
  */
 export const sourceLabel = (value: unknown): string => (isLabel(value) ? value : opaqueRef(String(value)));
+/**
+ * Referencia persistida de un hallazgo: tal cual si es un ID del ledger o de forma
+ * segura; cualquier otro ID que admita el diseño entra solo como huella.
+ */
+export const findingRef = (value: string): string => (isDigest(value) || LEDGER_ID.test(value) || isSafeId(value) ? value : opaqueRef(value));
 /** Solo la forma; que el plan exista lo comprueba el escritor contra el checkout. */
 const isPlanRef = (value: unknown): value is string =>
     typeof value === 'string' && value.length <= 256 && PLAN_REF.test(value) && !looksSecret(value);
@@ -166,6 +175,7 @@ const slug = when((value) => isFlowStepId(value) && !looksSecret(value));
 const flowName = when((value) => isFlowId(value) && !looksSecret(value));
 const label = when((value) => isDigest(value) || isLabel(value));
 const planPath = when(isPlanRef);
+const findingId: Check = (value) => (typeof value === 'string' && FINDING_ID.test(value) ? findingRef(value) : undefined);
 /** Fase y paso del sobre: slug de flujo y además forma de ID. */
 const flowRef = when((value) => isFlowStepId(value) && isSafeId(value));
 const matching = (pattern: RegExp): Check => when((value) => typeof value === 'string' && value.length <= MAX_ID && pattern.test(value) && !looksSecret(value));
@@ -278,8 +288,8 @@ const SHAPES = {
     },
     'review.start': { reviewId: req(id), role: req(reviewRole), lens: opt(reviewLens), round: req(int(0, 1000)), candidateDigest: opt(digest) },
     'review.end': { reviewId: req(id), outcome: req(oneOf('clean', 'changes-requested', 'interrupted', 'no-response', 'unknown')) },
-    finding: { reviewId: req(id), findingId: req(id), severity: req(severity), defectClass: opt(defectClass), evidenceRef: opt(digest) },
-    resolution: { findingId: req(id), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(digest) },
+    finding: { reviewId: req(id), findingId: req(findingId), severity: req(severity), defectClass: opt(defectClass), evidenceRef: opt(digest) },
+    resolution: { findingId: req(findingId), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(digest) },
     context: { sourceIds: opt(list(sourceId)), retrievedIds: opt(list(sourceId)), bytes: opt(count), expansions: opt(count), policy: opt(contextPolicy), model: opt(matching(MODEL_ID)) },
     usage: {
         calls: opt(count), inputTokens: opt(count), outputTokens: opt(count), cacheReadTokens: opt(count), cacheWriteTokens: opt(count),
@@ -356,6 +366,8 @@ export function parseAuditEvent(raw: unknown): AuditEvent | undefined {
         const { type, producer, operationId, ordinal, phase, step, candidate, ids, data } = raw;
         const event = buildEvent(runId, origin as AuditOrigin, { type, producer, operationId, ordinal, phase, step, candidate, ids, data },
             { seq: seq as number, ts, branch: branch as string | null, commit: at as string | null });
+        // Una línea persistida es canónica: un ID que todavía habría que sustituir no lo es.
+        if (isPlain(data) && data.findingId !== event.data.findingId) return undefined;
         return event.eventId === eventId ? event : undefined;
     } catch {
         return undefined;

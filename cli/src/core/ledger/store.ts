@@ -80,6 +80,15 @@ function destinationExists(destination: string): boolean {
     }
 }
 
+function unsafeLedger(problem: string): Error {
+    return new Error(`unsafe ledger directory: ${problem}. Nothing was written. The ledger only writes to a real directory inside the project: `
+        + 'replace the link with a real directory (moving its files into it) and retry.');
+}
+
+function resolvesInside(root: string, directory: string): boolean {
+    try { return isWithin(root, fs.realpathSync(directory)); } catch { return false; }
+}
+
 /**
  * Append confinado al ledger del proyecto: `.awm` y `.awm/ledger` deben resolver
  * dentro del proyecto, la hoja no puede ser un enlace y una línea cortada no se
@@ -88,7 +97,9 @@ function destinationExists(destination: string): boolean {
 function appendLedgerLine(cwd: string, file: string, line: string): void {
     const projectRoot = fs.realpathSync(cwd);
     const awm = path.join(cwd, '.awm');
-    if (sourceExists(awm) && !isWithin(projectRoot, fs.realpathSync(awm))) throw new Error('unsafe ledger directory: .awm escapes its root');
+    if (sourceExists(awm) && !resolvesInside(projectRoot, awm)) throw unsafeLedger('.awm is a symbolic link that resolves outside the project');
+    const directory = path.dirname(file);
+    if (sourceExists(directory) && fs.lstatSync(directory).isSymbolicLink()) throw unsafeLedger('.awm/ledger is a symbolic link');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     assertSafeDirectory(path.dirname(file), projectRoot, 'root');
     if (sourceExists(file)) assertSafeLedgerSource(file, fs.realpathSync(path.dirname(file)));
@@ -98,7 +109,8 @@ function appendLedgerLine(cwd: string, file: string, line: string): void {
         if (!stat.isFile()) throw new Error('unsafe ledger source');
         const last = Buffer.alloc(1);
         const cut = stat.size > 0 && fs.readSync(fd, last, 0, 1, stat.size - 1) === 1 && last[0] !== 0x0a;
-        fs.writeSync(fd, `${cut ? '\n' : ''}${line}`);
+        // `writeFileSync` sobre el descriptor completa las escrituras parciales.
+        fs.writeFileSync(fd, `${cut ? '\n' : ''}${line}`);
     } finally {
         fs.closeSync(fd);
     }

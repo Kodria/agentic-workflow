@@ -16,9 +16,9 @@ import {
     locked, lockedRun, placeOf, stillThere, withProducer, write,
 } from './custody';
 import { openingEvents, type OpenRunOptions } from './flow-events';
-import { OWNER_SCHEMA, handle, isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place, type RunHandle } from './owner';
+import { OWNER_SCHEMA, claimsOnlyOthers, handle, isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place, type RunHandle } from './owner';
 import {
-    AuditError, CYCLE_PROTOCOL, MAX_AUDIT_BYTES, OBSERVABLE_TYPES, buildEvent, isRunId, serializeEvent, sha256, type AuditOrigin,
+    AuditError, CYCLE_PROTOCOL, MAX_AUDIT_BYTES, OBSERVABLE_TYPES, buildEvent, isRunId, sanitizeBranch, serializeEvent, sha256, type AuditOrigin,
 } from './schema';
 import { dropPointers, publishPointer } from './sessions';
 import { leafStat, publishExclusive, readBounded, replaceFile, safeDirectory, sanitized, syncLog, type AppendResult } from './store';
@@ -71,8 +71,15 @@ function assertUnowned(checkout: Checkout, runId: string, target: Place): void {
     const cycles = cyclesDir(checkout, true)!;
     for (const name of fs.readdirSync(cycles)) {
         if (!isRunId(name) || name === runId) continue;
-        const directory = safeDirectory(cycles, [name], false);
-        const other = directory === null ? null : readOwner(directory, name);
+        let other: Owner | null;
+        try {
+            const directory = safeDirectory(cycles, [name], false);
+            other = directory === null ? null : readOwner(directory, name);
+        } catch {
+            // Un registro ilegible ajeno solo se pasa por alto si consta que reclama otro lugar.
+            if (claimsOnlyOthers(path.join(cycles, name), target)) continue;
+            throw new AuditError('invalid-state', `cycle record of run ${name} is invalid and may own this destination; check <git-common-dir>/awm/cycles/${name} and move it aside`);
+        }
         if (!other || other.state === 'pending' || other.state === 'closed') continue;
         const root = other.transfer?.target ?? other.root;
         // Una raíz que ya no está en su ruta no posee nada: su identidad puede haberse reutilizado.
@@ -141,7 +148,8 @@ export function bindRun(cwd: string, runId: string, worktree: string): RunHandle
                 return handle(owner);
             }
             if (!samePlace(checkout.root, owner.emitter)) throw new AuditError('wrong-root', 'bind runs from the checkout that opened the run, not from another root');
-            assertBranch(checkout.root.path, owner.branch);
+            // Vincular el propio checkout admite la rama de ejecución creada tras `open` (diseño §4).
+            if (!samePlace(target.root, checkout.root)) assertBranch(checkout.root.path, owner.branch);
             const head = headSha(target.root.path);
             if (head === null || !isAncestor(target.root.path, owner.base, head)) throw new AuditError('invalid-destination', 'destination does not descend from the base of the run');
             assertUnowned(checkout, runId, target.root);
@@ -150,12 +158,11 @@ export function bindRun(cwd: string, runId: string, worktree: string): RunHandle
 
             const synced = syncLog(path.join(directory, 'queue.jsonl'), owner.cursor, runId, directory);
             owner.cursor = synced.cursor;
-            const from = environment(checkout.root.path);
             const to = environment(target.root.path);
             const generation = owner.generation + 1;
             const line = serializeEvent(buildEvent(runId, 'cli', {
                 type: 'custody.transfer', producer: 'cli', operationId: `bind-${generation}`,
-                data: { fromBranch: from.branch, toBranch: to.branch, fromCommit: headSha(checkout.root.path), toCommit: head, generation },
+                data: { fromBranch: sanitizeBranch(owner.branch), toBranch: to.branch, fromCommit: headSha(checkout.root.path), toCommit: head, generation },
             }, { ...to, seq: owner.cursor.seq + 1 }));
             owner.state = 'moving';
             owner.transfer = {
