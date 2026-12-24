@@ -244,7 +244,7 @@ function declaredLimitPolicy(input: AdmissionInput, sensors: RunOutput | undefin
  */
 function sealedSensors(input: AdmissionInput): { sensors: RunOutput; limited: boolean } | null {
     const phase = fs.existsSync(input.cwd) ? readPhaseState(input.cwd) : { frozen: false as const };
-    if (!phase.frozen || phase.state === 'legacy-complete') return null;
+    if (!phase.frozen || phase.state === 'legacy-complete' || phase.unproven) return null;
     const found = repoRoot(input.cwd);
     const root = found === null ? input.cwd : fs.realpathSync.native(found);
     // A closed cycle governs only its own plan: any other admission is new work.

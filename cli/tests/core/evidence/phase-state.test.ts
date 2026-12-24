@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
-import { readPhaseState } from '../../../src/core/evidence/phase-state';
+import { writeApproval } from '../../helpers/approval-fixture';
+import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
 import { makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { bad, posixOnly } from '../changes/helpers';
 
@@ -77,6 +78,8 @@ describe('cycle freeze reader (design 6.2)', () => {
         return runId;
     };
     const RECOVERY = { frozen: true, state: 'recovery' };
+    /** Recovery from an uncommitted mark alone: nothing ties it to a quality cycle. */
+    const UNPROVEN = { ...RECOVERY, unproven: true };
     const NEW = 'docs/plans/new-plan.md';
 
     describe('a plan marked complete with no state record and no run', () => {
@@ -99,7 +102,7 @@ describe('cycle freeze reader (design 6.2)', () => {
 
         it('present in no commit has no proven provenance', () => {
             mark(NEW, QA);
-            expect(phase()).toEqual(RECOVERY);
+            expect(phase()).toEqual(UNPROVEN);
         });
 
         it('that declares the new protocol has lost its seal', () => {
@@ -194,7 +197,7 @@ describe('cycle freeze reader (design 6.2)', () => {
         repo.git('checkout', '-q', '-b', 'feat/next');
         for (let index = 0; index < 64; index++) mark(`docs/plans/a-${String(index).padStart(2, '0')}.md`, 'work');
         mark('docs/plans/z-marked.md', QA);
-        expect(phase()).toEqual(RECOVERY);
+        expect(phase()).toEqual(UNPROVEN);
     });
 
     it('stays frozen on the base branch after the marker is committed while a run names the plan', () => {
@@ -256,10 +259,55 @@ describe('cycle freeze reader (design 6.2)', () => {
         for (let index = 0; index < 8; index++) mark(`docs/plans/a-${index}.md`, 'work', QA);
         const listed = jest.spyOn(fs, 'readdirSync');
         try {
-            expect(phase()).toEqual(RECOVERY);
+            expect(phase()).toEqual(UNPROVEN);
             const plans = listed.mock.calls.filter(([target]) => String(target).endsWith(path.join('docs', 'plans')));
             expect(plans.length).toBeLessThanOrEqual(2);
         } finally { listed.mockRestore(); }
+    });
+
+    it('a mark with no run, seal or protocol silences the hook but blocks no explicit request', () => {
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        mark(NEW, 'work', QA);
+        expect(phase()).toEqual(UNPROVEN);
+        expect(launchBlock(repo.root)).toBeNull();
+        mark(NEW, 'work', PROTOCOL, QA);
+        expect(launchBlock(repo.root)).toBe('recovery');
+    });
+
+    describe('the branch of a sealed run', () => {
+        const sealedRun = (): string => {
+            repo.git('checkout', '-q', '-b', 'feat/sealed');
+            repo.git('commit', '-q', '--allow-empty', '-m', 'work');
+            const runId = execute();
+            writeApproval(repo.root, runId, repo.git('rev-parse', 'HEAD'));
+            state('sealed', runId);
+            return runId;
+        };
+
+        it('keeps its freeze when it is renamed', () => {
+            sealedRun();
+            repo.git('branch', '-m', 'feat/renamed');
+            expect(phase()).toEqual({ frozen: true, state: 'sealed' });
+            expect(launchBlock(repo.root)).toBe('sealed');
+        });
+
+        it('does not freeze new work on a branch cut from it', () => {
+            sealedRun();
+            repo.git('checkout', '-q', '-b', 'feat/other');
+            expect(phase()).toEqual({ frozen: false });
+        });
+
+        it.each(['merge', 'squash'])('does not freeze the base once it arrived by %s and the branch is gone', (how) => {
+            const base = repo.git('rev-parse', '--abbrev-ref', 'HEAD');
+            sealedRun();
+            repo.git('checkout', '-q', base);
+            if (how === 'merge') repo.git('merge', '-q', '--no-ff', '-m', 'merge', 'feat/sealed');
+            else repo.git('commit', '-q', '--allow-empty', '-m', 'squashed');
+            repo.git('branch', '-q', '-D', 'feat/sealed');
+            expect(phase()).toEqual({ frozen: false });
+            repo.git('checkout', '-q', '-b', 'feat/after');
+            expect(phase()).toEqual({ frozen: false });
+        });
     });
 
     it('works outside a repository and rejects a non-directory argument', () => {

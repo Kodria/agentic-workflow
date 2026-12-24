@@ -11,12 +11,13 @@ import { readRun } from '../audit/read';
 import { isRunId } from '../audit/schema';
 import { leafStat, readBounded, safeDirectory } from '../audit/store';
 import { isRegularFileInside, type Listings } from '../changes/fs-safe';
-import { currentBranch, headSha, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
+import { currentBranch, headSha, isAncestor, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
 import { readApproval } from './approval-record';
 import { markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
-export type PhaseReading = { frozen: false } | { frozen: true; state: FrozenState };
+/** `unproven`: una marca sin ejecución, sello ni protocolo. Calla el hook, no una petición explícita. */
+export type PhaseReading = { frozen: false } | { frozen: true; state: FrozenState; unproven?: true };
 
 const SCHEMA = 'awm-phase-state/v1';
 const STATES = ['active', 'sealing', 'sealed', 'closed'] as const;
@@ -54,6 +55,30 @@ function storedState(directory: string, runId: string): StoredState | null {
 }
 
 /**
+ * Un sello cuya rama ya no existe sigue siendo de este checkout si es la misma línea renombrada:
+ * HEAD contiene el commit sellado y todavía no ha llegado a la base. Entregado (por merge o squash)
+ * o ajeno, es historia de otro trabajo. Sin sello legible con que comprobarlo, sigue rigiendo.
+ */
+function renamedSeal(root: string, runId: string, branch: string): boolean {
+    if (runGit(root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]) !== null) return false;
+    const directory = safeDirectory(root, [...CYCLES, runId], false);
+    if (directory === null) return false;
+    let commit: string | undefined;
+    try {
+        const state = storedState(directory, runId);
+        if (state !== 'sealing' && state !== 'sealed') return false;
+        commit = readApproval(root, runId)?.commit;
+    } catch {
+        return true;
+    }
+    const head = headSha(root);
+    if (commit === undefined || head === null) return true;
+    if (!isAncestor(root, commit, head)) return false;
+    const base = resolveBaseCommit(root);
+    return base === null || (currentBranch(root) !== base.base.replace(/^origin\//, '') && !isAncestor(root, commit, base.sha));
+}
+
+/**
  * Las ejecuciones reservadas en este checkout bajo otra rama: su fase es de aquel trabajo, no del
  * actual. Sin rama en alguno de los dos lados, o sin reserva legible, no se descarta ninguna.
  */
@@ -67,7 +92,8 @@ function otherBranchRuns(root: string): Set<string> {
         for (const runId of fs.readdirSync(cycles).filter(isRunId)) {
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
-                if (owner !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)) others.add(runId);
+                if (owner !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)
+                    && !renamedSeal(root, runId, owner.branch)) others.add(runId);
             } catch { /* una reserva ilegible no descarta nada */ }
         }
     } catch { /* fuera de un repositorio no hay reservas */ }
@@ -151,7 +177,7 @@ function markedAt(root: string, revision: string | null, name: string): boolean 
 }
 
 /** Los planes marcados ahora y sin marca en `from`: los que se completaron desde esa revisión. */
-function markedSince(root: string, from: string | null): string[] {
+function markedSince(root: string, from: string | null, listings: Listings = new Map()): string[] {
     if (!fs.existsSync(path.join(root, ...PLANS.split('/')))) return [];
     const list = (args: string[]): string => {
         const out = runGit(root, args);
@@ -164,7 +190,6 @@ function markedSince(root: string, from: string | null): string[] {
         list(['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', PLANS]),
     ].join('').split('\0').filter((name) => name.endsWith('.md'));
     // Un solo listado por directorio para todos los planes cambiados.
-    const listings: Listings = new Map();
     return [...new Set(listed)].filter((name) => markersOf(root, name, listings)?.qa === true && !markedAt(root, from, name));
 }
 
@@ -218,12 +243,16 @@ function underRun(root: string, states: Map<string, StoredState>, run: OpenRun &
 /** Sin ejecución abierta gobiernan los planes que la rama marcó desde su base. */
 function withoutRun(root: string, states: Map<string, StoredState>): PhaseReading {
     let legacy = false;
-    for (const plan of repoRoot(root) === null ? [] : markedSince(root, branchBase(root))) {
+    let unproven = false;
+    const listings: Listings = new Map();
+    for (const plan of repoRoot(root) === null ? [] : markedSince(root, branchBase(root), listings)) {
         if (sealedFor(root, states, plan)) continue;
         // El protocolo nuevo registra el sello antes de marcar, y una marca sin commit no acredita procedencia.
-        if (markersOf(root, plan)?.protocol === true || !markedAt(root, 'HEAD', plan)) return frozen('recovery');
-        legacy = true;
+        if (markersOf(root, plan, listings)?.protocol === true) return frozen('recovery');
+        if (markedAt(root, 'HEAD', plan)) legacy = true;
+        else unproven = true;
     }
+    if (unproven) return { frozen: true, state: 'recovery', unproven: true };
     if ([...states.values()].includes('closed')) return frozen('closed');
     return legacy ? frozen('legacy-complete') : { frozen: false };
 }
@@ -258,5 +287,5 @@ export function launchBlock(cwd: string): FrozenState | null {
     // Un directorio que no existe lo diagnostica quien iba a usarlo.
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
     const phase = readPhaseState(cwd);
-    return phase.frozen && phase.state !== 'closed' && phase.state !== 'legacy-complete' ? phase.state : null;
+    return phase.frozen && !phase.unproven && phase.state !== 'closed' && phase.state !== 'legacy-complete' ? phase.state : null;
 }

@@ -8,6 +8,7 @@ import { closeRun } from '../../../src/core/audit/binding';
 import fs from 'fs';
 import path from 'path';
 import { makeRequestRepo } from '../../helpers/request-fixture';
+import { makeAuditRepo } from '../../helpers/audit-fixture';
 import type { PlanValidationReport } from '../../../src/core/plan/types';
 import { emptyState } from '../../../src/core/journal/types';
 import type { ApprovedPolicy, CapabilityReceipt, RuntimeKey } from '../../../src/core/model-policy/types';
@@ -585,6 +586,23 @@ describe('bound approval: declared-limited admission', () => {
             put('docs/plans/new.md', '# New\n\n<!-- AWM:PROTOCOL quality-evidence/v1 -->\n');
             expect(await admit('docs/plans/new.md')).toMatchObject({ state: 'admitted', sensorEvidence: 'declared-limited' });
         });
+    });
+
+    it('a mark with no run, seal or protocol changes nothing for admission', async () => {
+        const repo = makeAuditRepo();
+        try {
+            repo.git('checkout', '-q', '-b', 'feat/next');
+            fs.mkdirSync(path.join(repo.root, 'docs', 'plans'), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, 'docs', 'plans', 'x.md'), '# Plan\n<!-- awm-qa-complete: 2026-12-24 -->\n');
+            const launched = jest.fn(async () => ({ sensors: [], overall: 'pass' as const }));
+            await admitRegistryPlan(
+                { plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true },
+                { listRegistries: () => [], runSensors: launched },
+            );
+            expect(launched).toHaveBeenCalledTimes(1);
+        } finally {
+            repo.cleanup();
+        }
     });
 
     describe('after the seal', () => {
