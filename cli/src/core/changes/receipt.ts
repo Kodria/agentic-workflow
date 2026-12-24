@@ -276,7 +276,8 @@ function extractMeasurements(sensors: SensorResult[]): Record<string, SensorRece
     const out: Record<string, SensorReceiptMeasurement> = {};
     for (const sensor of sensors) {
         const m = sensor.measurement;
-        if (!m || typeof m !== 'object') continue;
+        // Without the whole content measured, this sensor gets no measurement and late paths stay strict (RF-4.6).
+        if (!m || typeof m !== 'object' || m.unobserved) continue;
         if (!Array.isArray(m.inputs) || m.inputs.length === 0) continue;
         if (!isPackageRootRel(m.packageRootRel)) continue;
         if (!isSha256Digest(m.inputDigest) || !isSha256Digest(m.sensorFingerprint)) continue;
@@ -453,7 +454,7 @@ export function isRootManifest(root: string, manifestPath: unknown): boolean {
 /**
  * R2.2b/R2.2c: the receipt of a `sensors run`. On top of finalizeReceipt, a receipt certifies the WHOLE declared sensor set or
  * nothing: none is written when no sensor ran (an empty list), when the run dropped part of the manifest (schema-invalid entries,
- * pack drift), when the verdict is `not_certified`, nor when the manifest that ran is not the repository root's (a receipt is
+ * pack drift), when the verdict is `not_certified`, when a sensor did not finish, nor when the manifest that ran is not the repository root's (a receipt is
  * keyed by commit only, so the manifests of a monorepo's packages would overwrite each other). Returns '' on success, or one
  * stderr line that says which case applies. Never throws.
  */
@@ -466,6 +467,8 @@ export function finalizeRunReceipt(pre: Precondition, output: Pick<RunOutput, 'o
         if (Array.isArray(output.invalidEntries) && output.invalidEntries.length > 0) return withheld('some sensor entries of the manifest were invalid and skipped, so the verdict does not cover it');
         if (output.packDrift !== undefined && output.packDrift !== null) return withheld('the manifest is on the generic fallback while the tree has real stack indicators (pack drift)');
         if (output.overall === 'not_certified') return withheld('the verdict was not certified (not_certified)');
+        // A baseline can leave `pass` on a run that was cut short; its absence of findings proves nothing (CAC-03).
+        if (output.sensors.some((sensor) => sensor !== null && typeof sensor === 'object' && sensor.incomplete)) return withheld('a sensor did not finish, so the run certified nothing for it');
         if (!isRootManifest(pre.root, output.manifestPath)) return withheld("the manifest that ran is not the repository root's .awm/sensors.json (a receipt certifies a whole commit)");
         return finalizeReceipt(pre, output, deps);
     } catch (error) {

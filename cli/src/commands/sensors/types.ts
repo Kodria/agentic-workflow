@@ -123,6 +123,8 @@ export type SensorMeasurement = {
     sensorFingerprint: string;
     /** Repo-root POSIX paths hashed into `inputDigest` (inputs matches ∪ cache always-measured). */
     measuredPaths: string[];
+    /** Some input content was not covered: the measurement is kept, no guarantee is derived from it (CAC-01). */
+    unobserved?: true;
     /**
      * Validate always-measured paths for this sensor (RF-2.12 validate set), including
      * baseline.json. Merged into the receipt's `alwaysMeasuredPaths`.

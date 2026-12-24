@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { writeFileAtomic } from '../../core/atomic-file';
 import { esc, isSingleLine } from '../../core/changes/text-safety';
+import { decideReuse, observedEnvironment, type ReuseDecision, type ReuseReceipt } from '../../core/evidence/eligibility';
 import type { SensorError, SensorResult } from './types';
 
 const MAX_CACHE_BYTES = 1024 * 1024;
@@ -27,6 +28,8 @@ export type ResultCacheRecord = {
     originCommit: string | null;
     originDirty: boolean;
     raw: ResultCacheRaw;
+    /** Digest of the rest of the entry, added on write. An entry without it is never reused. */
+    integrity?: string;
 };
 
 export type ResultCacheLookup = {
@@ -34,6 +37,8 @@ export type ResultCacheLookup = {
     projectKey: string;
     sensorFingerprint: string;
     inputDigest: string;
+    /** The guarantee the live preparation gives this sensor; a result obtained under another one does not answer. */
+    certification?: SensorResult['certification'];
 };
 
 function runsDir(root: string): string {
@@ -169,6 +174,8 @@ export function computeSensorFingerprint(parts: {
     cacheMode?: 'full' | 'slice';
     sliceCommand?: unknown;
     slicePathsDigest?: string;
+    /** The parser that turns the tool output into the verdict. */
+    formatter?: string | null;
 }, opts?: { allowMissingLiveVersions?: boolean }): string | null {
     if (!parts || typeof parts !== 'object') throw new Error('fingerprint parts must be an object');
     if (typeof parts.cliVersion !== 'string' || parts.cliVersion.length === 0) throw new Error('cliVersion must be a nonempty string');
@@ -195,6 +202,8 @@ export function computeSensorFingerprint(parts: {
         inputs: [...parts.inputs].sort(),
         toolVersion: toolOk ? parts.toolVersion : null,
         runtimeVersion: runtimeOk ? parts.runtimeVersion : null,
+        formatter: parts.formatter ?? null,
+        environment: observedEnvironment(),
         ...(mode === 'slice'
             ? {
                 cacheMode: 'slice' as const,
@@ -274,6 +283,20 @@ export function toCacheRaw(result: SensorResult): ResultCacheRaw {
     };
 }
 
+function integrityOf(record: ResultCacheRecord): string {
+    const canonical = JSON.stringify([
+        record.schema, record.sensorId, record.projectKey, record.sensorFingerprint, record.inputDigest, record.originCommit, record.originDirty,
+        record.raw,
+    ]);
+    return `sha256:${crypto.createHash('sha256').update(canonical).digest('hex')}`;
+}
+
+/** The entry as it goes to disk. Unkeyed: it detects corruption and partial edits, not an author. */
+export function sealResultCacheRecord(record: ResultCacheRecord): ResultCacheRecord {
+    const { integrity: _previous, ...body } = record;
+    return { ...body, integrity: integrityOf(body) };
+}
+
 export function writeResultCache(gitRoot: string, record: ResultCacheRecord): string {
     if (typeof gitRoot !== 'string' || gitRoot.length === 0) throw new Error('cache root must be a nonempty string');
     const problem = cacheProblem(record);
@@ -299,7 +322,7 @@ export function writeResultCache(gitRoot: string, record: ResultCacheRecord): st
         sensorFingerprint: record.sensorFingerprint,
         inputDigest: record.inputDigest,
     };
-    const content = JSON.stringify(record, null, 2) + '\n';
+    const content = JSON.stringify(sealResultCacheRecord(record), null, 2) + '\n';
     if (Buffer.byteLength(content) > MAX_CACHE_BYTES) throw new Error('invalid result cache: larger than the size read accepts');
     assertNoSymlinkChain(gitRoot);
     fs.mkdirSync(runsDir(gitRoot), { recursive: true, mode: 0o700 });
@@ -311,41 +334,79 @@ export function writeResultCache(gitRoot: string, record: ResultCacheRecord): st
     return file;
 }
 
-/** Validated cache read (RF-2.15). Any invalid/tampered entry is a miss. */
-export function readResultCache(gitRoot: string, lookup: ResultCacheLookup): ResultCacheRecord | null {
-    if (typeof gitRoot !== 'string' || gitRoot.length === 0) return null;
-    if (!lookup || typeof lookup !== 'object') return null;
-    if (typeof lookup.sensorId !== 'string' || typeof lookup.projectKey !== 'string') return null;
-    if (typeof lookup.sensorFingerprint !== 'string' || typeof lookup.inputDigest !== 'string') return null;
-    let raw: string;
+export type CachedResult = { decision: ReuseDecision; record: ResultCacheRecord | null };
+
+/** Why an entry could not be turned into a result to compare: absent, or present and not trustworthy. */
+function loadEntry(gitRoot: string, lookup: ResultCacheLookup): ResultCacheRecord | 'corrupt' | null {
+    let bytes: Buffer;
     try {
         assertNoSymlinkChain(gitRoot);
         const file = path.join(runsDir(gitRoot), cacheFileName(lookup));
         const stat = fs.lstatSync(file);
-        if (!stat.isFile() || stat.size > MAX_CACHE_BYTES) return null;
-        raw = fs.readFileSync(file, 'utf8');
-    } catch {
-        return null;
+        if (!stat.isFile() || stat.size > MAX_CACHE_BYTES) return 'corrupt';
+        bytes = fs.readFileSync(file);
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'corrupt';
     }
     let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { return null; }
-    if (cacheProblem(parsed) !== null) return null;
+    try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { return 'corrupt'; }
+    if (cacheProblem(parsed) !== null) return 'corrupt';
     const record = parsed as ResultCacheRecord;
     if (record.sensorId !== lookup.sensorId
         || record.projectKey !== lookup.projectKey
         || record.sensorFingerprint !== lookup.sensorFingerprint
-        || record.inputDigest !== lookup.inputDigest) return null;
-    if (record.raw.name !== record.sensorId || record.raw.name !== lookup.sensorId) return null;
+        || record.inputDigest !== lookup.inputDigest) return 'corrupt';
+    if (record.raw.name !== record.sensorId) return 'corrupt';
+    if (record.integrity !== undefined && record.integrity !== integrityOf(record)) return 'corrupt';
     // RF-2.15/2.4: structural validity is not enough — reject uncacheable raw payloads.
-    const asResult: SensorResult = {
-        name: record.raw.name,
-        status: record.raw.status,
-        errors: record.raw.errors,
-        ...(record.raw.failureKind ? { failureKind: record.raw.failureKind } : {}),
-        ...(record.raw.incomplete ? { incomplete: record.raw.incomplete } : {}),
-        ...(record.raw.certification ? { certification: record.raw.certification } : {}),
-        ...(record.raw.skipReason ? { skipReason: record.raw.skipReason } : {}),
-    };
-    if (!canCacheRawResult(asResult)) return null;
+    if (!canCacheRawResult(record.raw as SensorResult)) return 'corrupt';
     return record;
+}
+
+/** What the entry records, in the terms of the common rule. An entry is only written for a run whose inputs did not move. */
+function receiptOf(record: ResultCacheRecord): ReuseReceipt {
+    const observed = record.integrity !== undefined;
+    return {
+        command: record.sensorFingerprint,
+        cwd: record.projectKey,
+        scope: record.sensorFingerprint,
+        guarantee: record.raw.certification ?? 'none',
+        environment: record.sensorFingerprint,
+        inputsBefore: record.inputDigest,
+        inputsAfter: observed ? record.inputDigest : null,
+        baseline: null,
+        termination: observed ? 'exited' : null,
+        outcome: record.raw.status === 'pass' ? 'success' : 'findings',
+        ran: true,
+    };
+}
+
+/**
+ * Validated cache read (RF-2.15) under the common equivalence rule. The entry holds the raw
+ * measurement: the caller applies the current baseline to it. The fingerprint covers command,
+ * selection, tool, runtime, platform and formatter, so it stands for all of them here.
+ */
+export function decideCachedResult(gitRoot: string, lookup: ResultCacheLookup): CachedResult {
+    const invalid = typeof gitRoot !== 'string' || gitRoot.length === 0 || !lookup || typeof lookup !== 'object'
+        || [lookup.sensorId, lookup.projectKey, lookup.sensorFingerprint, lookup.inputDigest].some((v) => typeof v !== 'string');
+    if (invalid) throw new Error('cache lookup requires a root, sensorId, projectKey, sensorFingerprint and inputDigest');
+    const entry = loadEntry(gitRoot, lookup);
+    const decision = decideReuse(
+        {
+            command: lookup.sensorFingerprint,
+            cwd: lookup.projectKey,
+            scope: lookup.sensorFingerprint,
+            guarantee: lookup.certification ?? 'none',
+            accepts: 'findings',
+        },
+        { environment: lookup.sensorFingerprint, inputs: lookup.inputDigest, baseline: null },
+        entry === null || entry === 'corrupt' ? entry : receiptOf(entry),
+    );
+    if (!decision.reusable || entry === null || entry === 'corrupt') return { decision, record: null };
+    const { integrity: _integrity, ...record } = entry;
+    return { decision, record };
+}
+
+export function readResultCache(gitRoot: string, lookup: ResultCacheLookup): ResultCacheRecord | null {
+    return decideCachedResult(gitRoot, lookup).record;
 }

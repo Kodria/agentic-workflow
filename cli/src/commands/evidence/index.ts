@@ -8,13 +8,18 @@ import {
   assertSafeRepoRel,
   boundResultSummary,
   computeCandidateContentDigest,
+  decideMechanicalReuse,
+  mechanicalDependencyDigest,
+  mechanicalEnvironment,
   readMechanicalRunEvidenceFile,
   redactMechanicalArgv,
   resolveHeadCommit,
   resolveScopePaths,
   sealMechanicalRunEvidence,
   writeMechanicalRunEvidence,
+  type MechanicalRunObservation,
 } from '../../core/evidence/mechanical-run';
+import type { ReuseDecision } from '../../core/evidence/eligibility';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch, listEntries } from '../../core/ledger/store';
 import type { JournalState } from '../../core/journal/types';
@@ -213,7 +218,7 @@ function captureChild(
   argv: string[],
   cwd: string,
   timeoutMs: number = DEFAULT_EVIDENCE_TIMEOUT_MS,
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+): Promise<{ exitCode: number; termination: MechanicalRunObservation['termination']; stdout: string; stderr: string }> {
   if (!Array.isArray(argv) || argv.length === 0) throw new Error('command argv is required');
   if (argv.some((a) => typeof a !== 'string' || a.includes('\0'))) throw new Error('argv is invalid');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error('timeoutMs must be a positive safe integer');
@@ -232,7 +237,7 @@ function captureChild(
         detached: !isWindowsNative(),
       });
     } catch {
-      resolve({ exitCode: 127, stdout: '', stderr: '' });
+      resolve({ exitCode: 127, termination: 'spawn-failed', stdout: '', stderr: '' });
       return;
     }
     const stdoutChunks: Buffer[] = [];
@@ -240,6 +245,7 @@ function captureChild(
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
+    let timedOut = false;
     const take = (chunks: Buffer[], seen: { n: number }, chunk: Buffer): void => {
       if (seen.n >= MAX_CAPTURE_BYTES) return;
       const piece = chunk.subarray(0, MAX_CAPTURE_BYTES - seen.n);
@@ -250,13 +256,15 @@ function captureChild(
     const stderrSeen = { n: 0 };
     child.stdout?.on('data', (chunk: Buffer) => { take(stdoutChunks, stdoutSeen, chunk); stdoutBytes = stdoutSeen.n; });
     child.stderr?.on('data', (chunk: Buffer) => { take(stderrChunks, stderrSeen, chunk); stderrBytes = stderrSeen.n; });
-    const finish = (exitCode: number) => {
+    const finish = (exitCode: number, ended: MechanicalRunObservation['termination']) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
       resolve({
         exitCode,
+        // A child that traps the deadline signal and exits 0 still did not finish on its own.
+        termination: timedOut ? 'timeout' : ended,
         stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8'),
         stderr: Buffer.concat(stderrChunks, stderrBytes).toString('utf8'),
       });
@@ -264,20 +272,21 @@ function captureChild(
     let killTimer: ReturnType<typeof setTimeout> = setTimeout(() => {}, 0);
     clearTimeout(killTimer);
     const timer = setTimeout(() => {
+      timedOut = true;
       const pid = child.pid;
       if (pid !== undefined) killTree(pid, 'SIGTERM');
       killTimer = setTimeout(() => {
         if (pid !== undefined) killTree(pid, 'SIGKILL');
-        finish(124);
+        finish(124, 'timeout');
       }, 1_000);
     }, timeoutMs);
-    child.on('error', () => finish(127));
+    child.on('error', () => finish(127, 'spawn-failed'));
     child.on('exit', (code, signal) => {
       if (signal === 'SIGTERM' || signal === 'SIGKILL') {
-        finish(124);
+        finish(124, 'signal');
         return;
       }
-      finish(typeof code === 'number' && code >= 0 && code <= 255 ? code : 1);
+      finish(typeof code === 'number' && code >= 0 && code <= 255 ? code : 1, signal ? 'signal' : 'exited');
     });
   });
 }
@@ -327,10 +336,18 @@ export async function runEvidenceRun(input: {
     // rewrite the identity the receipt claims to observe.
     const contentDigest = computeCandidateContentDigest(rootReal, resolved.length > 0 ? resolved : undefined);
     const headCommit = resolveHeadCommit(rootReal);
+    const dependencyDigest = mechanicalDependencyDigest(rootReal, cwd);
+    const environment = mechanicalEnvironment(input.argv);
     const started = Date.now();
     const ranAt = new Date(started).toISOString();
     const child = await captureChild(input.argv, cwd, input.timeoutMs ?? DEFAULT_EVIDENCE_TIMEOUT_MS);
     const durationMs = Math.max(0, Date.now() - started);
+    // The same selection measured again: a run that changed it was not a read of it.
+    let contentDigestAfter: string | null = null;
+    try {
+      const after = declared.length > 0 ? resolveScopePaths(rootReal, declared) : resolved;
+      contentDigestAfter = computeCandidateContentDigest(rootReal, after.length > 0 ? after : undefined);
+    } catch { /* unmeasurable after the run: the receipt carries no read guarantee */ }
     const sealed = sealMechanicalRunEvidence({
       ranAt,
       durationMs,
@@ -340,6 +357,7 @@ export async function runEvidenceRun(input: {
       exitCode: child.exitCode,
       resultSummary: boundResultSummary(child.stdout, child.stderr),
       scope: { declared, resolved },
+      observed: { termination: child.termination, contentDigestAfter, dependencyDigest, environment },
     });
     const receiptPath = writeMechanicalRunEvidence(rootReal, sealed);
     return { code: child.exitCode, stdout: `${receiptPath}\n`, stderr: '', receiptPath };
@@ -348,7 +366,13 @@ export async function runEvidenceRun(input: {
   }
 }
 
-export type EvidenceVerifyResult = { code: 0 | 2; stdout: string; stderr: string };
+export type EvidenceVerifyResult = {
+  code: 0 | 2;
+  stdout: string;
+  stderr: string;
+  /** On a match only: whether the receipt may also stand for a new run. `match` itself does not say so. */
+  reuse?: ReuseDecision;
+};
 
 /**
  * Contrast a MechanicalRunEvidence receipt with the current candidate (RF-3.9 / P7 / RF-E.1).
@@ -359,6 +383,8 @@ export function runEvidenceVerify(input: {
   receiptPath: string;
   expectArgv?: string[];
   expectCwd?: string;
+  /** Declared selection the reuse decision is asked for; omitted asks for the whole tree. */
+  expectScope?: string[];
 }): EvidenceVerifyResult {
   const mismatch = (reason: string): EvidenceVerifyResult => ({
     code: 2,
@@ -418,7 +444,8 @@ export function runEvidenceVerify(input: {
     }
     const currentDigest = computeCandidateContentDigest(rootReal, scopePaths);
     if (currentDigest !== evidence.candidate.contentDigest) return mismatch('contentDigest');
-    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '' };
+    const reuse = decideMechanicalReuse(rootReal, evidence, { argv: input.expectArgv, cwd: expectedCwd, scope: input.expectScope ?? [] });
+    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '', reuse };
   } catch (error) {
     return mismatch(/integrity/i.test((error as Error).message) ? 'integrity' : 'absent');
   }

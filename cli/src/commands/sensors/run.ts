@@ -110,6 +110,10 @@ type CachePlan = {
      * attach for schema-2 receipts (RF-4.6) but cache read/write stay disabled.
      */
     cacheable: boolean;
+    /** Some input content is not covered by the digest (CAC-01). */
+    unobserved: boolean;
+    /** Recomputes the fingerprint of the resolved slice files after the run; null for full-gate plans. */
+    slicePathsUnchanged: (() => boolean) | null;
 };
 
 type PreparedSlot = {
@@ -208,6 +212,11 @@ function buildCachePlan(args: {
     if (cacheMode === 'slice') {
         if (!args.sliceCommand || !Array.isArray(args.slicePaths)) return null;
     }
+    const sliceDigest = (): string => digestSortedSlicePaths(args.slicePaths as string[], {
+        root: args.packageRoot,
+        deletedPaths: args.sliceDeletedPaths,
+    });
+    const slicePathsDigest = cacheMode === 'slice' ? sliceDigest() : undefined;
     const fingerprintParts = {
         variantId: args.liveState?.variantId ?? args.variant?.id ?? null,
         command,
@@ -216,15 +225,9 @@ function buildCachePlan(args: {
         inputs: args.inputGlobs,
         toolVersion,
         runtimeVersion,
+        formatter: args.variant?.formatter,
         ...(cacheMode === 'slice'
-            ? {
-                cacheMode: 'slice' as const,
-                sliceCommand: args.sliceCommand,
-                slicePathsDigest: digestSortedSlicePaths(args.slicePaths as string[], {
-                    root: args.packageRoot,
-                    deletedPaths: args.sliceDeletedPaths,
-                }),
-            }
+            ? { cacheMode: 'slice' as const, sliceCommand: args.sliceCommand, slicePathsDigest }
             : {}),
     };
     // Cache requires live versions (RF-2.10). Receipt measurements still need a fingerprint
@@ -275,7 +278,9 @@ function buildCachePlan(args: {
         alwaysMeasuredRepoRels,
         measuredPaths: digest.matchedPaths,
         validateAlwaysMeasuredRepoRels,
-        cacheable: cacheFingerprint !== null,
+        cacheable: cacheFingerprint !== null && digest.unobserved.length === 0,
+        unobserved: digest.unobserved.length > 0,
+        slicePathsUnchanged: slicePathsDigest === undefined ? null : () => sliceDigest() === slicePathsDigest,
     };
 }
 
@@ -287,6 +292,7 @@ function measurementFromPlan(plan: CachePlan): SensorMeasurement {
         sensorFingerprint: plan.sensorFingerprint,
         measuredPaths: [...plan.measuredPaths],
         alwaysMeasuredPaths: [...plan.validateAlwaysMeasuredRepoRels],
+        ...(plan.unobserved ? { unobserved: true as const } : {}),
     };
 }
 
@@ -311,6 +317,7 @@ async function runPreparedSlot(
             projectKey: cachePlan.projectKey,
             sensorFingerprint: cachePlan.sensorFingerprint,
             inputDigest: cachePlan.inputDigest,
+            certification: execution.certification,
         });
         if (cached) {
             const raw: SensorResult = {
@@ -371,7 +378,7 @@ async function runPreparedSlot(
             inputGlobs: cachePlan.inputGlobs,
             alwaysMeasuredRepoRels: cachePlan.alwaysMeasuredRepoRels,
         });
-        if (after.ok && after.digest === cachePlan.inputDigest) {
+        if (after.ok && after.digest === cachePlan.inputDigest && after.unobserved.length === 0 && (cachePlan.slicePathsUnchanged?.() ?? true)) {
             const state = gitState(cachePlan.gitRoot, true);
             const originCommit = state.kind === 'ok' ? state.commit : null;
             const originDirty = state.kind === 'ok' ? state.dirty : true;

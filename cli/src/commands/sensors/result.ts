@@ -160,6 +160,19 @@ export function interpretResult(
     raw: ExecResult,
     opts?: InterpretResultOpts,
 ): SensorResult {
+    const result = interpretExited(prepared, raw, opts);
+    // A process killed from outside did not finish: whatever it printed proves no absence.
+    if (raw.signal && !raw.timedOut && !raw.overflowed && result.status === 'fail') {
+        return { ...result, incomplete: `terminated by ${raw.signal} — the run did not finish` };
+    }
+    return result;
+}
+
+function interpretExited(
+    prepared: PreparedSensorExecution,
+    raw: ExecResult,
+    opts?: InterpretResultOpts,
+): SensorResult {
     validatePrepared(prepared);
     if (!raw || typeof raw !== 'object' || !Number.isSafeInteger(raw.elapsedMs) || raw.elapsedMs < 0) throw new Error('execution result requires a non-negative safe-integer elapsedMs');
     const execution = executionEvidence(prepared, raw.elapsedMs);

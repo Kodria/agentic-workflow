@@ -393,4 +393,130 @@ describe('inputs digest (RF-2.1, RF-2.12, RF-1.6)', () => {
         expect(contrib?.kind).toBe('absent');
         expect(contrib?.marker).toBe(ABSENT_MARKER);
     });
+
+    describe('effective inputs (CAC-01)', () => {
+        const commitAll = (root: string) => { git(root, ['add', '-A']); git(root, ['commit', '-qm', 'x']); };
+        const digestOf = (root: string, globs: string[], packageRoot = root, always: string[] = []) => {
+            const result = computeCacheInputDigest({ gitRoot: root, packageRoot, inputGlobs: globs, alwaysMeasuredRepoRels: always });
+            if (!result.ok) throw new Error('digest failed');
+            return result;
+        };
+        const write = (root: string, rel: string, content: string) => {
+            fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+            fs.writeFileSync(path.join(root, rel), content);
+        };
+
+        it('a new, renamed or deleted file invalidates only the obligation that declares it', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'src/a.ts', 'a');
+            write(root, 'docs/a.md', 'd');
+            commitAll(root);
+            const code = () => digestOf(root, ['src/**']).digest;
+            const docs = () => digestOf(root, ['docs/**']).digest;
+            const [code0, docs0] = [code(), docs()];
+            write(root, 'src/b.ts', 'b');
+            const code1 = code();
+            expect(code1).not.toBe(code0);
+            fs.renameSync(path.join(root, 'src', 'b.ts'), path.join(root, 'src', 'c.ts'));
+            expect(code()).not.toBe(code1);
+            fs.unlinkSync(path.join(root, 'src', 'a.ts'));
+            fs.unlinkSync(path.join(root, 'src', 'c.ts'));
+            expect(code()).not.toBe(code0);
+            expect(docs()).toBe(docs0);
+        });
+
+        it('the lockfile of the workspace above the package is an input of the package', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'package-lock.json', '{"v":1}');
+            write(root, 'packages/a/src/a.ts', 'a');
+            commitAll(root);
+            const packageRoot = path.join(root, 'packages', 'a');
+            const always = buildAlwaysMeasuredPaths({
+                sensorsJsonRel: '.awm/sensors.json', assetRels: [], configFileRels: [], includePackageJson: true, packageRootRel: 'packages/a',
+            });
+            expect(always).toEqual(expect.arrayContaining(['package-lock.json', 'package.json', 'packages/package-lock.json', 'packages/a/package-lock.json']));
+            const before = digestOf(root, ['src/**'], packageRoot, always).digest;
+            write(root, 'package-lock.json', '{"v":2}');
+            expect(digestOf(root, ['src/**'], packageRoot, always).digest).not.toBe(before);
+        });
+
+        it('a lockfile larger than the input cap is still observed, so large projects keep their reuse', () => {
+            const root = initRepo();
+            roots.push(root);
+            const lock = (tail: string) => 'x'.repeat(MAX_DIGEST_FILE_BYTES + 1) + tail;
+            write(root, 'package-lock.json', lock('a'));
+            commitAll(root);
+            const before = digestOf(root, ['src/**'], root, ['package-lock.json']);
+            expect(before.unobserved).toEqual([]);
+            write(root, 'package-lock.json', lock('b'));
+            expect(digestOf(root, ['src/**'], root, ['package-lock.json']).digest).not.toBe(before.digest);
+        });
+
+        it('follows a link to a regular file inside the repository, so its content counts', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'shared/config.json', '1');
+            write(root, 'src/a.ts', 'a');
+            fs.symlinkSync(path.join('..', 'shared', 'config.json'), path.join(root, 'src', 'config.json'));
+            commitAll(root);
+            const before = digestOf(root, ['src/**']);
+            expect(before.unobserved).toEqual([]);
+            write(root, 'shared/config.json', '2');
+            expect(digestOf(root, ['src/**']).digest).not.toBe(before.digest);
+        });
+
+        it('declares what it cannot observe instead of hashing a constant for it', () => {
+            const root = initRepo();
+            roots.push(root);
+            const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-digest-unseen-'));
+            roots.push(outside);
+            write(outside, 'target', 'x');
+            write(root, 'src/a.ts', 'a');
+            write(root, 'src/big.ts', 'x'.repeat(MAX_DIGEST_FILE_BYTES + 1));
+            fs.symlinkSync(path.join(outside, 'target'), path.join(root, 'src', 'external.ts'));
+            commitAll(root);
+            // Created after the commit: git lists an untracked nested repository as one directory entry.
+            fs.mkdirSync(path.join(root, 'src', 'nested'));
+            git(path.join(root, 'src', 'nested'), ['init', '-q', '-b', 'main']);
+            write(root, 'src/nested/inner.ts', 'i');
+            expect(digestOf(root, ['src/**']).unobserved).toEqual(expect.arrayContaining(['src/big.ts', 'src/external.ts', 'src/nested']));
+            // The nested repository is out of reach of these globs, so it is not their dependency.
+            expect(digestOf(root, ['src/a.ts']).unobserved).toEqual([]);
+        });
+
+        it('a linked directory inside the declared inputs is unobserved: the tool reads files the digest never lists', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'shared/lib.ts', 'a');
+            write(root, 'src/a.ts', 'a');
+            fs.symlinkSync(path.join('..', 'shared'), path.join(root, 'src', 'lib'), 'dir');
+            commitAll(root);
+            expect(digestOf(root, ['src/**/*.ts']).unobserved).toEqual(['src/lib']);
+            expect(digestOf(root, ['shared/**']).unobserved).toEqual([]);
+        });
+
+        it('a submodule gitlink inside the declared inputs is unobserved', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'src/a.ts', 'a');
+            commitAll(root);
+            const head = git(root, ['rev-parse', 'HEAD']).trim();
+            git(root, ['update-index', '--add', '--cacheinfo', `160000,${head},vendor/lib`]);
+            fs.mkdirSync(path.join(root, 'vendor', 'lib'), { recursive: true });
+            expect(digestOf(root, ['vendor/**/*.ts']).unobserved).toEqual(['vendor/lib']);
+            expect(digestOf(root, ['**/*.ts']).unobserved).toEqual(['vendor/lib']);
+            expect(digestOf(root, ['src/**']).unobserved).toEqual([]);
+        });
+
+        const linuxOnly = process.platform === 'linux' ? it : it.skip;
+        linuxOnly('a file name that is not valid UTF-8 is unobserved, never silently absent', () => {
+            const root = initRepo();
+            roots.push(root);
+            write(root, 'src/a.ts', 'a');
+            fs.writeFileSync(Buffer.concat([Buffer.from(path.join(root, 'src') + path.sep), Buffer.from([0xff, 0x2e, 0x74, 0x73])]), 'x');
+            expect(digestOf(root, ['src/**']).unobserved).toHaveLength(1);
+        });
+    });
 });

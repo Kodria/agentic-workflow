@@ -11,7 +11,7 @@ import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
 import { Command } from 'commander';
 import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, type TestRepo } from './helpers';
-import { allowsUnmeasuredRelaxation, buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
+import { allowsUnmeasuredRelaxation, buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
 import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
 import { resolveSensorProject } from '../../../src/commands/sensors/project';
@@ -1172,3 +1172,39 @@ describe('isRootManifest high-bit inode identity (RF-1.7)', () => {
         }
     });
 });
+
+describe('a receipt attributes no guarantee to inputs that were not observed (CAC-01)', () => {
+    const measured = {
+        inputs: ['src/**'], packageRootRel: '', inputDigest: 'sha256:' + 'a'.repeat(64),
+        sensorFingerprint: 'sha256:' + 'b'.repeat(64), measuredPaths: ['src/a.ts'],
+    };
+    const receiptFor = (measurement: Record<string, unknown>) => buildReceipt({
+        commit: 'c'.repeat(40), ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0',
+        output: { overall: 'pass', sensors: [{ name: 'lint', status: 'pass', errors: [], measurement }] } as never,
+    }) as SensorReceiptV2;
+
+    test('a complete measurement keeps the unmeasured-path relaxation', () => {
+        expect(allowsUnmeasuredRelaxation(receiptFor(measured))).toBe(true);
+    });
+
+    test('a measurement with unobserved inputs is left out, so validation stays strict', () => {
+        const receipt = receiptFor({ ...measured, unobserved: true });
+        expect(receipt.measurements).toEqual({});
+        expect(receipt.sensors).toEqual({ lint: 'pass' });
+        expect(allowsUnmeasuredRelaxation(receipt)).toBe(false);
+    });
+});
+
+describe('an unfinished run certifies nothing (CAC-03)', () => {
+    test('a pass left by suppressing the findings of a cut-short run gets no receipt', () => {
+        const pre = captureReceiptPrecondition(root);
+        const cutShort = {
+            overall: 'pass' as const,
+            manifestPath: output.manifestPath,
+            sensors: [{ name: 'lint', status: 'pass' as const, errors: [], incomplete: 'timeout after 1ms', baselineCount: 1 }],
+        };
+        expect(finalizeRunReceipt(pre, cutShort)).toMatch(/did not finish/);
+        expect(readReceipt(root, g('rev-parse', 'HEAD'))).toEqual({ ok: false, code: 'receipt-missing' });
+    });
+});
+

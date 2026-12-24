@@ -19,6 +19,9 @@ export const ABSENT_MARKER = 'ABSENT';
 /** Hard ceiling on file content hashed into a digest contribution (QA-6). */
 export const MAX_DIGEST_FILE_BYTES = 1024 * 1024;
 
+/** Lockfiles routinely pass that size and are what pins the dependencies, so they get their own ceiling. */
+export const MAX_DIGEST_LOCKFILE_BYTES = 32 * 1024 * 1024;
+
 // Baseline is re-applied every run (RF-2.13) and must never enter the cache
 // digest (RF-2.12), even when authored globs like **/*.json would match it.
 /** Repo-root-relative path of the baseline file (never cache-digest measured). */
@@ -37,6 +40,7 @@ const LOCKFILE_NAMES = [
     'Pipfile.lock',
     'poetry.lock',
     'uv.lock',
+    'npm-shrinkwrap.json',
 ] as const;
 
 export type DigestContribution = {
@@ -51,6 +55,12 @@ export type CacheInputDigestOk = {
     digest: string;
     matchedPaths: string[];
     contributions: DigestContribution[];
+    /**
+     * Inputs whose content the digest does not cover (oversize, a link that leaves the
+     * repository, a submodule, an unreadable or undecodable name). A digest with any of
+     * these still identifies the measurement, but proves no equivalence (CAC-01).
+     */
+    unobserved: string[];
 };
 
 export type CacheInputDigestResult = CacheInputDigestOk | { ok: false; reason: 'git-failed' };
@@ -134,6 +144,22 @@ export function joinRepoRel(packageRootRel: string, file: string): string {
     return `${rootRel}/${cleaned}`;
 }
 
+/**
+ * Lockfiles (and `package.json`) that pin the dependencies of `directoryRel` and of every
+ * directory above it: a workspace resolves them from its root, not from the package.
+ */
+export function dependencyFileRels(directoryRel: string, includePackageJson: boolean): string[] {
+    if (typeof directoryRel !== 'string') throw new Error('directoryRel must be a string');
+    const segments = directoryRel === '' ? [] : directoryRel.replace(/\/+$/, '').split('/');
+    const names = includePackageJson ? ['package.json', ...LOCKFILE_NAMES] : [...LOCKFILE_NAMES];
+    const out: string[] = [];
+    for (let depth = 0; depth <= segments.length; depth++) {
+        const directory = segments.slice(0, depth).join('/');
+        for (const name of names) out.push(joinRepoRel(directory, name));
+    }
+    return out;
+}
+
 /** Build the always-measured path set for the *cache* digest (RF-2.12). Never includes baseline.json. */
 export function buildAlwaysMeasuredPaths(input: AlwaysMeasuredInput): string[] {
     if (!input || typeof input !== 'object') throw new Error('always-measured input must be an object');
@@ -153,12 +179,7 @@ export function buildAlwaysMeasuredPaths(input: AlwaysMeasuredInput): string[] {
         if (typeof config !== 'string' || config.length === 0) throw new Error('configFile path must be a nonempty string');
         out.add(joinRepoRel(input.packageRootRel, config));
     }
-    if (input.includePackageJson) {
-        out.add(joinRepoRel(input.packageRootRel, 'package.json'));
-        for (const lock of LOCKFILE_NAMES) out.add(joinRepoRel(input.packageRootRel, lock));
-    } else {
-        for (const lock of LOCKFILE_NAMES) out.add(joinRepoRel(input.packageRootRel, lock));
-    }
+    for (const file of dependencyFileRels(input.packageRootRel, input.includePackageJson)) out.add(file);
     return [...out].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -207,54 +228,101 @@ function absentContribution(repoRel: string, reason: string): DigestContribution
     };
 }
 
+type Contribution = { entry: DigestContribution; observed: boolean };
+
+/**
+ * A link whose target is a regular file inside the repository: the tool reads that
+ * content, so it is part of the input. Anything else behind a link is not observed.
+ */
+function linkContribution(gitRootReal: string, repoRel: string, abs: string): Contribution {
+    const target = fs.readlinkSync(abs);
+    const hash = crypto.createHash('sha256').update(`symlink:${target}`);
+    let observed = false;
+    try {
+        const real = fs.realpathSync(abs);
+        const stats = fs.statSync(real);
+        if (staysUnderRoot(gitRootReal, real) && stats.isFile() && stats.size <= MAX_DIGEST_FILE_BYTES) {
+            hash.update(`\0${crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex')}`);
+            observed = true;
+        }
+    } catch { /* dangling or unreadable: not observed */ }
+    return { entry: { path: repoRel, kind: 'symlink', hash: hash.digest('hex') }, observed };
+}
+
 /**
  * Hash one matched path without following intermediate symlinks (QA-1) and
  * without reading files that escape gitRoot or exceed the size cap (QA-2/QA-6).
  */
-function hashContribution(gitRootReal: string, repoRel: string): DigestContribution {
-    if (!isSafeRepoRel(repoRel)) return absentContribution(repoRel, 'unsafe-rel');
+function hashContribution(gitRootReal: string, repoRel: string): Contribution {
+    const unseen = (reason: string): Contribution => ({ entry: absentContribution(repoRel, reason), observed: false });
+    const seen = (reason: string): Contribution => ({ entry: absentContribution(repoRel, reason), observed: true });
+    if (!isSafeRepoRel(repoRel)) return unseen('unsafe-rel');
 
     const segments = repoRel.split('/');
     let current = gitRootReal;
     for (let i = 0; i < segments.length; i++) {
         current = path.join(current, segments[i]!);
-        if (!staysUnderRoot(gitRootReal, current)) return absentContribution(repoRel, 'escape');
-
-        let st: fs.Stats;
-        try {
-            st = fs.lstatSync(current);
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return absentContribution(repoRel, 'enoent');
-            throw error;
-        }
+        if (!staysUnderRoot(gitRootReal, current)) return unseen('escape');
 
         const isLast = i === segments.length - 1;
-        if (st.isSymbolicLink()) {
-            // Intermediate symlink → fail closed (never read through redirected parents).
-            if (!isLast) return absentContribution(repoRel, 'intermediate-symlink');
-            const target = fs.readlinkSync(current);
-            return {
-                path: repoRel,
-                kind: 'symlink',
-                hash: crypto.createHash('sha256').update(`symlink:${target}`).digest('hex'),
-            };
+        try {
+            const st = fs.lstatSync(current);
+            if (st.isSymbolicLink()) {
+                // Intermediate symlink → fail closed (never read through redirected parents).
+                return isLast ? linkContribution(gitRootReal, repoRel, current) : unseen('intermediate-symlink');
+            }
+            if (!isLast) {
+                if (!st.isDirectory()) return seen('not-dir');
+                continue;
+            }
+            // A directory here is a gitlink or a nested repository: its content is not listed.
+            if (!st.isFile()) return unseen('not-file');
+            // Sensor cache inputs fail-closed on oversize (bounded cache keys). Mechanical
+            // run evidence streams large files instead (A3) — different threat/budget model.
+            const cap = (LOCKFILE_NAMES as readonly string[]).includes(segments[i]!) ? MAX_DIGEST_LOCKFILE_BYTES : MAX_DIGEST_FILE_BYTES;
+            if (st.size > cap) return unseen('oversize');
+            const content = fs.readFileSync(current);
+            return { entry: { path: repoRel, kind: 'file', hash: crypto.createHash('sha256').update(content).digest('hex') }, observed: true };
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT') return seen('enoent');
+            return unseen('unreadable');
         }
-        if (!isLast) {
-            if (!st.isDirectory()) return absentContribution(repoRel, 'not-dir');
-            continue;
-        }
-        if (!st.isFile()) return absentContribution(repoRel, 'not-file');
-        // Sensor cache inputs fail-closed on oversize (bounded cache keys). Mechanical
-        // run evidence streams large files instead (A3) — different threat/budget model.
-        if (st.size > MAX_DIGEST_FILE_BYTES) return absentContribution(repoRel, 'oversize');
-        const content = fs.readFileSync(current);
-        return {
-            path: repoRel,
-            kind: 'file',
-            hash: crypto.createHash('sha256').update(content).digest('hex'),
-        };
     }
-    return absentContribution(repoRel, 'empty');
+    return unseen('empty');
+}
+
+/**
+ * Submodules and nested repositories are listed as one entry, never file by file. One
+ * that the globs can reach into is an input whose content nobody observed.
+ */
+function reachedRepositories(entries: string[], packageRootRel: string, inputGlobs: string[]): string[] {
+    const globs = inputGlobs.map((glob) => ({ base: picomatch.scan(glob).base, deep: glob.includes('/') || glob.includes('**') }));
+    const prefix = packageRootRel === '' ? '' : `${packageRootRel}/`;
+    return entries.filter((entry) => {
+        if (!entry.startsWith(prefix)) return false;
+        const relative = entry.slice(prefix.length);
+        return globs.some(({ base, deep }) => (base === ''
+            ? deep
+            : base === relative || base.startsWith(`${relative}/`) || relative.startsWith(`${base}/`)));
+    });
+}
+
+/** A link to a directory is one entry too: a tool walks through it into files the digest never lists. */
+function isLinkedDirectory(abs: string): boolean {
+    try {
+        return fs.lstatSync(abs).isSymbolicLink() && fs.statSync(abs).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+function listNestedRepositories(gitRoot: string, listed: string[]): string[] | null {
+    const staged = runGit(gitRoot, ['ls-files', '-s', '-z']);
+    if (staged === null) return null;
+    const gitlinks = staged.split('\0').filter((line) => line.startsWith('160000 ')).map((line) => line.slice(line.indexOf('\t') + 1));
+    const untracked = listed.filter((entry) => entry.endsWith('/')).map((entry) => entry.slice(0, -1));
+    return [...new Set([...gitlinks, ...untracked])];
 }
 
 /**
@@ -300,12 +368,21 @@ export function computeCacheInputDigest(opts: {
     const listed = listGitFiles(gitRootReal);
     if (listed === null) return { ok: false, reason: 'git-failed' };
 
+    const repositories = listNestedRepositories(gitRootReal, listed);
+    if (repositories === null) return { ok: false, reason: 'git-failed' };
     const matchers = opts.inputGlobs.map((glob) => picomatch(glob, { ...PICOMATCH_DIGEST_OPTIONS }));
     const matched = new Set<string>();
+    const unobserved = new Set<string>(reachedRepositories(repositories, packageRootRel, opts.inputGlobs));
     for (const repoRel of listed) {
         const norm = repoRel.split(path.sep).join('/');
-        if (!isSafeRepoRel(norm) || isExcludedFromCacheDigest(norm)) continue;
-        if (matchGlobs(norm, packageRootRel === '' ? '' : packageRootRel, matchers)) matched.add(norm);
+        if (isExcludedFromCacheDigest(norm)) continue;
+        if (!matchGlobs(norm, packageRootRel, matchers)) {
+            if (reachedRepositories([norm], packageRootRel, opts.inputGlobs).length > 0 && isLinkedDirectory(path.join(gitRootReal, norm))) unobserved.add(norm);
+            continue;
+        }
+        // A name git reports but we cannot use as a path (undecodable bytes, odd characters) hides its content.
+        if (!isSafeRepoRel(norm) || norm.includes('\uFFFD')) unobserved.add(norm);
+        if (isSafeRepoRel(norm)) matched.add(norm);
     }
     for (const always of opts.alwaysMeasuredRepoRels) {
         const norm = always.split(path.sep).join('/');
@@ -317,8 +394,10 @@ export function computeCacheInputDigest(opts: {
     }
 
     const matchedPaths = [...matched].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const contributions = matchedPaths.map((p) => hashContribution(gitRootReal, p));
+    const hashed = matchedPaths.map((p) => hashContribution(gitRootReal, p));
+    for (const { entry, observed } of hashed) if (!observed) unobserved.add(entry.path);
+    const contributions = hashed.map(({ entry }) => entry);
     const canonical = contributions.map((c) => `${c.path}\0${c.kind}\0${c.hash}`).join('\n');
     const digest = `sha256:${crypto.createHash('sha256').update(canonical).digest('hex')}`;
-    return { ok: true, digest, matchedPaths, contributions };
+    return { ok: true, digest, matchedPaths, contributions, unobserved: [...unobserved].sort() };
 }

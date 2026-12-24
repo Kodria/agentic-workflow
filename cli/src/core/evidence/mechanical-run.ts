@@ -11,6 +11,10 @@
  * verify. Controllers that need env-sensitive gates MUST re-execute or pass
  * env via explicit argv.
  *
+ * Reuse (CAC-01/03): a match says the receipt corresponds to the current tree, not that
+ * it may stand for a new run. `decideMechanicalReuse` asks that of the common rule, with
+ * what `evidence run` observed; a receipt without observations earns no guarantee.
+ *
  * Scope (S4-BQ-1): `--paths` patterns are picomatch globs expanded once via
  * `resolveScopePaths` against the candidate worktree; digests then use exact
  * Set membership over those literals (never re-picomatch). An empty expansion
@@ -22,9 +26,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import picomatch from 'picomatch/posix';
+import { dependencyFileRels } from '../../commands/sensors/inputs-digest';
 import { writeFileAtomicDurable } from '../atomic-file';
+import { sameExistingPath } from '../paths';
 import { execGit } from '../changes/git-env';
 import { redactArgv, redactText } from '../journal/redact';
+import { decideReuse, observedEnvironment, type ReuseDecision, type ReuseReceipt } from './eligibility';
 
 /** Same picomatch options as sensor input digests (`dot` + POSIX classes). */
 const SCOPE_MATCH_OPTIONS = { dot: true, posix: true } as const;
@@ -50,6 +57,17 @@ export type MechanicalRunCandidate = {
   contentDigest: string;
 };
 
+/** What the CLI saw of the run itself. Absent on receipts written before it was recorded. */
+export type MechanicalRunObservation = {
+  termination: NonNullable<ReuseReceipt['termination']>;
+  /** Digest of the same scope after the process ended; null when it could not be measured. */
+  contentDigestAfter: string | null;
+  /** Lockfiles and manifests from the repository root down to `cwd`, measured before the run. */
+  dependencyDigest: string;
+  /** Identity of what executed the command; null when the CLI cannot know it. */
+  environment: string | null;
+};
+
 export type MechanicalRunEvidence = {
   schema: typeof MECHANICAL_RUN_SCHEMA;
   id: string;
@@ -61,6 +79,7 @@ export type MechanicalRunEvidence = {
   exitCode: number;
   resultSummary: string;
   scope: MechanicalRunScope;
+  observed?: MechanicalRunObservation;
   integrityDigest: string;
 };
 
@@ -97,6 +116,14 @@ function canonicalBody(body: MechanicalRunBody): string {
       declared: [...body.scope.declared],
       resolved: [...body.scope.resolved],
     },
+    ...(body.observed === undefined ? {} : {
+      observed: {
+        termination: body.observed.termination,
+        contentDigestAfter: body.observed.contentDigestAfter,
+        dependencyDigest: body.observed.dependencyDigest,
+        environment: body.observed.environment,
+      },
+    }),
   });
 }
 
@@ -138,11 +165,30 @@ function validateScope(value: unknown): MechanicalRunScope {
   return { declared, resolved };
 }
 
+function validateObserved(value: unknown): MechanicalRunObservation {
+  const observed = record(value, 'observed');
+  keys(observed, 'observed', ['termination', 'contentDigestAfter', 'dependencyDigest', 'environment']);
+  const { termination, contentDigestAfter, dependencyDigest, environment } = observed;
+  if (termination !== 'exited' && termination !== 'signal' && termination !== 'timeout' && termination !== 'spawn-failed') {
+    throw new Error('observed.termination is invalid');
+  }
+  if (contentDigestAfter !== null && (typeof contentDigestAfter !== 'string' || !DIGEST_SHA.test(contentDigestAfter))) {
+    throw new Error('observed.contentDigestAfter must be sha256:<hex> or null');
+  }
+  if (typeof dependencyDigest !== 'string' || !DIGEST_SHA.test(dependencyDigest)) {
+    throw new Error('observed.dependencyDigest must be sha256:<hex>');
+  }
+  if (environment !== null && (typeof environment !== 'string' || environment.length > 512 || /[\r\n\0]/.test(environment))) {
+    throw new Error('observed.environment is invalid');
+  }
+  return { termination, contentDigestAfter, dependencyDigest, environment };
+}
+
 /** Strict durable-boundary validator (RF-3.1 / RF-3.6 / RF-3.7 / RF-E.1). */
 export function validateMechanicalRunEvidence(input: unknown): MechanicalRunEvidence {
   const value = record(input, 'mechanical run evidence');
   keys(value, 'mechanical run evidence', [
-    'schema', 'id', 'ranAt', 'durationMs', 'candidate', 'argv', 'cwd', 'exitCode', 'resultSummary', 'scope', 'integrityDigest',
+    'schema', 'id', 'ranAt', 'durationMs', 'candidate', 'argv', 'cwd', 'exitCode', 'resultSummary', 'scope', 'observed', 'integrityDigest',
   ]);
   if (value.schema !== MECHANICAL_RUN_SCHEMA) throw new Error('mechanical run evidence schema must be mechanical-run-evidence/v1');
   if (typeof value.id !== 'string' || !DIGEST_HEX.test(value.id)) throw new Error('id must be a SHA-256 hex digest');
@@ -190,6 +236,7 @@ export function validateMechanicalRunEvidence(input: unknown): MechanicalRunEvid
     exitCode: value.exitCode,
     resultSummary: value.resultSummary,
     scope,
+    ...(value.observed === undefined ? {} : { observed: validateObserved(value.observed) }),
   };
   const expected = computeIntegrityDigest(body);
   if (value.integrityDigest !== expected) throw new Error('integrityDigest mismatch (tampered or corrupt receipt)');
@@ -435,6 +482,7 @@ export function sealMechanicalRunEvidence(input: Omit<MechanicalRunBody, 'id' | 
     exitCode: input.exitCode,
     resultSummary: input.resultSummary,
     scope: input.scope,
+    ...(input.observed === undefined ? {} : { observed: input.observed }),
   };
   const id = crypto.createHash('sha256').update(JSON.stringify(withoutId)).digest('hex');
   const body: MechanicalRunBody = { ...withoutId, id };
@@ -454,4 +502,102 @@ export function readMechanicalRunEvidenceFile(filePath: string): MechanicalRunEv
     throw new Error('receipt is not valid UTF-8 JSON');
   }
   return validateMechanicalRunEvidence(parsed);
+}
+
+export function mechanicalDependencyDigest(root: string, cwd: string): string {
+  const rootReal = fs.realpathSync(root);
+  const relative = path.relative(rootReal, fs.realpathSync(cwd));
+  const inside = !relative.startsWith('..') && !path.isAbsolute(relative);
+  return computeCandidateContentDigest(rootReal, dependencyFileRels(inside ? relative.split(path.sep).join('/') : '', true));
+}
+
+/**
+ * Identity of what executes `argv`, or null when the CLI cannot know it. Only this very
+ * Node runtime is identifiable: any other executable may change behaviour with no file in
+ * the tree changing. Redacted argv cannot tell two commands apart, so it has none either.
+ */
+export function mechanicalEnvironment(argv: readonly string[]): string | null {
+  if (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string')) throw new Error('argv must be string[]');
+  if (argv.length === 0 || !path.isAbsolute(argv[0]!)) return null;
+  if (redactMechanicalArgv([...argv]).some((token, i) => token !== argv[i])) return null;
+  if (!sameExistingPath(argv[0]!, process.execPath)) return null;
+  return `node@${process.versions.node} ${observedEnvironment()}`;
+}
+
+/**
+ * Whether the tree holds something whose content the digest does not cover: a submodule or
+ * nested repository (one entry, not its files), a link to a directory or out of the
+ * checkout, or a selected link to a file outside the selection. The whole tree is checked,
+ * because a command can read past the selection it declared.
+ */
+function candidateHidesContent(rootReal: string, selected: readonly string[] | undefined): boolean {
+  const all = listCandidatePaths(rootReal);
+  const covered = new Set(selected ?? all);
+  return all.some((repoRel) => {
+    const abs = path.join(rootReal, repoRel);
+    try {
+      const stat = fs.lstatSync(abs);
+      if (!stat.isSymbolicLink()) return !stat.isFile();
+      const target = fs.realpathSync(abs);
+      const relative = path.relative(rootReal, target);
+      if (!fs.statSync(target).isFile() || relative.startsWith('..') || path.isAbsolute(relative)) return true;
+      return covered.has(repoRel) && !covered.has(relative.split(path.sep).join('/'));
+    } catch (error) {
+      // A listed file that was deleted is part of the identity as `absent`. A dangling link
+      // or anything unreadable is not.
+      const gone = (error as NodeJS.ErrnoException).code === 'ENOENT';
+      let link = false;
+      try { link = fs.lstatSync(abs).isSymbolicLink(); } catch { /* the entry itself is gone */ }
+      return !gone || link;
+    }
+  });
+}
+
+/**
+ * Whether a receipt may stand for running `expected` now (design §5.3). `expected.scope`
+ * is the declared selection the caller asks for; empty asks for the whole tree.
+ */
+export function decideMechanicalReuse(
+  root: string,
+  evidence: MechanicalRunEvidence,
+  expected: { argv: string[]; cwd: string; scope: string[] },
+): ReuseDecision {
+  if (typeof root !== 'string' || root.length === 0) throw new Error('reuse root must be a non-empty string');
+  if (!expected || !Array.isArray(expected.argv) || !Array.isArray(expected.scope) || typeof expected.cwd !== 'string') {
+    throw new Error('reuse requires the expected argv, cwd and scope');
+  }
+  const rootReal = fs.realpathSync(root);
+  const inside = (cwd: string): string | null => {
+    const relative = path.relative(rootReal, fs.realpathSync(cwd));
+    return relative.startsWith('..') || path.isAbsolute(relative) ? null : relative.split(path.sep).join('/') || '.';
+  };
+  const selection = (patterns: readonly string[]): string => (patterns.length === 0 ? 'full' : JSON.stringify([...patterns].sort()));
+  const declared = expected.scope.map((p, i) => assertSafeRepoRel(p, `expected.scope[${i}]`));
+  let inputs: string | null = null;
+  try {
+    const paths = declared.length === 0 ? undefined : resolveScopePaths(rootReal, declared);
+    if (!candidateHidesContent(rootReal, paths)) {
+      inputs = `${computeCandidateContentDigest(rootReal, paths)} ${mechanicalDependencyDigest(rootReal, expected.cwd)}`;
+    }
+  } catch { /* unobservable now: never equal */ }
+  const observed = evidence.observed;
+  const identity = (content: string): string => (observed ? `${content} ${observed.dependencyDigest}` : content);
+  return decideReuse(
+    { command: JSON.stringify(redactMechanicalArgv(expected.argv)), cwd: inside(expected.cwd) ?? '<outside the expected checkout>', scope: selection(declared), guarantee: 'mechanical' },
+    { environment: mechanicalEnvironment(expected.argv), inputs, baseline: null },
+    {
+      command: JSON.stringify(evidence.argv),
+      cwd: inside(evidence.cwd) ?? '<outside this checkout>',
+      // Literals sealed without patterns are still a selection, not the whole tree.
+      scope: selection(evidence.scope.declared.length > 0 ? evidence.scope.declared : evidence.scope.resolved),
+      guarantee: 'mechanical',
+      environment: observed?.environment ?? null,
+      inputsBefore: identity(evidence.candidate.contentDigest),
+      inputsAfter: observed?.contentDigestAfter ? identity(observed.contentDigestAfter) : null,
+      baseline: null,
+      termination: observed?.termination ?? null,
+      outcome: evidence.exitCode === 0 ? 'success' : 'error',
+      ran: true,
+    },
+  );
 }

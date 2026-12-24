@@ -2,9 +2,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+    cacheFileName,
     canCacheRawResult,
     computeSensorFingerprint,
+    decideCachedResult,
     readResultCache,
+    sealResultCacheRecord,
     toCacheRaw,
     writeResultCache,
     type ResultCacheRecord,
@@ -12,6 +15,7 @@ import {
 import type { SensorResult } from '../../../src/commands/sensors/types';
 import { applyBaseline, interpretResult } from '../../../src/commands/sensors/result';
 import { fingerprint as findingFingerprint } from '../../../src/commands/sensors/baseline';
+import { decideReuse, type ReuseCandidate, type ReuseReceipt, type ReuseRequest } from '../../../src/core/evidence/eligibility';
 import { exited, ok, spawnFailed } from './exec-fixtures';
 
 function prepared(overrides: Record<string, unknown> = {}) {
@@ -314,8 +318,8 @@ describe('result cache helpers (RF-2.4, RF-2.10, RF-2.15)', () => {
             // Bypass writeResultCache so uncacheable raw can be planted on disk.
             const dir = path.join(root, '.awm', 'sensors', 'runs');
             fs.mkdirSync(dir, { recursive: true });
-            const { cacheFileName } = require('../../../src/commands/sensors/result-cache') as typeof import('../../../src/commands/sensors/result-cache');
-            fs.writeFileSync(path.join(dir, cacheFileName(lookup)), JSON.stringify({ ...base, raw }, null, 2) + '\n');
+            // Sealed like a real entry: the refusal under test is about the raw payload, not about integrity.
+            fs.writeFileSync(path.join(dir, cacheFileName(lookup)), JSON.stringify(sealResultCacheRecord({ ...base, raw }), null, 2) + '\n');
         };
 
         plant({ name: 'lint', status: 'fail', failureKind: 'exit-code', errors: [{ message: 'exit 1' }] });
@@ -381,5 +385,148 @@ describe('result cache helpers (RF-2.4, RF-2.10, RF-2.15)', () => {
         expect(suppressed.status).toBe('pass');
         expect(suppressed.failureKind).toBeUndefined();
         expect(suppressed.errors).toEqual([]);
+    });
+});
+
+describe('invalid evidence never accredits a result (VAL-05)', () => {
+    const roots: string[] = [];
+    afterEach(() => {
+        for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+    });
+    const record: ResultCacheRecord = {
+        schema: 1,
+        sensorId: 'lint',
+        projectKey: 'proj',
+        sensorFingerprint: 'sha256:' + 'a'.repeat(64),
+        inputDigest: 'sha256:' + 'b'.repeat(64),
+        originCommit: null,
+        originDirty: false,
+        raw: { name: 'lint', status: 'fail', failureKind: 'findings', errors: [{ message: 'x' }] },
+    };
+    const lookup = { sensorId: 'lint', projectKey: 'proj', sensorFingerprint: record.sensorFingerprint, inputDigest: record.inputDigest };
+    const stored = (): { root: string; file: string } => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-invalid-'));
+        roots.push(root);
+        return { root, file: writeResultCache(root, record) };
+    };
+
+    it('labels a hit, and keeps the raw failure as it was measured', () => {
+        const { root } = stored();
+        const found = decideCachedResult(root, lookup);
+        expect(found.decision).toEqual({ reusable: true, reason: 'hit', detail: 'equivalent' });
+        expect(found.record?.raw.status).toBe('fail');
+    });
+
+    it('an entry edited from fail to pass is corrupt', () => {
+        const { root, file } = stored();
+        const entry = JSON.parse(fs.readFileSync(file, 'utf8'));
+        entry.raw = { name: 'lint', status: 'pass', errors: [] };
+        fs.writeFileSync(file, JSON.stringify(entry));
+        expect(decideCachedResult(root, lookup)).toEqual({ decision: { reusable: false, reason: 'invalid-result', detail: 'corrupt' }, record: null });
+    });
+
+    it('an entry that is not valid UTF-8 is corrupt, not silently repaired', () => {
+        const { root, file } = stored();
+        const bytes = fs.readFileSync(file);
+        bytes[bytes.indexOf('"x"') + 1] = 0xff;
+        fs.writeFileSync(file, bytes);
+        expect(decideCachedResult(root, lookup).decision).toMatchObject({ reusable: false, reason: 'invalid-result' });
+    });
+
+    it('an entry written without an integrity digest stays readable and earns no reuse', () => {
+        const { root, file } = stored();
+        fs.writeFileSync(file, JSON.stringify(record));
+        expect(decideCachedResult(root, lookup).decision).toEqual({ reusable: false, reason: 'ineligible', detail: 'unobserved-run' });
+    });
+
+    it('a different input digest or a removed entry is missing', () => {
+        const { root, file } = stored();
+        expect(decideCachedResult(root, { ...lookup, inputDigest: 'sha256:' + 'c'.repeat(64) }).decision.reason).toBe('missing');
+        fs.unlinkSync(file);
+        expect(decideCachedResult(root, lookup).decision.reason).toBe('missing');
+        expect(fs.existsSync(path.join(root, '.awm', 'sensors', 'runs', cacheFileName(lookup)))).toBe(false);
+    });
+
+    it('a result obtained under another guarantee does not answer for this one', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-guarantee-'));
+        roots.push(root);
+        writeResultCache(root, { ...record, raw: { ...record.raw, certification: 'operational-unverified' } });
+        expect(decideCachedResult(root, { ...lookup, certification: 'certified' }).decision).toMatchObject({ reusable: false, reason: 'guarantee-mismatch' });
+        expect(decideCachedResult(root, lookup).decision.reason).toBe('guarantee-mismatch');
+        expect(readResultCache(root, { ...lookup, certification: 'operational-unverified' })).not.toBeNull();
+    });
+
+    it('a run ended by a signal is incomplete and never cached, findings or not', () => {
+        const interrupted = interpretResult(prepared(), {
+            ...exited(1, JSON.stringify([{ filePath: 'a.ts', messages: [{ line: 1, column: 1, message: 'x', ruleId: 'r', severity: 2 }] }])),
+            code: null,
+            signal: 'SIGTERM' as const,
+        });
+        expect(interrupted.status).toBe('fail');
+        expect(interrupted.incomplete).toMatch(/SIGTERM/);
+        expect(canCacheRawResult(interrupted)).toBe(false);
+    });
+
+    it('platform, behaviour variables and formatter are part of the sensor identity', () => {
+        const parts = { variantId: 'v', command: { executable: 'eslint', args: ['.'] }, cliVersion: '1', inputs: ['**'], toolVersion: '1', runtimeVersion: '1' };
+        const base = computeSensorFingerprint({ ...parts, formatter: 'eslint-llm' });
+        expect(computeSensorFingerprint({ ...parts, formatter: 'generic' })).not.toBe(base);
+        const saved = process.env.NODE_ENV;
+        try {
+            process.env.NODE_ENV = 'awm-other-environment';
+            expect(computeSensorFingerprint({ ...parts, formatter: 'eslint-llm' })).not.toBe(base);
+        } finally {
+            if (saved === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = saved;
+        }
+    });
+});
+
+describe('decideReuse keeps closed, fail-closed reasons (CAC-01, CAC-03, CAC-04)', () => {
+    const request: ReuseRequest = { command: 'cmd', cwd: '.', scope: 'full', guarantee: 'certified' };
+    const candidate: ReuseCandidate = { environment: 'env', inputs: 'in', baseline: null };
+    const receipt: ReuseReceipt = {
+        command: 'cmd', cwd: '.', scope: 'full', guarantee: 'certified', environment: 'env',
+        inputsBefore: 'in', inputsAfter: 'in', baseline: null, termination: 'exited', outcome: 'success', ran: true,
+    };
+    const decide = (r: Partial<ReuseReceipt>, c: Partial<ReuseCandidate> = {}, q: Partial<ReuseRequest> = {}) =>
+        decideReuse({ ...request, ...q }, { ...candidate, ...c }, { ...receipt, ...r });
+
+    it.each([
+        ['hit', decide({})],
+        ['scope-mismatch', decide({ scope: 'slice:x' })],
+        ['scope-mismatch', decide({ command: 'other variant over the same paths' })],
+        ['scope-mismatch', decide({ cwd: 'elsewhere' })],
+        ['guarantee-mismatch', decide({ guarantee: 'project-declared' })],
+        ['invalid-result', decide({ outcome: 'error' })],
+        ['invalid-result', decide({ outcome: 'findings' })],
+        ['invalid-result', decide({ termination: 'signal' })],
+        ['invalid-result', decide({ termination: 'timeout' })],
+        ['invalid-result', decide({ ran: false })],
+        ['ineligible', decide({ termination: null })],
+        ['ineligible', decide({ inputsAfter: null })],
+        ['unknown-inputs', decide({ environment: null }, { environment: null })],
+        ['unknown-inputs', decide({ inputsBefore: null }, { inputs: null })],
+        ['inputs-changed', decide({}, { environment: 'other tool' })],
+        ['inputs-changed', decide({}, { inputs: 'other' })],
+        ['inputs-changed', decide({ inputsAfter: 'other' })],
+        ['inputs-changed', decide({ baseline: 'b1' }, { baseline: 'b2' })],
+        ['bypass', decide({}, {}, { bypass: true })],
+        ['missing', decideReuse(request, candidate, null)],
+        ['invalid-result', decideReuse(request, candidate, 'corrupt')],
+    ])('%s', (reason, decision) => {
+        expect(decision.reason).toBe(reason);
+        expect(decision.reusable).toBe(reason === 'hit');
+    });
+
+    it('findings are reusable only by a request that re-derives the verdict from them', () => {
+        expect(decide({ outcome: 'findings' }, {}, { accepts: 'findings' })).toMatchObject({ reusable: true });
+        expect(decide({ outcome: 'error' }, {}, { accepts: 'findings' })).toMatchObject({ reusable: false });
+    });
+
+    it('rejects a malformed call loudly', () => {
+        expect(() => decideReuse(null as never, candidate, receipt)).toThrow(/request/);
+        expect(() => decideReuse(request, null as never, receipt)).toThrow(/candidate/);
+        expect(() => decideReuse(request, candidate, 'nope' as never)).toThrow(/receipt/);
     });
 });

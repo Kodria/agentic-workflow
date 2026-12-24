@@ -482,4 +482,90 @@ describe('runSensors scoped vs full cache isolation (RF-2.1, RF-2.2, RF-2.3, RF-
         await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: false });
         expect(cacheFiles()).toEqual([]);
     });
+
+    describe('two different executions over the same paths do not share a result (CAC-01, CAC-04)', () => {
+        const slice = () => load().runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
+        const packFile = () => path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
+        const editPack = (edit: (pack: any) => void) => {
+            const pack = JSON.parse(fs.readFileSync(packFile(), 'utf8'));
+            edit(pack);
+            fs.writeFileSync(packFile(), JSON.stringify(pack));
+        };
+        const rerunsAfter = async (change: () => void) => {
+            await slice();
+            mockRunStructuredCommand.mockClear();
+            expect(byName(await slice()).mutation).toMatchObject({ cached: true });
+            change();
+            mockRunStructuredCommand.mockClear();
+            const after = await slice();
+            expect(mutationExecCount()).toBe(1);
+            expect(byName(after).mutation.cached).toBeUndefined();
+        };
+
+        it('another slice variant', () => rerunsAfter(() => editPack((pack) => {
+            pack.sensors.mutation.variants[0].sliceCommand.args = ['run', '--incremental', '--mutate', '{files}'];
+        })));
+
+        it('another formatter for the same command', () => rerunsAfter(() => editPack((pack) => {
+            pack.sensors.mutation.variants[0].formatter = 'exit-code';
+        })));
+
+        it('a certification that no longer covers the tool version', () => rerunsAfter(() => editPack((pack) => {
+            pack.sensors.mutation.variants[0].certifiedRange = '>=99';
+            pack.sensors.mutation.variants[0].requirements.toolRange = '>=0';
+        })));
+
+        it('a slice file outside inputs that the run itself changed is not certified', async () => {
+            editPack((pack) => { pack.sensors.mutation.variants[0].inputs = ['tests/**/*.ts']; });
+            const manifestFile = path.join(project, '.awm', 'sensors.json');
+            const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+            manifest.sensors.mutation.inputs = ['tests/**/*.ts'];
+            fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+            const source = path.join(project, 'src', 'a.ts');
+            mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string }) => {
+                if (cmd.executable === 'stryker-slice') fs.writeFileSync(source, 'export const a = 2;\n');
+                return ok();
+            });
+            await slice();
+            fs.writeFileSync(source, 'export const a = 1;\n');
+            mockRunStructuredCommand.mockClear();
+            expect(byName(await slice()).mutation.cached).toBeUndefined();
+            expect(mutationExecCount()).toBe(1);
+        });
+
+        it('an input that cannot be observed keeps the measurement and disables reuse', async () => {
+            fs.writeFileSync(path.join(project, 'tests', 'big.ts'), 'x'.repeat(1024 * 1024 + 1));
+            const first = byName(await slice()).mutation;
+            expect(first.measurement).toMatchObject({ unobserved: true, inputDigest: expect.stringMatching(/^sha256:/) });
+            mockRunStructuredCommand.mockClear();
+            expect(byName(await slice()).mutation.cached).toBeUndefined();
+            expect(mutationExecCount()).toBe(1);
+        });
+    });
+
+    describe('the full obligation accepts from the last slice only what ran in full (CAC-04)', () => {
+        it('a complete command run by a slice answers the full gate; the reduced one does not', async () => {
+            const { runSensors } = load();
+            await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true });
+            mockRunStructuredCommand.mockClear();
+            const full = byName(await runSensors({ cwd: project, useCache: true }));
+            expect(full.lint).toMatchObject({ status: 'pass', cached: true });
+            expect(full.mutation.cached).toBeUndefined();
+            expect(mutationExecCount()).toBe(1);
+        });
+
+        it('a control the slice omitted is still pending for the full gate', async () => {
+            const packFile = path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
+            const pack = JSON.parse(fs.readFileSync(packFile, 'utf8'));
+            delete pack.sensors.mutation.variants[0].sliceCommand;
+            fs.writeFileSync(packFile, JSON.stringify(pack));
+            const { runSensors } = load();
+            const slice = byName(await runSensors({ cwd: project, slice: true, base: 'slice-base', useCache: true }));
+            expect(slice.mutation.status).toBe('skipped');
+            const full = byName(await runSensors({ cwd: project, useCache: true }));
+            expect(full.mutation).toMatchObject({ status: 'pass' });
+            expect(full.mutation.cached).toBeUndefined();
+            expect(mutationExecCount()).toBe(1);
+        });
+    });
 });
