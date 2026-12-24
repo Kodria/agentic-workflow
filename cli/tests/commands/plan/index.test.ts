@@ -919,6 +919,17 @@ describe('plan validate with the authoring contract', () => {
         };
         fs.writeFileSync(path.join(root, 'plan.md'), `<!-- AWM:AUTHORING v1 -->\n<!-- AWM:COMPACT-SLICES:START v1 -->\n${JSON.stringify(manifest)}\n<!-- AWM:COMPACT-SLICES:END v1 -->\n\n<a id="slice-s1"></a>\n### Slice S1: One\n\n#### Surfaces\n\nImpacto | parser | interno | interno\n\n#### Implementation\n\nOne.\n\n#### Edge cases\n\nOne.\n\n#### Evidence\n\nPrueba | PLN-04 | cobertura ajena aceptada | ${command}\n\n#### Fallback\n\nOne.\n`);
     }
+    /** Adds a second slice that alone runs CMD-OTHER, which also covers S1's requirement. */
+    function runOtherOnlyFromSecondSlice(): void {
+        const file = path.join(root, 'plan.md');
+        const [head, manifestText, tail] = fs.readFileSync(file, 'utf8').split(/(?<=START v1 -->\n)|(?=\n<!-- AWM:COMPACT-SLICES:END)/);
+        const manifest = JSON.parse(manifestText);
+        manifest.requirements.push('PLN-05');
+        manifest.commands[1].covers = ['PLN-04', 'PLN-05'];
+        manifest.slices.push({ ...manifest.slices[0], id: 'S2', title: 'Two', requirements: ['PLN-05'], dependsOn: ['S1'], sectionAnchor: 'slice-s2', redCommands: ['CMD-OTHER'], greenCommands: ['CMD-OTHER'] });
+        const second = '\n<a id="slice-s2"></a>\n### Slice S2: Two\n\n#### Surfaces\n\nImpacto | parser | interno | interno\n\n#### Implementation\n\nTwo.\n\n#### Edge cases\n\nTwo.\n\n#### Evidence\n\nPrueba | PLN-05 | cobertura ajena aceptada | CMD-OTHER\n\n#### Fallback\n\nTwo.\n';
+        fs.writeFileSync(file, `${head}${JSON.stringify(manifest)}${tail}${second}`);
+    }
     async function run(...args: string[]): Promise<string> {
         const program = new Command(); program.exitOverride();
         registerPlanCommand(program);
@@ -929,6 +940,13 @@ describe('plan validate with the authoring contract', () => {
     it('command owner: rejects coverage declared by a command the slice does not execute', async () => {
         authored('CMD-OTHER');
         expect(JSON.parse(await run('--json'))).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF', field: 'S1/Evidence', message: expect.stringContaining('PLN-04') }] });
+        expect(process.exitCode).toBe(2);
+    });
+
+    it('command owner: rejects a covering command that only another slice executes', async () => {
+        authored('CMD-OTHER');
+        runOtherOnlyFromSecondSlice();
+        expect(JSON.parse(await run('--json'))).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF', field: 'S1/Evidence', message: expect.stringContaining('PLN-04 points to CMD-OTHER, which this slice does not run') }] });
         expect(process.exitCode).toBe(2);
     });
 
