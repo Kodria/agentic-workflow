@@ -10,8 +10,9 @@ import { readOwner, samePlace } from '../audit/owner';
 import { readRun } from '../audit/read';
 import { isRunId } from '../audit/schema';
 import { leafStat, readBounded, safeDirectory } from '../audit/store';
-import { isRegularFileInside } from '../changes/fs-safe';
-import { headSha, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
+import { isRegularFileInside, type Listings } from '../changes/fs-safe';
+import { currentBranch, headSha, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
+import { readApproval } from './approval-record';
 import { markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
@@ -52,12 +53,33 @@ function storedState(directory: string, runId: string): StoredState | null {
     return raw.state as StoredState;
 }
 
-function storedStates(root: string): Map<string, StoredState> {
+/**
+ * Las ejecuciones reservadas en este checkout bajo otra rama: su fase es de aquel trabajo, no del
+ * actual. Sin rama en alguno de los dos lados, o sin reserva legible, no se descarta ninguna.
+ */
+function otherBranchRuns(root: string): Set<string> {
+    const others = new Set<string>();
+    try {
+        const branch = currentBranch(root);
+        const checkout = checkoutAt(root);
+        const cycles = cyclesDir(checkout, false);
+        if (branch === null || cycles === null) return others;
+        for (const runId of fs.readdirSync(cycles).filter(isRunId)) {
+            try {
+                const owner = readOwner(runDir(checkout, runId), runId);
+                if (owner !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)) others.add(runId);
+            } catch { /* una reserva ilegible no descarta nada */ }
+        }
+    } catch { /* fuera de un repositorio no hay reservas */ }
+    return others;
+}
+
+function storedStates(root: string, others: ReadonlySet<string>): Map<string, StoredState> {
     const states = new Map<string, StoredState>();
     const cycles = safeDirectory(root, CYCLES, false);
     if (cycles === null) return states;
     for (const name of fs.readdirSync(cycles)) {
-        if (!isRunId(name)) continue;
+        if (!isRunId(name) || others.has(name)) continue;
         const directory = safeDirectory(cycles, [name], false);
         const state = directory === null ? null : storedState(directory, name);
         if (state !== null) states.set(name, state);
@@ -68,13 +90,13 @@ function storedStates(root: string): Map<string, StoredState> {
 interface OpenRun { runId: string; base: string | null; pending: boolean; }
 
 /** Las ejecuciones reservadas en este checkout, sin cerrar y sin un estado que ya las dé por cerradas. */
-function openRuns(root: string, states: Map<string, StoredState>): OpenRun[] {
+function openRuns(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>): OpenRun[] {
     try {
         const checkout = checkoutAt(root);
         const cycles = cyclesDir(checkout, false);
         if (cycles === null) return [];
         return fs.readdirSync(cycles).flatMap((runId) => {
-            if (!isRunId(runId) || states.get(runId) === 'closed') return [];
+            if (!isRunId(runId) || others.has(runId) || states.get(runId) === 'closed') return [];
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
                 return owner !== null && owner.state !== 'closed' && samePlace(owner.root, checkout.root) ? [{ runId, base: owner.base, pending: owner.state === 'pending' }] : [];
@@ -105,8 +127,8 @@ function namedPlan(root: string, runId: string): string | null {
  * abierta más reciente (abrir otra no levanta lo que la vinculada congela). Sin reserva
  * legible, el estado `active`.
  */
-function currentRun(root: string, states: Map<string, StoredState>): (OpenRun & { plan: string | null }) | null {
-    const open = openRuns(root, states);
+function currentRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>): (OpenRun & { plan: string | null }) | null {
+    const open = openRuns(root, states, others);
     if (open.length === 0) {
         const active = [...states].find(([, state]) => state === 'active');
         return active ? { runId: active[0], base: null, pending: false, plan: null } : null;
@@ -117,8 +139,8 @@ function currentRun(root: string, states: Map<string, StoredState>): (OpenRun & 
 }
 
 /** Las marcas de un plan en el árbol, o `null` si no es un archivo legible dentro del checkout. */
-function markersOf(root: string, name: string): { qa: boolean; protocol: boolean } | null {
-    if (!isRegularFileInside(root, name)) return null;
+function markersOf(root: string, name: string, listings?: Listings): { qa: boolean; protocol: boolean } | null {
+    if (!isRegularFileInside(root, name, listings)) return null;
     const file = path.join(root, ...name.split('/'));
     return fs.statSync(file).size > MAX_PLAN_BYTES ? null : markersIn(fs.readFileSync(file, 'utf8'));
 }
@@ -141,7 +163,9 @@ function markedSince(root: string, from: string | null): string[] {
         from === null ? '' : list(['-c', 'diff.relative=false', 'diff', '--no-renames', '--name-only', '-z', from, '--', PLANS]),
         list(['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', PLANS]),
     ].join('').split('\0').filter((name) => name.endsWith('.md'));
-    return [...new Set(listed)].filter((name) => markersOf(root, name)?.qa === true && !markedAt(root, from, name));
+    // Un solo listado por directorio para todos los planes cambiados.
+    const listings: Listings = new Map();
+    return [...new Set(listed)].filter((name) => markersOf(root, name, listings)?.qa === true && !markedAt(root, from, name));
 }
 
 function branchBase(root: string): string | null {
@@ -152,8 +176,19 @@ function branchBase(root: string): string | null {
 /** Si alguna ejecución con sello guardado nombra el plan: el sello vale para su ciclo, no para otro. */
 function sealedFor(root: string, states: Map<string, StoredState>, plan: string): boolean {
     return [...states].some(([runId, state]) => {
-        return state !== 'active' && namedPlan(root, runId) === plan;
+        return state !== 'active' && (sealedPlan(root, runId) === plan || namedPlan(root, runId) === plan);
     });
+}
+
+/** El plan que fija la aprobación publicada: no depende de que el registro de la ejecución se escribiera. */
+function sealedPlan(root: string, runId: string): string | null {
+    try { return readApproval(root, runId)?.plan?.ref ?? null; } catch { return null; }
+}
+
+/** La punta de la rama base, salvo que se esté en ella: lo que llega mezclando la base ya es de otro ciclo. */
+function baseTip(root: string): string | null {
+    const base = resolveBaseCommit(root);
+    return base === null || currentBranch(root) === base.base.replace(/^origin\//, '') ? null : base.sha;
 }
 
 /**
@@ -161,8 +196,15 @@ function sealedFor(root: string, states: Map<string, StoredState>, plan: string)
  * abrió). Cualquier marca suya sin sello es `recovery`: no se ha probado de dónde salió.
  */
 function underRun(root: string, states: Map<string, StoredState>, run: OpenRun & { plan: string | null }): PhaseReading {
-    if (run.plan === null) return markedSince(root, run.base ?? branchBase(root)).length > 0 ? frozen('recovery') : { frozen: false };
-    if (markersOf(root, run.plan)?.qa !== true) return { frozen: false };
+    const since = (): string[] => markedSince(root, run.base ?? branchBase(root));
+    if (run.plan === null) {
+        const tip = baseTip(root);
+        return since().some((name) => tip === null || !markedAt(root, tip, name)) ? frozen('recovery') : { frozen: false };
+    }
+    const markers = markersOf(root, run.plan);
+    // El plan nombrado ya no está donde estaba: si llevaba la marca, moverlo no la retira.
+    if (markers === null) return (markedAt(root, 'HEAD', run.plan) && !markedAt(root, run.base, run.plan)) || since().length > 0 ? frozen('recovery') : { frozen: false };
+    if (!markers.qa) return { frozen: false };
     // Marca heredada de un ciclo que ya cerró con su sello, anterior a esta ejecución.
     return markedAt(root, run.base, run.plan) && sealedFor(root, states, run.plan) ? { frozen: false } : frozen('recovery');
 }
@@ -190,11 +232,12 @@ export function readPhaseState(cwd: string): PhaseReading {
     }
     try {
         const root = rootOf(cwd);
-        const states = storedStates(root);
+        const others = otherBranchRuns(root);
+        const states = storedStates(root, others);
         const stored = new Set(states.values());
         if (stored.has('sealing')) return frozen('sealing');
         if (stored.has('sealed')) return frozen('sealed');
-        const run = currentRun(root, states);
+        const run = currentRun(root, states, others);
         return run === null ? withoutRun(root, states) : underRun(root, states, run);
     } catch {
         return frozen('recovery');

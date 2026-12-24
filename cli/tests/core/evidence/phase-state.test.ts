@@ -210,6 +210,58 @@ describe('cycle freeze reader (design 6.2)', () => {
         expect(phase()).toEqual({ frozen: false });
     });
 
+    // S9: gaps of the basic reader.
+    it.each(['sealed', 'sealing'] as const)('a %s run that was never closed does not silence work on another branch', (name) => {
+        repo.git('checkout', '-q', '-b', 'feat/first');
+        const earlier = execute(NEW);
+        state(name, earlier);
+        expect(phase()).toEqual({ frozen: true, state: name });
+
+        repo.git('checkout', '-q', '-b', 'feat/unrelated');
+        expect(phase()).toEqual({ frozen: false });
+        repo.git('checkout', '-q', 'feat/first');
+        expect(phase()).toEqual({ frozen: true, state: name });
+    });
+
+    it('a completed plan that arrives by merging the base does not freeze a run that names none', () => {
+        const base = repo.git('rev-parse', '--abbrev-ref', 'HEAD');
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        repo.git('commit', '-q', '--allow-empty', '-m', 'work');
+        execute();
+        repo.git('checkout', '-q', base);
+        mark('docs/plans/theirs.md', 'other work', QA);
+        repo.git('add', 'docs/plans/theirs.md');
+        repo.git('commit', '-q', '-m', 'docs: another cycle');
+        repo.git('checkout', '-q', 'feat/next');
+        repo.git('merge', '-q', '--no-edit', base);
+
+        expect(phase()).toEqual({ frozen: false });
+        mark(NEW, QA);
+        expect(phase()).toEqual(RECOVERY);
+    });
+
+    it.each(['uncommitted', 'committed'])('moving the bound plan after its QA marker does not lift the freeze (%s)', (how) => {
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        execute(NEW);
+        mark(NEW, QA);
+        commitAll('docs: qa');
+        fs.renameSync(path.join(repo.root, NEW), path.join(repo.root, 'docs', 'plans', 'moved.md'));
+        if (how === 'committed') commitAll('docs: move');
+
+        expect(phase()).toEqual(RECOVERY);
+    });
+
+    it('lists each plan directory once however many plans changed', () => {
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        for (let index = 0; index < 8; index++) mark(`docs/plans/a-${index}.md`, 'work', QA);
+        const listed = jest.spyOn(fs, 'readdirSync');
+        try {
+            expect(phase()).toEqual(RECOVERY);
+            const plans = listed.mock.calls.filter(([target]) => String(target).endsWith(path.join('docs', 'plans')));
+            expect(plans.length).toBeLessThanOrEqual(2);
+        } finally { listed.mockRestore(); }
+    });
+
     it('works outside a repository and rejects a non-directory argument', () => {
         expect(readPhaseState(repo.home)).toEqual({ frozen: false });
         expect(() => readPhaseState(bad(''))).toThrow(/directory/);
