@@ -659,4 +659,16 @@ describe('entry currentness (ENT-02)', () => {
         f.write('home/.codex/config.toml', '# developer_instructions = "commented out"\nmodel = "x"\n');
         expect(startElsewhere('codex', 't-ok').status).toBe('issued');
     });
+
+    it('fresh session: stops reading instruction files at the source cap', () => {
+        const rules = path.join(f.root, '.claude', 'rules');
+        for (let index = 0; index < 1100; index++) f.write(`project/.claude/rules/r${String(index).padStart(4, '0')}.md`, 'x\n');
+        const read = jest.spyOn(fs, 'readFileSync');
+        try {
+            const { instructionDigests } = require('../../../src/core/currentness/sources');
+            const observed = instructionDigests('claude-code', f.root, f.root);
+            expect(observed.unobservable).toContain('source count');
+            expect(read.mock.calls.filter(([file]) => String(file).startsWith(rules)).length).toBeLessThanOrEqual(1024);
+        } finally { read.mockRestore(); }
+    });
 });

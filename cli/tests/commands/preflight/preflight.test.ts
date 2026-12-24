@@ -1190,4 +1190,12 @@ describe('entry currentness in preflight and admission (VAL-01)', () => {
             expect(await admit('codex')).toMatchObject({ state: 'blocked', entry: 'reload-required' });
         } finally { delete process.env.CODEX_THREAD_ID; }
     });
+
+    it('direct planning: a missing --cwd still reports, unverified, for a session with a receipt', async () => {
+        startSession('session-a');
+        const report = await preflight(path.join(f.base, 'missing'));
+        expect(report.entry).toMatchObject({ accepted: false, state: 'unverified', reason: 'current-state-unobservable' });
+        f.edit();
+        expect((await preflight(path.join(f.base, 'missing'))).entry).toMatchObject({ reloadRequired: true });
+    });
 });

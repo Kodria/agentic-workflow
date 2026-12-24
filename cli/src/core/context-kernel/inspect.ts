@@ -7,13 +7,15 @@ const ROOT_CONTEXT_FILES = ['AGENTS.md', 'CONSTITUTION.md', 'CLAUDE.md'];
 const START_MARKER = '<!-- AWM:CONTEXT-KERNEL:START v1 -->';
 const END_MARKER = '<!-- AWM:CONTEXT-KERNEL:END v1 -->';
 const ANCHOR_MARKER_PREFIX = '<!-- awm-context:';
+const KERNEL_MARKER_PREFIX = '<!-- AWM:CONTEXT-KERNEL:';
 const TOP_LEVEL_FIELDS = ['schema', 'kernelFiles', 'maxFixedBytes', 'entries'];
 const ENTRY_FIELDS = ['id', 'tier', 'path', 'anchor', 'when'];
 const REMEDY = 'run project-context-init and review the Context Kernel v1 artifacts';
 const MIGRATION = 'run project-context-init and review the generated rule trace; AWM never rewrites project files';
 const CARDS_DIR = ['docs', 'awm', 'context'];
-const ANCHOR_LINE = /^<!-- (awm-context:CTX-[A-Z0-9]+(?:-[A-Z0-9]+)*) -->[ \t\r]*$/gm;
+const ANCHOR_LINE = /^<!-- (awm-context:CTX-[A-Z0-9]+(?:-[A-Z0-9]+)*) -->$/;
 const MAX_CARD_FILES = 500;
+const MAX_CONTEXT_BYTES = 4 * 1024 * 1024;
 
 function invalid(detail: string): ContextKernelInspection {
     return { state: 'invalid', detail, remedy: REMEDY };
@@ -24,9 +26,49 @@ function within(root: string, candidate: string): boolean {
     return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
-function count(text: string, needle: string): number {
-    return text.split(needle).length - 1;
+type Line = { text: string; offset: number };
+
+/**
+ * The lines a marker can occupy: whole lines outside closed code fences, so a documented example
+ * or a mention in prose is never a marker. An unclosed fence hides nothing.
+ */
+function markerLines(contents: string): Line[] {
+    const lines: Line[] = [];
+    let offset = 0;
+    for (const raw of contents.split('\n')) {
+        lines.push({ text: raw.trimEnd(), offset });
+        offset += raw.length + 1;
+    }
+    if (lines[0].text.startsWith('\uFEFF')) lines[0] = { text: lines[0].text.slice(1), offset: 1 };
+    const found: Line[] = [];
+    for (let index = 0; index < lines.length; index++) {
+        const open = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(lines[index].text)?.[1];
+        if (open) {
+            const closing = new RegExp(`^ {0,3}${open[0]}{${open.length},}$`);
+            const end = lines.findIndex((line, at) => at > index && closing.test(line.text));
+            if (end !== -1) { index = end; continue; }
+        }
+        found.push(lines[index]);
+    }
+    return found;
 }
+
+/** Bounded, guarded read of a project context file. */
+function readContext(file: string): { contents?: string; detail?: string } {
+    try {
+        const stat = fs.statSync(file);
+        if (!stat.isFile()) return { detail: 'must be a regular file' };
+        if (stat.size > MAX_CONTEXT_BYTES) return { detail: `exceeds ${MAX_CONTEXT_BYTES} bytes` };
+        return { contents: fs.readFileSync(file, 'utf8') };
+    } catch (error) {
+        return { detail: `cannot be read: ${error instanceof Error ? error.message : String(error)}` };
+    }
+}
+
+const isMissing = (error: unknown): boolean => {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+};
 
 function exactFields(raw: Record<string, unknown>, fields: string[]): boolean {
     const keys = Object.keys(raw);
@@ -96,29 +138,50 @@ function parseIndex(contents: string): { index?: ContextIndexV1; detail?: string
     return { index: { schema: 1, kernelFiles: value.kernelFiles as string[], maxFixedBytes: value.maxFixedBytes as number, entries } };
 }
 
-function markerBounds(contents: string): { start: number; end: number } | null {
-    if (count(contents, START_MARKER) !== 1 || count(contents, END_MARKER) !== 1) return null;
-    const start = contents.indexOf(START_MARKER) + START_MARKER.length;
-    const end = contents.indexOf(END_MARKER);
+function markerBounds(lines: Line[]): { start: number; end: number } | null {
+    const starts = lines.filter((line) => line.text === START_MARKER);
+    const ends = lines.filter((line) => line.text === END_MARKER);
+    if (starts.length !== 1 || ends.length !== 1) return null;
+    const start = starts[0].offset + START_MARKER.length;
+    const end = ends[0].offset;
     return start < end ? { start, end } : null;
 }
 
-/** Markdown cards under docs/awm/context, not following symlinks; null when too many to be sure. */
-function cardFiles(root: string): string[] | null {
-    const found: string[] = [];
-    const pending = [CARDS_DIR.join('/')];
+/** A link to a plain file that is not Markdown cannot hold a card; anything else might. */
+function harmlessLink(name: string, file: string): boolean {
+    if (name.endsWith('.md')) return false;
+    try { return fs.statSync(file).isFile(); } catch { return false; }
+}
+
+/** Markdown cards under docs/awm/context; a detail when the set cannot be proven complete. */
+function cardFiles(root: string): { files: string[] } | { detail: string } {
+    const base = CARDS_DIR.join('/');
+    try {
+        if (fs.lstatSync(path.join(root, base)).isSymbolicLink()) return { detail: `${base} is a symbolic link` };
+    } catch (error) {
+        return isMissing(error) ? { files: [] } : { detail: `${base} cannot be inspected` };
+    }
+    const files: string[] = [];
+    const pending = [base];
     while (pending.length > 0) {
         const directory = pending.pop()!;
         let entries: fs.Dirent[];
-        try { entries = fs.readdirSync(path.join(root, directory), { withFileTypes: true }); } catch { continue; }
+        try {
+            entries = fs.readdirSync(path.join(root, directory), { withFileTypes: true });
+        } catch (error) {
+            if (isMissing(error)) continue;
+            return { detail: `${directory} cannot be read` };
+        }
         for (const entry of entries) {
             const relative = `${directory}/${entry.name}`;
-            if (entry.isDirectory()) pending.push(relative);
-            else if (entry.isFile() && entry.name.endsWith('.md')) found.push(relative);
-            if (found.length + pending.length > MAX_CARD_FILES) return null;
+            if (entry.isSymbolicLink()) {
+                if (!harmlessLink(entry.name, path.join(root, relative))) return { detail: `${relative} is a symbolic link` };
+            } else if (entry.isDirectory()) pending.push(relative);
+            else if (entry.isFile() && entry.name.endsWith('.md')) files.push(relative);
+            if (files.length + pending.length > MAX_CARD_FILES) return { detail: `${base} holds too many files` };
         }
     }
-    return found;
+    return { files };
 }
 
 /** Which file this is, independent of how its path is spelled. */
@@ -133,21 +196,27 @@ function fileIdentity(file: string): string {
  */
 function partialIndex(root: string, index: ContextIndexV1): string | null {
     const cards = cardFiles(root);
-    if (cards === null) return `${CARDS_DIR.join('/')} holds too many files to prove the index complete`;
+    if ('detail' in cards) return `${cards.detail}, so the index cannot be proven complete`;
     const indexed = new Set(index.entries.map((entry) => `${entry.path}#${entry.anchor}`));
     const kernelByIdentity = new Map(index.kernelFiles.map((file) => [fileIdentity(path.join(root, file)), file]));
-    for (const relative of new Set([...ROOT_CONTEXT_FILES, ...index.kernelFiles, ...index.entries.map((entry) => entry.path), ...cards])) {
-        const file = path.join(root, relative);
-        if (!fs.existsSync(file)) continue;
+    for (const relative of new Set([...ROOT_CONTEXT_FILES, ...index.kernelFiles, ...index.entries.map((entry) => entry.path), ...cards.files])) {
+        try {
+            fs.statSync(path.join(root, relative));
+        } catch (error) {
+            if (isMissing(error)) continue;
+            return `${relative}: cannot be inspected`;
+        }
         const target = resolveRegularInside(root, relative);
         if (!target.file) return `${relative}: ${target.detail}`;
-        const contents = fs.readFileSync(target.file, 'utf8');
-        const anchors = [...contents.matchAll(ANCHOR_LINE)].map((match) => match[1]);
+        const read = readContext(target.file);
+        if (read.contents === undefined) return `${relative}: ${read.detail}`;
+        const lines = markerLines(read.contents);
+        const anchors = lines.flatMap((line) => ANCHOR_LINE.exec(line.text)?.[1] ?? []);
         // A root file may be a link to a kernel file: its anchors are indexed under that name.
         const rootFile = ROOT_CONTEXT_FILES.includes(relative);
         const listedAs = rootFile ? kernelByIdentity.get(fileIdentity(target.file)) : relative;
         if (listedAs === undefined) {
-            if (anchors.length > 0 || contents.includes(START_MARKER)) return `${relative} carries Context Kernel markers but is not in kernelFiles`;
+            if (anchors.length > 0 || lines.some((line) => line.text === START_MARKER)) return `${relative} carries Context Kernel markers but is not in kernelFiles`;
             continue;
         }
         const orphan = anchors.find((anchor) => !indexed.has(`${listedAs}#${anchor}`));
@@ -181,14 +250,16 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
         for (const name of ROOT_CONTEXT_FILES) {
             const candidate = path.join(root, name);
             try {
-                if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-                    const contents = fs.readFileSync(candidate, 'utf8');
-                    if (!contents.includes('AWM:CONTEXT-KERNEL:') && !contents.includes(ANCHOR_MARKER_PREFIX)) continue;
-                    return invalid(`${name} contains Context Kernel markers but ${INDEX_PATH.join('/')} is missing`);
-                }
+                if (!fs.statSync(candidate).isFile()) continue;
             } catch (error) {
+                if (isMissing(error)) continue;
                 return invalid(`${name} cannot be inspected: ${error instanceof Error ? error.message : String(error)}`);
             }
+            const read = readContext(candidate);
+            if (read.contents === undefined) return invalid(`${name} ${read.detail}`);
+            const marked = markerLines(read.contents).some((line) => line.text.endsWith('-->')
+                && (line.text.startsWith(KERNEL_MARKER_PREFIX) || line.text.startsWith(ANCHOR_MARKER_PREFIX)));
+            if (marked) return invalid(`${name} contains Context Kernel markers but ${INDEX_PATH.join('/')} is missing`);
         }
         return { state: 'legacy', remedy: MIGRATION };
     }
@@ -200,24 +271,31 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
     if (!parsed.index) return invalid(`${INDEX_PATH.join('/')}: ${parsed.detail}`);
     const index = parsed.index;
 
-    const files = new Map<string, string>();
+    const files = new Map<string, Line[]>();
     for (const kernelFile of index.kernelFiles) {
         const target = resolveRegularInside(root, kernelFile);
         if (!target.file) return invalid(`${kernelFile}: ${target.detail}`);
-        const contents = fs.readFileSync(target.file, 'utf8');
-        if (!markerBounds(contents)) return invalid(`${kernelFile}: requires exactly one ordered Context Kernel v1 marker pair`);
-        files.set(kernelFile, contents);
+        const read = readContext(target.file);
+        if (read.contents === undefined) return invalid(`${kernelFile}: ${read.detail}`);
+        const lines = markerLines(read.contents);
+        if (!markerBounds(lines)) return invalid(`${kernelFile}: requires exactly one ordered Context Kernel v1 marker pair`);
+        files.set(kernelFile, lines);
     }
 
     for (const entry of index.entries) {
         const target = resolveRegularInside(root, entry.path);
         if (!target.file) return invalid(`${entry.path}: ${target.detail}`);
-        let contents: string;
-        try { contents = files.get(entry.path) ?? fs.readFileSync(target.file, 'utf8'); } catch (error) { return invalid(`${entry.path}: cannot be read: ${error instanceof Error ? error.message : String(error)}`); }
+        let lines = files.get(entry.path);
+        if (!lines) {
+            const read = readContext(target.file);
+            if (read.contents === undefined) return invalid(`${entry.path}: ${read.detail}`);
+            lines = markerLines(read.contents);
+        }
         const marker = `<!-- ${entry.anchor} -->`;
-        if (count(contents, marker) !== 1) return invalid(`${entry.path}: anchor ${entry.anchor} must appear exactly once`);
-        const anchor = contents.indexOf(marker);
-        const bounds = files.has(entry.path) ? markerBounds(contents) : null;
+        const anchored = lines.filter((line) => line.text === marker);
+        if (anchored.length !== 1) return invalid(`${entry.path}: anchor ${entry.anchor} must appear exactly once`);
+        const anchor = anchored[0].offset;
+        const bounds = files.has(entry.path) ? markerBounds(lines) : null;
         if (entry.tier === 'kernel') {
             if (!files.has(entry.path)) return invalid(`${entry.path}: kernel entry must point to a kernel file`);
             if (!bounds || anchor < bounds.start || anchor >= bounds.end) return invalid(`${entry.path}: kernel anchor ${entry.anchor} must be inside the protected region`);

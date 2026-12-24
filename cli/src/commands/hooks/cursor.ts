@@ -399,6 +399,20 @@ export function uninstallCursorHook(agent: 'cursor'): UninstallResult {
     return { status: 'uninstalled', backupPath };
 }
 
+/**
+ * Adds the receipt command beside an installed AWM sessionStart script (used by resync, so
+ * `awm update` reaches installations older than the command). No AWM script entry, no change.
+ */
+export function mergeCursorEntryCommand(config: { settingsPath: string; scriptsDir: string }): void {
+    let current: Record<string, any>;
+    try { current = readStrictJson(config.settingsPath); } catch { return; }
+    const entries: unknown[] = Array.isArray(current.hooks?.sessionStart) ? current.hooks.sessionStart : [];
+    if (!entries.some((entry) => isAwmCursorEntry(entry, config.scriptsDir, 'sessionStart')) || entries.some(isCursorEntryCommand)) return;
+    current.hooks.sessionStart = [...entries, { command: CURSOR_ENTRY_COMMAND }];
+    backupManagedFile(config.settingsPath);
+    writeFileAtomic(config.settingsPath, JSON.stringify(current, null, 2) + '\n');
+}
+
 export function resyncCursorHookFiles(
     config: { scriptsDir: string },
     registryRoot: string,

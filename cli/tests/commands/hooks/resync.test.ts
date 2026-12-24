@@ -258,4 +258,56 @@ describe('resyncInstalledHooks', () => {
         ]);
         expect(fs.readFileSync(path.join(codexScriptsDir, 'session-start'), 'utf-8')).toContain('NEW CODEX');
     });
+
+    it('adds the missing receipt command to installed Codex and Cursor hooks, once, and touches nothing else', () => {
+        writeRegistry('#!/bin/sh\n');
+        for (const name of ['codex-session-start', 'cursor-session-start', 'cursor-pre-compact', 'cursor-post-tool-use']) {
+            fs.writeFileSync(path.join(tmpRegistry, 'hooks', name), '#!/bin/sh\n', { mode: 0o755 });
+        }
+        const { installHook } = require('../../../src/commands/hooks/install');
+        const { resyncInstalledHooks } = require('../../../src/commands/hooks/resync');
+        const { computeHookStatus } = require('../../../src/commands/hooks/status');
+        const files = { codex: path.join(tmpHome, '.codex', 'hooks.json'), cursor: path.join(tmpHome, '.cursor', 'hooks.json') };
+        for (const agent of ['codex', 'cursor'] as const) {
+            installHook({ agent, registryRoot: tmpRegistry, installMethod: 'copy', baselineRegistryVersion: '4.9.0' });
+        }
+        const commandsOf = (agent: 'codex' | 'cursor'): string[] => {
+            const file = JSON.parse(fs.readFileSync(files[agent], 'utf8'));
+            return agent === 'codex'
+                ? file.hooks.SessionStart.flatMap((group: any) => group.hooks.map((hook: any) => hook.command))
+                : file.hooks.sessionStart.map((hook: any) => hook.command);
+        };
+        // What an installation from before the receipt command looks like, with a user's own hook.
+        for (const agent of ['codex', 'cursor'] as const) {
+            const file = JSON.parse(fs.readFileSync(files[agent], 'utf8'));
+            if (agent === 'codex') {
+                file.hooks.SessionStart[0].hooks.pop();
+                file.hooks.SessionStart.push({ matcher: 'startup', hooks: [{ type: 'command', command: 'echo mine' }] });
+            } else {
+                file.hooks.sessionStart.pop();
+                file.hooks.sessionStart.push({ command: 'echo mine' });
+            }
+            fs.writeFileSync(files[agent], JSON.stringify(file));
+            expect(computeHookStatus(agent).overall).toBe('DEGRADED');
+        }
+
+        for (let run = 0; run < 2; run++) resyncInstalledHooks(tmpRegistry);
+
+        for (const agent of ['codex', 'cursor'] as const) {
+            expect(commandsOf(agent).filter((command) => command === `awm hooks entry-receipt --agent ${agent}`)).toHaveLength(1);
+            expect(commandsOf(agent)).toContain('echo mine');
+            expect(computeHookStatus(agent).checks.entryCapture).toMatchObject({ ok: true });
+        }
+    });
+
+    it('never adds the receipt command where the AWM hook is not installed', () => {
+        writeRegistry('#!/bin/sh\n');
+        const file = path.join(tmpHome, '.cursor', 'hooks.json');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const own = JSON.stringify({ version: 1, hooks: { sessionStart: [{ command: 'echo mine' }] } });
+        fs.writeFileSync(file, own);
+        const { resyncInstalledHooks } = require('../../../src/commands/hooks/resync');
+        resyncInstalledHooks(tmpRegistry);
+        expect(fs.readFileSync(file, 'utf8')).toBe(own);
+    });
 });

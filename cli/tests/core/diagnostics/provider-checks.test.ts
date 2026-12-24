@@ -147,6 +147,26 @@ describe('gatherProviderChecks — realistic fully-healthy single-provider fixtu
         expect(opencode.checks.map((c: { id: string }) => c.id)).not.toContain('hook.trust');
     });
 
+    it('a Codex hook without the receipt command is reported broken, whatever its trust', () => {
+        const registry = path.join(tmpHome, '.awm/registries/baseline');
+        fs.mkdirSync(path.join(registry, 'hooks'), { recursive: true });
+        fs.writeFileSync(path.join(registry, 'hooks/codex-session-start'), '#!/bin/sh\n', { mode: 0o755 });
+        const { installHook } = require('../../../src/commands/hooks/install');
+        const installed = installHook({ agent: 'codex', registryRoot: registry, installMethod: 'copy' });
+        const script = fs.readFileSync(path.join(installed.scriptsDir, 'session-start'));
+        fs.writeFileSync(path.join(installed.scriptsDir, 'heartbeat.json'),
+            JSON.stringify({ hash: require('crypto').createHash('sha256').update(script).digest('hex') }));
+        const { gatherContext } = require('../../../src/core/diagnostics/context');
+        const trust = () => gatherContext({ cwd: tmpWork, agents: ['codex'] }).providers[0].checks
+            .find((c: { id: string }) => c.id === 'hook.trust');
+        expect(trust()).toMatchObject({ state: 'healthy' });
+
+        const settings = JSON.parse(fs.readFileSync(installed.settingsPath, 'utf8'));
+        settings.hooks.SessionStart[0].hooks.pop();
+        fs.writeFileSync(installed.settingsPath, JSON.stringify(settings));
+        expect(trust()).toMatchObject({ state: 'broken', remediationCode: 'awm-init' });
+    });
+
     it('antigravity-only, fully installed via the real install pipeline, reports overall: healthy', () => {
         seedRegistry(path.join(tmpHome, '.awm/registries/baseline'), { withAgent: false, withHooks: false });
 

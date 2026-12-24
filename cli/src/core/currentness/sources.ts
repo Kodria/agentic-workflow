@@ -111,11 +111,15 @@ export function instructionDigests(provider: Provider, launchDir: string, root: 
             return;
         }
         const name = options.name ?? label(key);
+        // At the cap nothing further is read: the set is already known to be unobservable.
+        if (seen.size >= MAX_SOURCES) {
+            if (fs.existsSync(key) && !unobservable.includes('source count')) unobservable.push('source count');
+            return;
+        }
         const observed = read(key);
         if (observed === null) { unobservable.push(name); return; }
         if (observed === 'absent' && !options.fixed) return;
         seen.add(key);
-        if (seen.size > MAX_SOURCES) { if (!unobservable.includes('source count')) unobservable.push('source count'); return; }
         digests[name] = observed === 'absent' ? 'absent' : observed.digest;
         if (observed !== 'absent' && options.imports) scan(observed.text);
     };

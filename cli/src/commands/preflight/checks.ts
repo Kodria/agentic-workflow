@@ -68,7 +68,8 @@ export type PreflightReport = {
     checks: PreflightCheck[];
     /** Present only for the explicit authoritative, remote currentness gate. */
     currentness?: CurrentnessReport;
-    /** Whether this session's instructions are the current ones. Absent outside an agent session. */
+    /** Whether this session's instructions are the current ones. `preflight` always sets it:
+     *  outside an agent session it is `unverified`. Optional only for hand-built reports. */
     entry?: EntryVerdict;
 };
 

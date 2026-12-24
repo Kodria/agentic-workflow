@@ -293,6 +293,21 @@ export function uninstallCodexHook(agent: 'codex'): UninstallResult {
     return { status: 'uninstalled', backupPath };
 }
 
+/**
+ * Adds the receipt command to an installed AWM SessionStart group that lacks it (used by resync,
+ * so `awm update` reaches installations older than the command). No AWM group, no change.
+ */
+export function mergeCodexEntryCommand(config: { settingsPath: string; scriptsDir: string }): void {
+    let current: Record<string, any>;
+    try { current = readStrictJson(config.settingsPath); } catch { return; }
+    const entries: any[] = Array.isArray(current.hooks?.SessionStart) ? current.hooks.SessionStart : [];
+    const group = entries.find((entry) => isAwmCodexEntry(entry, config.scriptsDir));
+    if (!group || group.hooks.some((hook: any) => hook?.command === CODEX_ENTRY_COMMAND)) return;
+    group.hooks.push({ type: 'command', command: CODEX_ENTRY_COMMAND });
+    backupManagedFile(config.settingsPath);
+    writeFileAtomic(config.settingsPath, JSON.stringify(current, null, 2) + '\n');
+}
+
 /** Refresh the Codex hook's script file in place (used by resync). Assumes the caller has verified the settings entry is already present. */
 export function resyncCodexHookFiles(config: { scriptsDir: string }, registryRoot: string, method: 'symlink' | 'copy'): void {
     const source = path.join(registryRoot, 'hooks/codex-session-start');

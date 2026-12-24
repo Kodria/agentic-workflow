@@ -284,7 +284,8 @@ export function verifyEntry(input: { cwd: string; provider: string; activeSessio
     }
     const receipt = stored.receipt;
     if (receipt.sessionId !== active || receipt.provider !== provider) return unverified(provider, 'identity-mismatch', 'the receipt belongs to another session');
-    const root = projectRoot(input.cwd);
+    let root: string | undefined;
+    try { root = projectRoot(input.cwd); } catch { /* reported after the launch sources are compared */ }
 
     // Versions and the launch's own sources are compared wherever the command runs from: a
     // change there always demands a new session, whatever else cannot be observed.
@@ -302,6 +303,7 @@ export function verifyEntry(input: { cwd: string; provider: string; activeSessio
         };
     }
     if (!complete) return unverified(provider, 'current-state-unobservable', `${observed.unobservable.join(', ')} cannot be observed`);
+    if (root === undefined) return unverified(provider, 'current-state-unobservable', 'cwd cannot be observed as a directory');
     if (receipt.rootId !== sha256(root)) return unverified(provider, 'root-mismatch', 'the active session started in another project root');
     const unprovable = UNPROVABLE[provider];
     if (unprovable !== undefined) return unverified(provider, 'delivery-unprovable', unprovable);

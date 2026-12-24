@@ -184,4 +184,69 @@ describe('Context Kernel v1 inspection', () => {
     it('throws for an invalid public cwd', () => {
         expect(() => inspect()(path.join(root, 'missing'))).toThrow(/cwd.*directory/);
     });
+
+    const partial = () => expect.objectContaining({ state: 'invalid', detail: expect.stringContaining('partial index') });
+    const cards = () => path.join(root, 'docs', 'awm', 'context');
+    const START = '<!-- AWM:CONTEXT-KERNEL:START v1 -->';
+    const END = '<!-- AWM:CONTEXT-KERNEL:END v1 -->';
+
+    it('partial index: a symlinked card or card directory fails closed', () => {
+        writeValidKernel();
+        const elsewhere = path.join(root, 'notes');
+        fs.mkdirSync(elsewhere);
+        fs.writeFileSync(path.join(elsewhere, 'extra.md'), '<!-- awm-context:CTX-EXTRA-001 -->\nrule\n');
+        // A junction needs no privilege on Windows; the type is ignored elsewhere.
+        fs.symlinkSync(elsewhere, path.join(cards(), 'linked'), 'junction');
+        expect(inspect()(root)).toEqual(partial());
+        fs.rmSync(path.join(cards(), 'linked'), { recursive: true, force: true });
+        fs.symlinkSync(path.join(elsewhere, 'extra.md'), path.join(cards(), 'linked.md'), 'file');
+        expect(inspect()(root)).toEqual(partial());
+        fs.rmSync(cards(), { recursive: true });
+        fs.symlinkSync(elsewhere, cards(), 'junction');
+        expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'invalid' }));
+    });
+
+    it('partial index: an unreadable or oversized card is invalid, never skipped and never thrown', () => {
+        writeValidKernel();
+        const extra = path.join(cards(), 'extra.md');
+        fs.writeFileSync(extra, 'x'.repeat(4 * 1024 * 1024 + 1));
+        expect(inspect()(root)).toEqual(partial());
+        fs.writeFileSync(extra, 'plain\n');
+        expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'valid' }));
+
+        // Permissions cannot be revoked portably (root, Windows): the failure is injected.
+        const denied = () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); };
+        for (const [method, target] of [['readFileSync', 'extra.md'], ['statSync', 'extra.md'], ['readdirSync', 'context']] as const) {
+            const original = fs[method] as (...args: unknown[]) => unknown;
+            const spy = jest.spyOn(fs, method).mockImplementation(((file: unknown, ...rest: unknown[]) =>
+                String(file).endsWith(target) ? denied() : original(file, ...rest)) as never);
+            try {
+                expect(inspect()(root)).toEqual(partial());
+            } finally { spy.mockRestore(); }
+        }
+    });
+
+    it('markers inside code fences or prose are examples, not markers', () => {
+        const example = `\n\`\`\`markdown\n${START}\n<!-- awm-context:CTX-PROCESS-001 -->\n<!-- awm-context:CTX-EXAMPLE-001 -->\n${END}\n\`\`\`\nProse about \`${START}\` and <!-- awm-context:CTX-PROCESS-001 --> anchors.\n`;
+        writeValidKernel();
+        for (const name of ['AGENTS.md', 'CONSTITUTION.md', 'docs/awm/context/releases.md']) fs.appendFileSync(path.join(root, name), example);
+        fs.writeFileSync(path.join(root, 'CLAUDE.md'), `How the kernel works:\n${example}`);
+        expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'valid' }));
+
+        fs.rmSync(path.join(root, '.awm'), { recursive: true });
+        fs.rmSync(path.join(root, 'CONSTITUTION.md'));
+        fs.writeFileSync(path.join(root, 'AGENTS.md'), `Legacy notes.\n${example}`);
+        expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'legacy' }));
+    });
+
+    it('markers match as whole lines with CRLF, and an unclosed fence hides nothing', () => {
+        writeValidKernel();
+        for (const name of ['AGENTS.md', 'CONSTITUTION.md', 'docs/awm/context/releases.md']) {
+            const file = path.join(root, name);
+            fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\n/g, '\r\n'));
+        }
+        expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'valid' }));
+        fs.writeFileSync(path.join(cards(), 'extra.md'), '```\nnever closed\n<!-- awm-context:CTX-EXTRA-001 -->\nrule\n');
+        expect(inspect()(root)).toEqual(partial());
+    });
 });
