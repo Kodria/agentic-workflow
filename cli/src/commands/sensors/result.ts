@@ -44,6 +44,8 @@ export type InterpretResultOpts = {
 
 export type ExecutePreparedOpts = {
     readOnly?: boolean;
+    /** Called once when the command actually started (not for a synthetic result or a spawn failure). */
+    onProcess?: () => void;
 };
 
 /** Exit-code sensors signal solely via process status — never invent per-file findings. */
@@ -313,6 +315,7 @@ export async function executePrepared(
     const raw = prepared.command.kind === 'legacy'
         ? await runCommand(prepared.command.value, options)
         : await runStructuredCommand(prepared.command.value, options);
+    if (!raw.spawnError) opts?.onProcess?.();
     return interpretResult(prepared, raw, { cwd, priorIdentities });
 }
 

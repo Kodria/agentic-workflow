@@ -2,12 +2,14 @@
 //
 // Identidad del checkout, locks y autoridad para escribir. `owner.json` es la
 // única autoridad: ni el archivo versionado ni un evento otorgan permisos.
+import fs from 'fs';
 import path from 'path';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { commonGitDir, currentBranch, headSha, repoRoot } from '../changes/git';
 import { isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place } from './owner';
-import { AUDIT_DIR, AuditError, buildEvent, isRunId, sanitizeBranch, type AuditEvent, type AuditOrigin } from './schema';
-import { appendToLog, directoryIdentity, realDirectory, safeDirectory, syncLog, withLock, type AppendResult } from './store';
+import type { AuditCursor } from './cursor';
+import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, buildEvent, isRunId, sanitizeBranch, type AuditEvent, type AuditOrigin } from './schema';
+import { appendToLog, directoryIdentity, readBounded, realDirectory, replaceFile, safeDirectory, syncLog, withLock, type AppendResult } from './store';
 
 export const MAX_BATCH = 64;
 export const AUDIT_SEGMENTS = AUDIT_DIR.split('/');
@@ -104,17 +106,75 @@ function assertReferences(root: string, event: AuditEvent): AuditEvent {
     return event;
 }
 
-/** Anexa al log vigente y confirma el cursor; el llamador ya tiene el lock y la custodia. */
+// ---------------------------------------------------------------------------
+// Hechos retenidos
+//
+// Anotar un control mientras corre no puede ensuciar el árbol que ese control certifica: con la
+// custodia vinculada, el hecho espera en estado local (con su momento, rama y commit) y entra en el
+// archivo versionado delante del siguiente anexado o al cerrar la ejecución.
+
+const HELD_FILE = 'held.jsonl';
+const MAX_HELD_BYTES = 4 * 1024 * 1024;
+
+type Environment = ReturnType<typeof environment>;
+
+const heldFile = (directory: string): string => path.join(directory, HELD_FILE);
+
+function heldText(directory: string): string {
+    try { return readBounded(heldFile(directory), MAX_HELD_BYTES)?.toString('utf8') ?? ''; } catch { return ''; }
+}
+
+/** Los retenidos que aún faltan en el log. Una línea dañada o ya anexada se salta: nunca bloquea la custodia. */
+function heldBuilders(directory: string, runId: string, cursor: AuditCursor): Array<(seq: number) => AuditEvent> {
+    const seen = new Set<string>();
+    return heldText(directory).split('\n').flatMap((line) => {
+        try {
+            const { origin, env, input } = JSON.parse(line) as { origin: AuditOrigin; env: Environment; input: unknown };
+            const build = (seq: number) => buildEvent(runId, origin, input, { ...env, seq });
+            const { eventId } = build(1);
+            if (seen.has(eventId) || cursor.keys[eventId] !== undefined) return [];
+            seen.add(eventId);
+            return [build];
+        } catch {
+            return [];
+        }
+    });
+}
+
+/** Lo retenido como eventos legibles, numerado a continuación de lo ya escrito. */
+export function heldEvents(directory: string, owner: Owner): AuditEvent[] {
+    return heldBuilders(directory, owner.runId, owner.cursor).map((build, index) => build(owner.cursor.seq + index + 1));
+}
+
+/** Anota sin tocar el árbol. Antes del traspaso la cola ya es privada y se escribe en ella directamente. */
+export function hold(directory: string, owner: Owner, origin: AuditOrigin, inputs: readonly unknown[], assertHeld: () => void): AppendResult[] {
+    if (owner.state !== 'bound') return write(directory, owner, origin, inputs, assertHeld);
+    const env = environment(owner.root.path);
+    const events = inputs.map((input) => buildEvent(owner.runId, origin, input, { ...env, seq: 1 }));
+    const prior = readBounded(heldFile(directory), MAX_HELD_BYTES)?.toString('utf8') ?? '';
+    const next = prior + inputs.map((input) => `${JSON.stringify({ origin, env, input })}\n`).join('');
+    if (Buffer.byteLength(next) > MAX_HELD_BYTES) throw new AuditError('limit-exceeded', 'too many pending records for this run');
+    assertHeld();
+    replaceFile(heldFile(directory), next);
+    return events.map((event) => ({ eventId: event.eventId, duplicate: false }));
+}
+
+/** Anexa al log vigente, delante lo retenido, y confirma el cursor; el llamador ya tiene el lock y la custodia. */
 export function write(directory: string, owner: Owner, origin: AuditOrigin, inputs: readonly unknown[], assertHeld: () => void): AppendResult[] {
     const log = logOf(directory, owner);
     const synced = syncLog(log, owner.cursor, owner.runId, directory);
     const env = environment(owner.root.path);
     const builders = inputs.map((input) => (seq: number) => assertReferences(owner.root.path, buildEvent(owner.runId, origin, input, { ...env, seq })));
-    const appended = appendToLog(log, synced, builders, assertHeld);
+    const held = owner.state === 'bound' ? heldBuilders(directory, owner.runId, synced.cursor) : [];
+    const appended = appendToLog(log, synced, [...held, ...builders], assertHeld);
     owner.cursor = appended.cursor;
     saveOwner(directory, owner);
-    return appended.results;
+    // Retirarlos después de guardar el cursor: una interrupción los reintenta y el cursor los deduplica.
+    if (held.length > 0) fs.rmSync(heldFile(directory), { force: true });
+    return appended.results.slice(held.length);
 }
+
+export const hasHeld = (directory: string): boolean => heldText(directory) !== '';
 
 /** Un lote de escritor interno: acotado y con el productor del origen si no trae otro. */
 export function assertBatch(inputs: readonly unknown[]): void {

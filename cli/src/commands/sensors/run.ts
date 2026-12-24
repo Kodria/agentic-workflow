@@ -40,6 +40,8 @@ import {
 } from './read-only-observation';
 import { repoRoot as resolveGitRoot } from '../../core/changes/git';
 import { decideReuse } from '../../core/evidence/eligibility';
+import { isFullSelection } from '../../core/changes/receipt';
+import { checksRequested, type CheckRequester, type RequestedCheck } from '../../core/audit/events';
 
 // Sensor JSON output can be several MB on large repos (e.g. `eslint --format json`
 // with thousands of findings). A 1MB cap killed the child with SIGTERM when
@@ -68,6 +70,8 @@ export type RunOptions = {
     readOnly?: boolean;
     /** Skip `closureOnly` sensors (RF-5.10). Makes selection non-full for receipts. */
     slice?: boolean;
+    /** Who asked. It only names the origin in the run's record. */
+    requestedBy?: CheckRequester;
 };
 
 type PreparedSlot = {
@@ -129,6 +133,7 @@ async function runPreparedSlot(
     projectCwd: string,
     baseline: ReturnType<typeof readBaseline>,
     readOnly: boolean,
+    started: Set<string>,
 ): Promise<SensorResult> {
     const { execution } = slot;
     let executionForRun = execution;
@@ -146,7 +151,7 @@ async function runPreparedSlot(
         };
     }
     const result: SensorResult = {
-        ...await executePrepared(executionForRun, projectCwd, { readOnly }),
+        ...await executePrepared(executionForRun, projectCwd, { readOnly, onProcess: () => { started.add(execution.name); } }),
         reuse: decideReuse({
             control: 'sensor',
             ran: execution.syntheticStatus === undefined && execution.command !== undefined,
@@ -248,13 +253,44 @@ function hasSelectedPack(manifest: SensorManifestV3ProjectSensors): boolean {
     return typeof manifest.pack === 'string' && manifest.pack.length > 0;
 }
 
+const CHECK_RESULT = { pass: 'pass', fail: 'fail', inconclusive: 'error', skipped: 'skipped' } as const;
+
+/** What the run's record keeps about one request (CAC-02, CAC-05, OBS-03). */
+function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<string>): RequestedCheck[] {
+    const scope = opts.slice ? 'slice' : opts.changed ? 'changed' : isFullSelection(opts) ? 'full' : 'unknown';
+    if (output.sensors.length === 0) {
+        const declared = output.mode === 'native-gate' || output.mode === 'opt-out';
+        return [{ name: 'sensor-gate', result: declared ? 'skipped' : 'error', reason: 'deferred', process: false, scope }];
+    }
+    // A run that changed the tree it was only observing certifies nothing.
+    const discarded = output.reason === 'read-only-mutation-detected';
+    return output.sensors.map((sensor) => ({
+        name: sensor.name,
+        result: discarded ? 'error' : CHECK_RESULT[sensor.status],
+        reason: sensor.reuse?.reason ?? 'deferred',
+        ...(sensor.reuse && 'detail' in sensor.reuse ? { detail: sensor.reuse.detail } : {}),
+        process: started.has(sensor.name),
+        scope,
+        durationMs: sensor.execution?.elapsedMs,
+    }));
+}
+
+/** Every request executes and leaves its cause; recording never changes the outcome. */
+export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
+    validateRunOptions(opts);
+    const started = new Set<string>();
+    const output = await selectAndRun(opts, started);
+    // Written after any read-only observation window, and held outside the worktree.
+    checksRequested(opts.cwd ?? process.cwd(), opts.requestedBy ?? 'sensors-run', requestedChecks(output, opts, started));
+    return output;
+}
+
 /**
  * One orchestration path for both manifest contracts. Preparation selects the
  * authorized command; execution, baseline handling, and verdict reduction are
  * deliberately format-agnostic.
  */
-export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
-    validateRunOptions(opts);
+async function selectAndRun(opts: RunOptions, started: Set<string>): Promise<RunOutput> {
     let project: ReturnType<typeof resolveSensorProject>;
     try { project = resolveSensorProject(opts.cwd ?? process.cwd()); }
     catch {
@@ -576,7 +612,7 @@ export async function runSensors(opts: RunOptions = {}): Promise<RunOutput> {
     }
 
     const results = await pooled(
-        prepared.map(slot => async () => runPreparedSlot(slot, projectCwd, baseline, opts.readOnly === true)),
+        prepared.map(slot => async () => runPreparedSlot(slot, projectCwd, baseline, opts.readOnly === true, started)),
         resolveConcurrency(activeManifest, prepared.length),
     );
 

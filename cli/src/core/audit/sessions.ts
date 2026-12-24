@@ -5,7 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import {
-    assertBatch, assertOpen, assertRootPresent, checkoutAt, locked, withProducer, write,
+    assertBatch, assertOpen, assertRootPresent, checkoutAt, hold, locked, withProducer, write,
 } from './custody';
 import { MAX_SESSIONS, isPlain, readJson, readOwner, samePlace, saveOwner, type Checkout, type Owner } from './owner';
 import { AuditError, SESSION_PROVIDERS, auditRelativePath, isRunId, sha256, type AuditOrigin, type SessionProvider } from './schema';
@@ -123,13 +123,13 @@ export function resolveSession(cwd: string, provider: SessionProvider, sessionId
 
 /** Escritura desde un hook: resuelve la sesión y anexa solo en el destino vinculado. */
 export function appendSessionEvents(
-    cwd: string, provider: SessionProvider, sessionId: string, origin: AuditOrigin, inputs: readonly unknown[],
+    cwd: string, provider: SessionProvider, sessionId: string, origin: AuditOrigin, inputs: readonly unknown[], options: { held?: boolean } = {},
 ): AppendResult[] {
     return sanitized(() => {
         assertBatch(inputs);
         return withSession(cwd, provider, sessionId, (resolution, run) => {
             if (!resolution.ok) throw new AuditError('invalid-session', `session binding is not usable: ${resolution.reason}`);
-            return write(run!.directory, run!.owner, origin, withProducer(inputs, origin), run!.assertHeld);
+            return (options.held ? hold : write)(run!.directory, run!.owner, origin, withProducer(inputs, origin), run!.assertHeld);
         });
     });
 }

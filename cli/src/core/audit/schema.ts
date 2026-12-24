@@ -266,6 +266,8 @@ const reasonCode = oneOf(
     'not-applicable', 'cached', 'timeout', 'missing-tool', 'not-configured', 'user-skip', 'policy', 'dependency-failed', 'interrupted', 'error', 'unknown',
     // Por qué se volvió a entregar contexto a un rol.
     'needs-context', 'repair',
+    // Por qué se ejecutó (nunca se reutiliza) u omitió un control solicitado.
+    'unknown-inputs', 'deferred',
 );
 const signalName = oneOf('SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGABRT', 'SIGKILL', 'SIGSEGV', 'SIGPIPE', 'SIGTERM', 'other');
 /** Identificador de modelo de forma conocida; lo demás se desconoce, no se persiste. */
@@ -306,6 +308,9 @@ const SHAPES = {
         checkId: req(id), result: req(oneOf('pass', 'fail', 'error', 'skipped', 'interrupted', 'unknown')), exitCode: opt(int(-(2 ** 31), 2 ** 32)),
         signal: opt(signalName), durationMs: opt(count), reason: opt(reasonCode), receiptRef: opt(digest), attempt: opt(int(1, 1000)),
         captureMs: added(count),
+        // Una solicitud: por qué, quién la pidió, con qué alcance y si llegó a haber proceso.
+        detail: added(oneOf('arbitrary-command', 'inputs-not-enumerable', 'no-input-contract', 'generation-bound', 'frozen')),
+        process: added(bool), command: added(id), scope: added(checkScope),
     },
     'review.start': {
         reviewId: req(id), role: req(reviewRole), lens: opt(reviewLens), round: req(int(0, 1000)), candidateDigest: opt(digest),

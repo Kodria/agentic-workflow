@@ -13,7 +13,7 @@ import { currentBranch, headSha, isAncestor, listWorktreeRoots } from '../change
 import { emptyCursor, recoverCursor } from './cursor';
 import {
     assertBatch, assertBranch, assertCustody, assertOpen, assertRootPresent, auditFileAt, checkoutAt, cyclesDir, environment,
-    locked, lockedRun, placeOf, stillThere, withProducer, write,
+    hasHeld, hold, locked, lockedRun, placeOf, stillThere, withProducer, write,
 } from './custody';
 import { openingEvents, type OpenRunOptions } from './flow-events';
 import { OWNER_SCHEMA, claimsOnlyOthers, handle, isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place, type RunHandle } from './owner';
@@ -204,6 +204,10 @@ export function closeRun(cwd: string, runId: string): void {
         locked(checkout, runId, ({ directory, owner }, assertHeld) => {
             if (owner.state === 'closed') return;
             assertCustody(owner, checkout);
+            // Lo retenido entra antes de cerrar; si no puede, queda en el estado local y `readRun` lo sigue mostrando.
+            if (owner.state === 'bound' && hasHeld(directory)) {
+                try { write(directory, owner, 'cli', [], assertHeld); } catch { /* cerrar no depende de la telemetría */ }
+            }
             assertHeld();
             owner.state = 'closed';
             saveOwner(directory, owner);
@@ -217,7 +221,7 @@ export function closeRun(cwd: string, runId: string): void {
 
 /** Escritor interno (CLI o adaptador de proveedor) desde la raíz vinculada. */
 export function appendRunEvents(
-    cwd: string, runId: string, origin: AuditOrigin, inputs: readonly unknown[], options: { generation?: number } = {},
+    cwd: string, runId: string, origin: AuditOrigin, inputs: readonly unknown[], options: { generation?: number; held?: boolean } = {},
 ): AppendResult[] {
     return sanitized(() => {
         assertBatch(inputs);
@@ -227,7 +231,7 @@ export function appendRunEvents(
             if (options.generation !== undefined && options.generation !== owner.generation) {
                 throw new AuditError('stale-generation', 'writer generation is stale');
             }
-            return write(directory, owner, origin, withProducer(inputs, origin), assertHeld);
+            return (options.held ? hold : write)(directory, owner, origin, withProducer(inputs, origin), assertHeld);
         });
     });
 }

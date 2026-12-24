@@ -169,6 +169,8 @@ export interface LocalFactsOptions {
     origin?: 'cli' | 'agent';
     /** Reloj monotónico en milisegundos. */
     clock?: () => number;
+    /** Retener en estado local hasta el siguiente anexado, sin tocar el árbol. */
+    held?: boolean;
 }
 
 /**
@@ -190,15 +192,48 @@ export function recordLocalFacts(
         const started = clock();
         const session = sessionId && resolveSession(cwd, 'claude-code', sessionId).ok ? sessionId : null;
         if (session === null && !hint) throw new Error('no run to record in');
-        if (journalDeclaresAuditRecord(cwd)) {
+        // Retenido no toca el archivo, así que no puede invalidar la evidencia de quien lo declare.
+        if (!options.held && journalDeclaresAuditRecord(cwd)) {
             // Escribir invalidaría la evidencia de quien lo declara: la captura se degrada, no se excluye su insumo.
             process.stderr.write('awm: the run record is a declared input of this journal, so the fact was not recorded in it\n');
             throw new Error('the run record is a declared input');
         }
         const inputs = build(() => Math.max(0, Math.round(clock() - started)));
-        if (session !== null) appendSessionEvents(cwd, 'claude-code', session, origin, inputs);
-        else appendRunEvents(cwd, hint!, origin, inputs);
+        if (session !== null) appendSessionEvents(cwd, 'claude-code', session, origin, inputs, { held: options.held });
+        else appendRunEvents(cwd, hint!, origin, inputs, { held: options.held });
     });
+}
+
+/** Quién pidió el control. */
+export type CheckRequester = 'sensors-run' | 'baseline' | 'preflight' | 'admission' | 'hook' | 'evidence-run' | 'evidence-verify';
+
+/** Lo que pasó con un control solicitado: nunca se reutiliza, así que o se ejecutó o se difirió. */
+export interface RequestedCheck {
+    name: string;
+    result: 'pass' | 'fail' | 'error' | 'skipped' | 'unknown';
+    reason: 'unknown-inputs' | 'deferred';
+    detail?: 'arbitrary-command' | 'inputs-not-enumerable' | 'no-input-contract' | 'generation-bound' | 'frozen';
+    /** Si la solicitud llegó a iniciar un proceso. */
+    process: boolean;
+    scope?: 'slice' | 'changed' | 'full' | 'unknown';
+    durationMs?: number;
+}
+
+/** Una solicitud: un hecho por control, con causa y origen (CAC-02, CAC-05, OBS-03). Mejor esfuerzo. */
+export function checksRequested(cwd: string, command: CheckRequester, checks: readonly RequestedCheck[]): boolean {
+    const request = crypto.randomUUID();
+    let written = true;
+    for (let at = 0; at < checks.length; at += BATCH) {
+        written = recordLocalFacts(cwd, () => checks.slice(at, at + BATCH).map(({ name, durationMs, ...check }, index) => ({
+            type: 'check.result', operationId: request, ordinal: at + index,
+            data: {
+                ...check, command,
+                checkId: isSafeId(name) ? name : operationOf('check', String(name)),
+                durationMs: Number.isFinite(durationMs) && durationMs! >= 0 ? Math.round(durationMs!) : undefined,
+            },
+        })), { held: true }) && written;
+    }
+    return written;
 }
 
 /** ID estable en la forma que admite la auditoría, para identificadores locales de cualquier forma. */

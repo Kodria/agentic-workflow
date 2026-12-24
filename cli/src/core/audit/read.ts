@@ -3,7 +3,7 @@
 // Lectura de una ejecución. Sin custodia local solo se lee el archivo versionado.
 import fs from 'fs';
 import path from 'path';
-import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, lockedRun, runDir } from './custody';
+import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, heldEvents, lockedRun, runDir } from './custody';
 import { verifiesPrefix } from './cursor';
 import { readOwner, samePlace, type RunState } from './owner';
 import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, auditRelativePath, isRunId, type AuditEvent } from './schema';
@@ -36,13 +36,15 @@ export function readRun(cwd: string, runId: string): RunRead {
                 try { assertRootPresent(owner.root); file = auditFileAt(owner.root, runId, false); } catch { file = null; }
             }
             if (file === null || !leafStat(file)) file = safeDirectory(checkout.root.path, AUDIT_SEGMENTS, false) === null ? null : path.join(checkout.root.path, relative);
-            return { owner, content: file === null ? null : readBounded(file, MAX_AUDIT_BYTES) };
+            return { owner, content: file === null ? null : readBounded(file, MAX_AUDIT_BYTES), held: owner ? heldEvents(directory!, owner) : [] };
         };
-        const { owner, content } = directory === null ? snapshot() : withLock(path.join(directory, 'lock'), snapshot);
+        const { owner, content, held } = directory === null ? snapshot() : withLock(path.join(directory, 'lock'), snapshot);
         if (content === null) throw new AuditError('run-not-found', 'no audit record for this run in this checkout');
         const read = readAuditLog(content, runId);
         // Con custodia local, lo leído tiene que conservar el prefijo que el escritor verificó.
         if (owner && !verifiesPrefix(toLf(content), owner.cursor)) read.diagnostics.unshift('audit log diverges from the verified prefix');
+        // Los controles anotados y aún no escritos también son localizables (OBS-03).
+        read.events.push(...held);
         return { runId, ...read, custody: owner ? 'local' : 'none', state: owner?.state ?? null };
     });
 }

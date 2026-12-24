@@ -255,4 +255,126 @@ describe('runSensors never answers from an earlier result (CAC-01, VAL-05)', () 
         expect(mockRunStructuredCommand).toHaveBeenCalledTimes(2);
         expect(mixed.overall).not.toBe('pass');
     });
+
+    // Every request leaves its cause, its origin and whether a process started in the run's record (CAC-02, OBS-03).
+    describe('under an open audit run', () => {
+        let runId: string;
+        const binding = () => require('../../../src/core/audit/binding');
+        const records = () => require('../../../src/core/audit/read').readRun(project, runId).events
+            .filter((event: any) => event.type === 'check.result');
+        const versioned = () => {
+            const file = path.join(project, 'docs', 'awm', 'audit', `${runId}.jsonl`);
+            return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        };
+        const status = () => git(project, ['status', '--porcelain', '--untracked-files=all']).trim();
+
+        beforeEach(() => {
+            const { openOptions } = require('../../helpers/audit-fixture');
+            runId = binding().openRun(project, openOptions()).runId;
+            binding().bindRun(project, runId, '.');
+            git(project, ['add', '-A']);
+            git(project, ['commit', '-qm', 'chore: audit custody']);
+            process.env.AWM_RUN_ID = runId;
+        });
+        afterEach(() => { delete process.env.AWM_RUN_ID; });
+
+        it('two requests: an external counter process runs twice and each request records its cause (VAL-04, CAC-02)', async () => {
+            const counter = path.join(home, 'counter');
+            const actual = jest.requireActual('../../../src/commands/sensors/exec');
+            mockRunStructuredCommand.mockImplementation((_command: unknown, options: unknown) => actual.runStructuredCommand(
+                { executable: 'node', resolution: 'path', args: ['-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'x')`] }, options));
+
+            await run();
+            await run();
+
+            expect(fs.readFileSync(counter, 'utf8')).toBe('xx');
+            expect(records().map((event: any) => event.data.detail)).toEqual(['inputs-not-enumerable', 'inputs-not-enumerable']);
+            expect(records()[0].data).toMatchObject({ checkId: 'lint', result: 'pass', reason: 'unknown-inputs', process: true, command: 'sensors-run', scope: 'full' });
+            expect(records()[0].producer).toBe('cli');
+            expect(new Set(records().map((event: any) => event.operationId)).size).toBe(2);
+            expect(status()).toBe('');
+        });
+
+        it('information only: an earlier pass does not satisfy the second request, which is judged by its own process (EJE-05)', async () => {
+            expect((await run()).overall).toBe('pass');
+            mockRunStructuredCommand.mockResolvedValue(exited(1, JSON.stringify(eslintFinding)));
+
+            expect((await run()).overall).toBe('fail');
+
+            expect(records().map((event: any) => [event.data.result, event.data.process])).toEqual([['pass', true], ['fail', true]]);
+        });
+
+        it('a sensor that did not run is deferred without a process', async () => {
+            edit(manifestFile(), (m) => { m.sensors.lint.enabled = false; });
+
+            await run();
+
+            expect(records()[0].data).toMatchObject({ checkId: 'lint', result: 'skipped', reason: 'deferred', process: false });
+        });
+
+        it('a request that selects nothing to run records the omission', async () => {
+            fs.writeFileSync(manifestFile(), '{');
+
+            await run();
+
+            expect(records()[0].data).toMatchObject({ checkId: 'sensor-gate', result: 'error', reason: 'deferred', process: false });
+        });
+
+        it('a program that cannot start records that no process ran', async () => {
+            mockRunStructuredCommand.mockResolvedValue({ stdout: '', stderr: '', exitCode: null, signal: null, elapsedMs: 0, spawnError: Object.assign(new Error('no such program'), { code: 'ENOENT' }) });
+
+            await run();
+
+            expect(records()[0].data).toMatchObject({ result: 'fail', process: false });
+        });
+
+        it('request records enter the versioned file with the next fact of the run, once and in order', async () => {
+            await run();
+            expect(versioned().filter((event: any) => event.type === 'check.result')).toHaveLength(0);
+
+            binding().appendRunEvents(project, runId, 'cli', [{ type: 'check.result', producer: 'cli', operationId: 'later', data: { checkId: 'unit', result: 'pass' } }]);
+            binding().appendRunEvents(project, runId, 'cli', [{ type: 'check.result', producer: 'cli', operationId: 'latest', data: { checkId: 'unit', result: 'pass' } }]);
+
+            expect(versioned().filter((event: any) => event.type === 'check.result').map((event: any) => event.data.checkId)).toEqual(['lint', 'unit', 'unit']);
+            expect(records().map((event: any) => event.data.checkId)).toEqual(['lint', 'unit', 'unit']);
+            expect(versioned().map((event: any) => event.seq)).toEqual(versioned().map((_event: any, index: number) => index + 1));
+        });
+
+        it('closing the run writes the pending request records', async () => {
+            await run();
+
+            binding().closeRun(project, runId);
+
+            expect(versioned().at(-1)).toMatchObject({ type: 'check.result', data: { checkId: 'lint', reason: 'unknown-inputs' } });
+        });
+
+        it('a damaged pending record never blocks later facts', async () => {
+            await run();
+            fs.appendFileSync(path.join(project, '.git', 'awm', 'cycles', runId, 'held.jsonl'), 'not json\n{"origin":"cli"}\n');
+
+            binding().closeRun(project, runId);
+
+            expect(versioned().filter((event: any) => event.type === 'check.result')).toHaveLength(1);
+        });
+
+        it.each([
+            ['pass', () => ok(), 'pass'],
+            ['fail', () => exited(1, JSON.stringify(eslintFinding)), 'fail'],
+        ])('an audit that cannot be written leaves a %s verdict unchanged', async (_name, outcome, overall) => {
+            fs.mkdirSync(path.join(project, '.git', 'awm', 'cycles', runId, 'held.jsonl'));
+            mockRunStructuredCommand.mockResolvedValue(outcome());
+
+            expect((await run()).overall).toBe(overall);
+            expect(mockRunStructuredCommand).toHaveBeenCalledTimes(1);
+        });
+
+        it('mutation guard: a failed output is neither accepted nor recorded as a success (VAL-11)', async () => {
+            mockRunStructuredCommand.mockResolvedValue(exited(2, 'crash'));
+
+            const out = await run();
+
+            expect(out.overall).not.toBe('pass');
+            expect(records()[0].data.result).not.toBe('pass');
+        });
+    });
 });
