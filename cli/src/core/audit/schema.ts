@@ -272,8 +272,11 @@ const model = when(isModelId);
 const guarantee = oneOf('certified', 'not-certified', 'provider-bound', 'local-bound', 'presence-only', 'unverified', 'unknown');
 const checkScope = oneOf('task', 'slice', 'branch', 'changed', 'full', 'unknown');
 const checkProducer = oneOf('cli', 'provider', 'agent', 'controller', 'hook', 'unknown');
-const reviewRole = oneOf('implementer', 'specification', 'code-quality', 'fidelity', 'quality-lens', 'design-fidelity', 'security', 'controller', 'other');
-const reviewLens = oneOf('security', 'robustness', 'performance', 'maintainability', 'integration', 'testing', 'architecture', 'design', 'general', 'other');
+/** Vocabulario de una revisión: el registro, las reservas y el ledger admiten el mismo. */
+export const REVIEW_ROLES = ['specification', 'code-quality', 'fidelity', 'quality-lens', 'design-fidelity', 'security', 'controller', 'other'] as const;
+export const REVIEW_LENSES = ['security', 'robustness', 'performance', 'maintainability', 'integration', 'testing', 'architecture', 'design', 'general', 'other'] as const;
+const reviewRole = oneOf('implementer', ...REVIEW_ROLES);
+const reviewLens = oneOf(...REVIEW_LENSES);
 /** `selective` o el disparador de contexto completo de Evidence Capsule v1. */
 const contextPolicy = oneOf(
     'selective', 'ambiguous', 'security-or-robustness', 'root-configuration', 'public-contract', 'uncertain-cross-cutting-impact',

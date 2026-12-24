@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import type { ObservedCall, ObservedContext } from '../audit/events';
 import { dispatchIdOf, observedContext } from '../evidence/native-verdict';
-import { readGuardedFile } from '../guarded-read';
+import { readGuardedBytes } from '../guarded-read';
 import { secureFs } from '../secure-fs/native-bridge';
 
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -113,15 +113,7 @@ function childFile(input: { configDir: string; transcriptPath: string; childPath
 }
 
 export function readClaudeDispatchTranscript(input: { configDir: string; transcriptPath: string; childPath: string; sessionId: string; agentId: string }): ClaudeDispatchTranscript {
-    const bytes = readGuardedFile(childFile(input), (descriptor, size) => {
-        const content = Buffer.alloc(Number(size));
-        for (let offset = 0; offset < content.length;) {
-            const read = fs.readSync(descriptor, content, offset, content.length - offset, offset);
-            if (read === 0) throw new Error('Claude child transcript changed while being read');
-            offset += read;
-        }
-        return content;
-    }, MAX_BYTES);
+    const bytes = readGuardedBytes(childFile(input), MAX_BYTES);
     if (bytes === null) throw new Error('Claude child transcript is absent');
     const lines = bytes.toString('utf8').split('\n');
     // Lo que sigue al último salto es una línea a medio escribir: no es un final.

@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import type { ObservedRole } from '../audit/events';
 import { isCliVersion, sha256 } from '../audit/schema';
-import { readGuardedFile } from '../guarded-read';
+import { readGuardedBytes } from '../guarded-read';
 import { isObservableInode } from '../fs-identity';
 import { childIdentity, readDispatch, settleReturn, type PendingTranscript, type ReturnObservation, type VerdictView } from './dispatch-store';
 import { resolveRun } from './host-run';
@@ -68,19 +68,18 @@ function underCursor(home: string, file: string): string | null {
     return relative === null ? null : path.join(real, relative);
 }
 
+/** El hijo puede estar escribiéndose: unas pocas lecturas antes de darlo por ilegible. */
 function readStored(file: string): ChildFile {
+    for (let attempt = 1; ; attempt++) {
+        try { return readOnce(file); } catch (error) { if (attempt >= 3) throw error; }
+    }
+}
+
+function readOnce(file: string): ChildFile {
     const stats = fs.lstatSync(file, { bigint: true });
     // Un segundo nombre del mismo archivo es un alias: no se puede saber de quién es.
     if (!stats.isFile() || stats.nlink !== 1n || !isObservableInode(stats.ino)) throw new Error('child transcript is not an individual regular file');
-    const content = readGuardedFile(file, (descriptor, size) => {
-        const bytes = Buffer.alloc(Number(size));
-        for (let offset = 0; offset < bytes.length;) {
-            const read = fs.readSync(descriptor, bytes, offset, bytes.length - offset, offset);
-            if (read === 0) throw new Error('child transcript changed while being read');
-            offset += read;
-        }
-        return bytes;
-    }, MAX_TRANSCRIPT_BYTES);
+    const content = readGuardedBytes(file, MAX_TRANSCRIPT_BYTES);
     if (content === null) throw new Error('child transcript is absent');
     return { file, dev: stats.dev.toString(), ino: stats.ino.toString(), born: stats.birthtimeNs.toString(), content };
 }
@@ -166,8 +165,9 @@ function observation(
     host: { hostVersion: string | null; durationMs: number | null },
 ): ReturnObservation {
     const returned = turns.final === null ? null : assessReturn(turns.final);
-    // Sin bloque el texto puede ser intermedio: no fija todavía ningún final.
-    const concluded = returned !== null && returned.kind !== 'none';
+    // Sin bloque el texto puede ser intermedio: no fija todavía ningún final. Una
+    // petición de contexto sí cierra su turno: la respuesta llega con otro cierre.
+    const concluded = returned !== null && (returned.kind !== 'none' || returned.issue === 'needs-context');
     const pending: PendingTranscript = {
         file: child.file, dev: child.dev, ino: child.ino, prefixBytes: turns.bytes, prefixDigest: sha256(child.content.subarray(0, turns.bytes)),
         summary: summary === null ? null : JSON.stringify(summary), sessionId, durationMs: host.durationMs,
@@ -176,7 +176,7 @@ function observation(
         provider: 'cursor', sessionId, dispatchId, identity: childIdentity('cursor', sessionId, child.file),
         physical: `file:${sha256(`${child.dev}:${child.ino}:${child.born}`)}`, source: 'cursor-subagent-stop', returned,
         fingerprint: concluded ? messageDigest(turns.final!) : null,
-        conflict: concluded && summary !== null && !sameVerdict(summary, returned.verdict), interrupted: false,
+        conflict: returned !== null && returned.kind !== 'none' && summary !== null && !sameVerdict(summary, returned.verdict), interrupted: false,
         pending: concluded ? null : pending,
         hostVersion: host.hostVersion, context: turns.prompt === null ? null : observedContext(turns.prompt), usage: role(host.durationMs),
     };
@@ -204,26 +204,43 @@ export function captureCursorStop(input: { cwds: readonly string[]; value: unkno
 }
 
 /**
+ * El mismo archivo, si sigue ahí. `changed` es otra identidad o un prefijo
+ * reescrito; `unreadable` es un fallo que puede pasar y no dice nada del hijo.
+ */
+function reread(pending: PendingTranscript): ChildFile | 'changed' | 'unreadable' {
+    let child: ChildFile;
+    try {
+        const stats = fs.lstatSync(pending.file, { bigint: true });
+        if (!stats.isFile() || stats.nlink !== 1n || stats.dev.toString() !== pending.dev || stats.ino.toString() !== pending.ino) return 'changed';
+        child = readStored(pending.file);
+    } catch {
+        return 'unreadable';
+    }
+    const intact = child.dev === pending.dev && child.ino === pending.ino && child.content.length >= pending.prefixBytes
+        && sha256(child.content.subarray(0, pending.prefixBytes)) === pending.prefixDigest;
+    return intact ? child : 'changed';
+}
+
+/**
  * Al consumir: si el final aún no estaba escrito, relee el mismo archivo. Exige la
  * misma identidad física y el prefijo ya verificado; otra cosa invalida la reserva.
+ * Un fallo de lectura la deja pendiente para otro consumo.
  */
 export function refreshPendingCursor(cwd: string, runId: string, dispatchId: string): void {
     const record = readDispatch(cwd, runId, dispatchId);
     const pending = record?.state === 'pending' ? record.pending : null;
     if (!record || record.provider !== 'cursor' || !pending) return;
-    let child: ChildFile | null = null;
-    try { child = readStored(pending.file); } catch { child = null; }
-    const summary = pending.summary === null ? null : JSON.parse(pending.summary) as Verdict;
-    const intact = child !== null && child.dev === pending.dev && child.ino === pending.ino && child.content.length >= pending.prefixBytes
-        && sha256(child.content.subarray(0, pending.prefixBytes)) === pending.prefixDigest;
-    if (!intact) {
+    const child = reread(pending);
+    if (child === 'unreadable') return;
+    if (child === 'changed') {
         settleReturn(cwd, runId, {
             provider: 'cursor', sessionId: pending.sessionId, dispatchId, identity: record.identity!, physical: record.physical,
             source: 'cursor-subagent-stop', returned: null, fingerprint: null, conflict: true, interrupted: false,
         });
         return;
     }
+    const summary = pending.summary === null ? null : JSON.parse(pending.summary) as Verdict;
     // La identidad ya quedó fijada en el cierre; releer el mismo archivo no la cambia.
     const host = { hostVersion: record.hostVersion, durationMs: pending.durationMs };
-    settleReturn(cwd, runId, { ...observation(pending.sessionId, dispatchId, child!, readTurns(child!.content), summary, host), physical: record.physical });
+    settleReturn(cwd, runId, { ...observation(pending.sessionId, dispatchId, child, readTurns(child.content), summary, host), physical: record.physical });
 }

@@ -4,6 +4,7 @@ import os from 'os';
 import crypto from 'crypto';
 import { canCreateSymlinks } from '../../helpers/platform';
 import { readRun } from '../../../src/core/audit/read';
+import { captureCursorStop, refreshPendingCursor } from '../../../src/core/evidence/cursor-verdict';
 import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, tempConfig, verdictOf, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
 
 describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', () => {
@@ -445,6 +446,70 @@ describe('Cursor IDE subagentStop verdict capture', () => {
         });
         expect([replaced.view, rewritten.view, changedCandidate.view].map((item) => item.acceptedAsVerdict)).toEqual([false, false, false]);
         expect(receiptsAt(repo.root, repo.runId)).toEqual([`${completed.reserved.dispatchId}.json`]);
+    });
+
+    const pendingChild = () => {
+        const reserved = review();
+        const file = childFile();
+        write(file, [user(`${reserved.header}\nReview.`)]);
+        stop(event(reserved.header, file));
+        expect(seen(reserved.dispatchId)).toMatchObject({ status: 'pending' });
+        return { reserved, file, finish: () => fs.appendFileSync(file, `${assistant(block(reserved.dispatchId))}\n`) };
+    };
+    /** Runs `once` right before the child file is first opened: between its inspection and its read. */
+    const beforeOpening = (file: string, once: () => void) => {
+        const open = fs.openSync;
+        let pending = true;
+        return jest.spyOn(fs, 'openSync').mockImplementation(((target: fs.PathLike, ...rest: [any, any?]) => {
+            if (pending && String(target) === file) { pending = false; once(); }
+            return open(target, ...rest);
+        }) as typeof fs.openSync);
+    };
+
+    it('keeps a delayed final pending while its file cannot be read or is still being written', () => {
+        const run = pendingChild();
+        const id = run.reserved.dispatchId;
+        const status = () => {
+            refreshPendingCursor(repo.root, repo.runId, id);
+            jest.restoreAllMocks();
+            return JSON.parse(fs.readFileSync(path.join(repo.root, '.git', 'awm', 'cycles', repo.runId, 'native', `dispatch-${id}.json`), 'utf8')).state;
+        };
+        fs.renameSync(run.file, `${run.file}.away`);
+        expect(status()).toBe('pending');
+        fs.renameSync(`${run.file}.away`, run.file);
+        beforeOpening(run.file, () => { throw Object.assign(new Error('too many open files'), { code: 'EMFILE' }); });
+        expect(status()).toBe('pending');
+        run.finish();
+        beforeOpening(run.file, () => fs.appendFileSync(run.file, '{"role":"assist'));
+        expect(status()).toBe('accredited');
+    });
+
+    it('retries the stop itself when the child file grows while being read', () => {
+        const reserved = review();
+        const file = childFile();
+        write(file, [user(`${reserved.header}\nReview.`), assistant(block(reserved.dispatchId))]);
+        beforeOpening(file, () => fs.appendFileSync(file, '{"role":"assist'));
+        try {
+            expect(captureCursorStop({ cwds: [repo.root], value: event(reserved.header, file), home: repo.home }))
+                .toMatchObject({ status: 'accredited' });
+        } finally { jest.restoreAllMocks(); }
+    });
+
+    it('keeps NEEDS_CONTEXT pending until a completed stop brings the answer, and records the request', () => {
+        const reserved = review();
+        const id = reserved.dispatchId;
+        const file = childFile();
+        const needs = assistant('status: NEEDS_CONTEXT\nmissing-source: SRC-S5\nreason: absent');
+        write(file, [user(`${reserved.header}\nReview.`), needs]);
+        stop(event(reserved.header, file));
+        expect(seen(id)).toMatchObject({ status: 'pending', reason: 'needs-context' });
+        // The resumed child has written its answer but has not been reported finished.
+        write(file, [user(`${reserved.header}\nReview.`), needs, user('Here is SRC-S5.'), assistant(block(id))]);
+        expect(seen(id)).toMatchObject({ status: 'pending', acceptedAsVerdict: false });
+        stop(event(reserved.header, file));
+        expect(seen(id)).toMatchObject({ status: 'accredited', result: 'clean' });
+        expect(readRun(repo.root, repo.runId).events.filter((item) => item.type === 'context' && item.ids.dispatch === id).map((item) => item.data))
+            .toEqual(expect.arrayContaining([expect.objectContaining({ sourceIds: ['SRC-S5'], expansions: 1 })]));
     });
 
     it('works from the user hook directory and writes only at the bound worktree', () => {

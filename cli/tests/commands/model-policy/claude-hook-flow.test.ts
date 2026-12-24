@@ -330,6 +330,45 @@ describe('Claude native verdict capture (no journal)', () => {
         expect(twice.seen().acceptedAsVerdict).toBe(false);
     });
 
+    it('lets the answer given after a NEEDS_CONTEXT supersede it, by Handback or by final message', () => {
+        const needs = 'status: NEEDS_CONTEXT\nmissing-source: SRC-S5\nreason: not delivered';
+        const answer = (id: string) => `verdict: approved\n${block(id)}`;
+        const asked = () => {
+            const run = review();
+            transcript(run.agent, [run.prompt]);
+            handback(run.agent, needs, 'toolu_01');
+            stop(run.agent, 'I asked for context.');
+            expect(run.seen()).toMatchObject({ status: 'pending', reason: 'needs-context' });
+            return run;
+        };
+        const byHandback = asked();
+        handback(byHandback.agent, answer(byHandback.reserved.dispatchId), 'toolu_02');
+        stop(byHandback.agent, 'Delivered.');
+        expect(byHandback.seen()).toMatchObject({ status: 'accredited', result: 'clean' });
+
+        const byMessage = asked();
+        // A redelivery of the first stop changes nothing.
+        stop(byMessage.agent, 'I asked for context.');
+        expect(byMessage.seen()).toMatchObject({ status: 'pending', reason: 'needs-context' });
+        stop(byMessage.agent, answer(byMessage.reserved.dispatchId));
+        expect(byMessage.seen()).toMatchObject({ status: 'accredited', result: 'clean' });
+
+        // A block in the very turn that asked for context still contradicts it.
+        const sameTurn = review();
+        transcript(sameTurn.agent, [sameTurn.prompt]);
+        handback(sameTurn.agent, needs);
+        stop(sameTurn.agent, block(sameTurn.reserved.dispatchId));
+        expect(sameTurn.seen().acceptedAsVerdict).toBe(false);
+
+        // The transcript still ending in the request is a delayed write, not a second final.
+        const delayed = review();
+        transcript(delayed.agent, [delayed.prompt, finalLine(delayed.agent, needs)]);
+        stop(delayed.agent, needs);
+        expect(delayed.seen()).toMatchObject({ status: 'pending', reason: 'needs-context' });
+        stop(delayed.agent, answer(delayed.reserved.dispatchId));
+        expect(delayed.seen()).toMatchObject({ status: 'accredited', result: 'clean' });
+    });
+
     it('keeps NEEDS_CONTEXT pending and never stores the report text or the prompt', () => {
         const run = review();
         const secret = 'zebra-private-sentence';

@@ -6,7 +6,7 @@ import {
 import { addReviewRecord, attribute, listReviews } from '../../core/ledger/reviews';
 import { DEFECT_CLASS, DEFERRED_REASONS, LEDGER_REF, RESOLVED_HOWS, REVIEW_RESULTS } from '../../core/ledger/types';
 import { observeEvent } from '../../core/audit/binding';
-import { isModelId, isPhaseRef, opaqueRef } from '../../core/audit/schema';
+import { isModelId, isPhaseRef, opaqueRef, REVIEW_LENSES, REVIEW_ROLES } from '../../core/audit/schema';
 import { operationOf } from '../../core/audit/events';
 import type {
     LedgerEntry, Polarity, LedgerClass, Severity, DeferredReason, ResolvedHow,
@@ -68,9 +68,8 @@ function integer(value: string | undefined, name: string): number | undefined {
     return Number(value);
 }
 
-const AUDIT_ROLES = ['implementer', 'specification', 'code-quality', 'fidelity', 'quality-lens', 'design-fidelity', 'security', 'controller'];
-const AUDIT_LENSES = ['security', 'robustness', 'performance', 'maintainability', 'integration', 'testing', 'architecture', 'design', 'general'];
-const within = (allowed: string[], value: string | undefined): string | undefined =>
+const AUDIT_ROLES: readonly string[] = ['implementer', ...REVIEW_ROLES];
+const within = (allowed: readonly string[], value: string | undefined): string | undefined =>
     (value === undefined ? undefined : allowed.includes(value) ? value : 'other');
 
 /**
@@ -114,7 +113,7 @@ function registerReviewCommands(ledger: Command): void {
                 requestedModel: flag(opts.requestedModel, '--requested-model'),
             });
             declare(cwd, record.runId, 'review.start', record.reviewId, {
-                reviewId: record.reviewId, role: within(AUDIT_ROLES, record.role), lens: within(AUDIT_LENSES, record.lens), round: record.round,
+                reviewId: record.reviewId, role: within(AUDIT_ROLES, record.role), lens: within(REVIEW_LENSES, record.lens), round: record.round,
                 candidateDigest: record.version?.startsWith('sha256:') ? record.version : undefined, scope: record.scope,
                 requestedModel: isModelId(record.requestedModel) ? record.requestedModel : undefined,
             }, record.phase);

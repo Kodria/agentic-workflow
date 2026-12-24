@@ -4,7 +4,10 @@ import path from 'path';
 import { cycleEvidenceFixture } from '../../helpers/evidence-fixtures';
 import { writeCycleEvidence } from '../../../src/core/evidence/store';
 import { posixOnly } from '../../helpers/platform';
-import { assessReturn, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
+import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
+import { childIdentity, consumeVerdict, reserveDispatch, settleReturn, type ReturnObservation } from '../../../src/core/evidence/dispatch-store';
+import * as auditStore from '../../../src/core/audit/store';
+import { block as verdictBlock, makeNativeRepo, receiptsAt, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('cycle evidence store', () => {
   let root: string;
@@ -89,5 +92,68 @@ describe('native verdict envelope (design 3.2)', () => {
   test('a NEEDS_CONTEXT response without a block stays a three-line request, never a verdict', () => {
     const assessed = assessReturn('status: NEEDS_CONTEXT\nmissing-source: x\nreason: y');
     expect(assessed).toMatchObject({ kind: 'none', issue: 'needs-context' });
+  });
+});
+
+describe('untrusted return messages', () => {
+  const id = '3f1c2b9a-7d4e-4c1a-9b2f-0a1b2c3d4e5f';
+  const elapsed = (work: () => void) => {
+    const started = process.hrtime.bigint();
+    work();
+    return Number((process.hrtime.bigint() - started) / 1_000_000n);
+  };
+
+  test('stays linear on the whitespace runs a reviewer can choose', () => {
+    const gap = ' '.repeat(200_000);
+    const messages = [`a${gap}a`, `a${gap}a\n${verdictBlock(id)}`, `${'\n'.repeat(200_000)}a`];
+    expect(elapsed(() => { for (const message of messages) { assessReturn(message); messageDigest(message); } })).toBeLessThan(2000);
+  }, 120_000);
+
+  test('digests an oversized message only up to its bound, and still tells sizes apart', () => {
+    const head = 'a'.repeat(1024 * 1024);
+    expect(messageDigest(`${head}one`)).toBe(messageDigest(`${head}two`));
+    expect(messageDigest(`${head}one`)).not.toBe(messageDigest(`${head}three`));
+  });
+});
+
+describe('receipt publication (design 3.2)', () => {
+  let repo: NativeRepo;
+  beforeEach(() => { repo = makeNativeRepo(); });
+  afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+
+  const reserve = () => reserveDispatch(repo.root, repo.runId, {
+    kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'S5', phase: 'build', role: 'code-quality', implementers: ['parent'],
+  }).dispatchId;
+  const observation = (dispatchId: string): ReturnObservation => ({
+    provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
+    source: 'codex-thread-read', returned: assessReturn(verdictBlock(dispatchId)), fingerprint: messageDigest(verdictBlock(dispatchId)),
+    conflict: false, interrupted: false,
+  });
+  /** The receipt is out and the process dies before the record is saved. */
+  const publishThenFailToSave = (dispatchId: string) => {
+    const save = auditStore.replaceFile;
+    const spy = jest.spyOn(auditStore, 'replaceFile').mockImplementation((file, content) => {
+      if (file.endsWith(`dispatch-${dispatchId}.json`)) throw new Error('no space left on device');
+      return save(file, content);
+    });
+    expect(() => settleReturn(repo.root, repo.runId, observation(dispatchId))).toThrow();
+    spy.mockRestore();
+    expect(receiptsAt(repo.root, repo.runId)).toContain(`${dispatchId}.json`);
+  };
+  const receipt = (dispatchId: string) => path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts', `${dispatchId}.json`);
+
+  test('adopts its own orphan receipt on redelivery, and refuses one that says something else', () => {
+    const own = reserve();
+    publishThenFailToSave(own);
+    const published = fs.readFileSync(receipt(own), 'utf8');
+    expect(settleReturn(repo.root, repo.runId, observation(own))).toMatchObject({ status: 'accredited', acceptedAsVerdict: true });
+    expect(fs.readFileSync(receipt(own), 'utf8')).toBe(published);
+    expect(consumeVerdict(repo.root, repo.runId, own).acceptedAsVerdict).toBe(true);
+
+    const forged = reserve();
+    publishThenFailToSave(forged);
+    fs.writeFileSync(receipt(forged), fs.readFileSync(receipt(forged), 'utf8').replace('"result":"clean"', '"result":"changes-requested"'));
+    expect(settleReturn(repo.root, repo.runId, observation(forged))).toMatchObject({ status: 'invalidated', reason: 'conflicting-receipt', acceptedAsVerdict: false });
+    expect(receiptsAt(repo.root, repo.runId)).toEqual([`${own}.json`]);
   });
 });

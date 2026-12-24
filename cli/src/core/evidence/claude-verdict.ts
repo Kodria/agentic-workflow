@@ -18,6 +18,8 @@ interface ChildState {
     started: Instant | null;
     handback: { fingerprint: string; summary: ReturnSummary; toolUse: string } | null;
     handbackConflict: boolean;
+    /** Huella del cierre del turno que pidió contexto; `null` mientras no haya terminado. */
+    closedBy?: string | null;
 }
 
 const fresh = (started: Instant | null): ChildState => ({ schema: 'awm-claude-child/v1', started, handback: null, handbackConflict: false });
@@ -48,8 +50,10 @@ export function captureClaudeEvent(input: ClaudeCaptureInput): VerdictView | nul
         const toolUse = sha256(payload.toolUseId);
         updateChildState<ChildState>(run.cwd, run.runId, key, (previous) => {
             const state = previous ?? fresh(null);
-            if (!state.handback) return { ...state, handback: { fingerprint, summary, toolUse } };
-            return state.handback.fingerprint === fingerprint ? state : { ...state, handbackConflict: true };
+            if (state.handback?.fingerprint === fingerprint) return state;
+            // Un NEEDS_CONTEXT no es un final: la respuesta posterior lo sustituye.
+            if (!state.handback || state.handback.summary.issue === 'needs-context') return { ...state, handback: { fingerprint, summary, toolUse }, closedBy: null };
+            return { ...state, handbackConflict: true };
         });
         return null;
     }
@@ -72,7 +76,12 @@ function settleStop(
     }
     if (transcript.dispatchId === null) return null;
     const closing = stop.message === null ? null : assessReturn(stop.message);
-    const handback = state.handback;
+    const asked = state.handback?.summary.issue === 'needs-context';
+    const turn = sha256(stop.message ?? '');
+    // Cerrado el turno que pidió contexto, un retorno posterior del hijo es la respuesta.
+    const answered = asked && typeof state.closedBy === 'string' && state.closedBy !== turn
+        && closing !== null && (closing.kind !== 'none' || closing.issue === 'needs-context');
+    const handback = answered ? null : state.handback;
     let source: ReturnSource = 'claude-subagent-stop';
     let returned = closing;
     let fingerprint = stop.message === null ? null : messageDigest(stop.message);
@@ -85,12 +94,19 @@ function settleStop(
         const contradicts = (other: ReturnSummary | null): boolean => other !== null && other.kind !== 'none' && !sameVerdict(other.verdict, handback.summary.verdict);
         conflict = state.handbackConflict || contradicts(closing) || contradicts(transcript.final === null ? null : assessReturn(transcript.final));
     } else if (returned !== null && transcript.final !== null) {
-        conflict = messageDigest(transcript.final) !== fingerprint;
+        // Que el transcript siga en la petición de contexto es una escritura diferida.
+        conflict = messageDigest(transcript.final) !== fingerprint && assessReturn(transcript.final).issue !== 'needs-context';
     }
-    return settleReturn(run.cwd, run.runId, {
+    const view = settleReturn(run.cwd, run.runId, {
         provider: 'claude-code', sessionId: stop.sessionId, dispatchId: transcript.dispatchId,
         identity: childIdentity('claude-code', stop.sessionId, stop.agentId), physical: null, source, returned, fingerprint, conflict,
         interrupted: false, observedModel: transcript.model, context: transcript.context,
         usage: { source: 'provider', calls: transcript.calls, ...interval(state.started ?? null) },
     });
+    if (asked && !answered && typeof state.closedBy !== 'string') {
+        const asking = state.handback!.fingerprint;
+        updateChildState<ChildState>(run.cwd, run.runId, key, (previous) =>
+            (previous?.handback?.fingerprint === asking ? { ...previous, closedBy: turn } : previous!));
+    }
+    return view;
 }

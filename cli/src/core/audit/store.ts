@@ -10,7 +10,7 @@ import os from 'os';
 import path from 'path';
 import { fsyncDirSync, writeFileAtomicDurable } from '../atomic-file';
 import { isObservableInode } from '../fs-identity';
-import { readGuardedFile } from '../guarded-read';
+import { readGuardedBytes } from '../guarded-read';
 import { parseJsonNoDuplicate } from '../plan/json';
 import { advanceCursor, recoverCursor, type AuditCursor } from './cursor';
 import {
@@ -107,16 +107,7 @@ export function readBounded(file: string, maxBytes: number): Buffer | null {
         if (!stats) return null;
         if (stats.size > BigInt(maxBytes)) throw new AuditError('limit-exceeded', 'file exceeds its size limit');
         try {
-            return readGuardedFile(file, (descriptor, size) => {
-                const content = Buffer.alloc(Number(size));
-                let offset = 0;
-                while (offset < content.length) {
-                    const read = fs.readSync(descriptor, content, offset, content.length - offset, offset);
-                    if (read === 0) throw new AuditError('unsafe-path', 'file changed while being read');
-                    offset += read;
-                }
-                return content;
-            }, maxBytes);
+            return readGuardedBytes(file, maxBytes, () => new AuditError('unsafe-path', 'file changed while being read'));
         } catch (error) {
             if (attempt >= READ_ATTEMPTS) throw error;
             sleep(Math.min(attempt, 10));

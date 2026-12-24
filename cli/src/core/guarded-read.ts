@@ -69,3 +69,18 @@ export function readGuardedFile<T>(file: string, read: (descriptor: number, size
         fs.closeSync(fd);
     }
 }
+
+/** Exactamente los bytes del tamaño inspeccionado; `null` solo si la hoja no existe. */
+export function readGuardedBytes(
+    file: string, maxBytes: number, changed: () => Error = () => new Error('file changed while being read'),
+): Buffer | null {
+    return readGuardedFile(file, (descriptor, size) => {
+        const content = Buffer.alloc(Number(size));
+        for (let offset = 0; offset < content.length;) {
+            const read = fs.readSync(descriptor, content, offset, content.length - offset, offset);
+            if (read === 0) throw changed();
+            offset += read;
+        }
+        return content;
+    }, maxBytes);
+}

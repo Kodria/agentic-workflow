@@ -12,7 +12,7 @@ import path from 'path';
 import { auditFileAt, assertRootPresent, checkoutAt, locked, lockedRun } from '../audit/custody';
 import { verifiesPrefix } from '../audit/cursor';
 import { samePlace, type Checkout } from '../audit/owner';
-import { AuditError, MAX_AUDIT_BYTES, SESSION_PROVIDERS, isPhaseRef, isRunId, isSafeId, sha256, type SessionProvider } from '../audit/schema';
+import { AuditError, MAX_AUDIT_BYTES, REVIEW_LENSES, REVIEW_ROLES, SESSION_PROVIDERS, isPhaseRef, isRunId, isSafeId, sha256, type SessionProvider } from '../audit/schema';
 import { bindSession } from '../audit/sessions';
 import { publishExclusive, readBounded, replaceFile, safeDirectory, sanitized, toLf } from '../audit/store';
 import { contextDelivered, contextRequested, reviewEnded, reviewStarted, roleUsage, type ObservedContext, type ObservedRole } from '../audit/events';
@@ -28,8 +28,6 @@ export const MAX_DISPATCHES = 512;
 const MAX_IMPLEMENTERS = 16;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-export const REVIEW_ROLES = ['specification', 'code-quality', 'fidelity', 'quality-lens', 'design-fidelity', 'security', 'controller', 'other'] as const;
-export const REVIEW_LENSES = ['security', 'robustness', 'performance', 'maintainability', 'integration', 'testing', 'architecture', 'design', 'general', 'other'] as const;
 export type DispatchKind = 'implementation' | 'review';
 export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-thread-read' | 'cursor-subagent-stop';
 type DispatchState = 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
@@ -266,6 +264,19 @@ function receiptContent(record: DispatchRecord, source: ReturnSource, receivedAt
     })}\n`;
 }
 
+/**
+ * El recibo que dejó un intento que murió antes de guardar el registro: vale solo
+ * si dice exactamente lo que se iba a publicar, salvo cuándo se recibió.
+ */
+function adoptableReceipt(file: string, record: DispatchRecord, source: ReturnSource): string | null {
+    const found = readBounded(file, MAX_RECORD_BYTES);
+    if (found === null) return null;
+    const content = toLf(found).toString('utf8');
+    let receivedAt: unknown;
+    try { receivedAt = (parseJsonNoDuplicate(content) as { receivedAt?: unknown } | null)?.receivedAt; } catch { return null; }
+    return typeof receivedAt === 'string' && content === receiptContent(record, source, receivedAt) ? content : null;
+}
+
 function dropReceipt(root: string, record: DispatchRecord): void {
     const file = receiptFile(root, record.runId, record.dispatchId, false);
     if (file !== null) fs.rmSync(file, { force: true });
@@ -350,6 +361,11 @@ function apply(record: DispatchRecord, observation: ReturnObservation, current: 
     record.fingerprint = observation.fingerprint ?? record.fingerprint;
     // Sin versión del host no se sabe qué contrato cumplió el evento ni el transcript.
     if (observation.provider === 'cursor' && !observation.hostVersion) return settle('rejected', 'unknown-host-version');
+    // La petición de contexto sigue pendiente hasta que un retorno nuevo la sustituya.
+    if (record.reason === 'needs-context' && observation.fingerprint === null) {
+        record.pending = observation.pending ?? record.pending;
+        return;
+    }
     if (returned?.issue === 'needs-context') return settle('pending', 'needs-context');
     if (!returned || returned.kind === 'none') return observation.pending ? settle('pending', 'final-not-observed') : settle('presence-only', 'no-verdict');
     if (returned.kind === 'invalid' || !returned.verdict) return settle('rejected', 'invalid-block');
@@ -430,7 +446,12 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 const content = receiptContent(accepted, observation.source, new Date().toISOString());
                 const file = receiptFile(owner.root.path, runId, dispatchId, true)!;
                 assertHeld();
-                if (publishExclusive(file, Buffer.from(content, 'utf8'), 0o644) === 'exists') return false;
+                if (publishExclusive(file, Buffer.from(content, 'utf8'), 0o644) === 'exists') {
+                    const orphan = adoptableReceipt(file, accepted, observation.source);
+                    if (orphan === null) return false;
+                    accepted.receiptDigest = sha256(orphan);
+                    return true;
+                }
                 accepted.receiptDigest = sha256(content);
                 return true;
             };

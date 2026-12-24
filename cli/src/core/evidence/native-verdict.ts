@@ -57,9 +57,17 @@ export function dispatchIdOf(text: unknown): string | null {
     return UUID_V4.test(id) ? id : null;
 }
 
-/** Saltos normalizados y sin blanco final: dos entregas del mismo mensaje comparan igual. */
-export const normalizeMessage = (message: string): string => message.replace(/\r\n/g, '\n').replace(/\s+$/, '');
-export const messageDigest = (message: string): string => sha256(normalizeMessage(message));
+/**
+ * Saltos normalizados y sin blanco final: dos entregas del mismo mensaje comparan
+ * igual. `trimEnd` y no `\s+$`, que es cuadrático en una racha de blancos ajena al final.
+ */
+export const normalizeMessage = (message: string): string => message.replace(/\r\n/g, '\n').trimEnd();
+
+/** Un mensaje fuera de cota nunca acredita: basta su tamaño y su comienzo para reconocerlo. */
+export function messageDigest(message: string): string {
+    const bytes = Buffer.byteLength(message, 'utf8');
+    return sha256(bytes > MAX_RETURN_BYTES ? `oversized\0${bytes}\0${message.slice(0, MAX_RETURN_BYTES)}` : normalizeMessage(message));
+}
 
 function parseVerdictLine(line: string): Verdict | InvalidReason {
     if (Buffer.byteLength(line, 'utf8') > MAX_VERDICT_LINE_BYTES) return 'oversized';
@@ -91,7 +99,7 @@ export function parseNativeReturn(message: unknown): NativeReturn {
     const marked = lines.map((line, index) => (line.trimStart().startsWith(VERDICT_PREFIX) ? index : -1)).filter((index) => index >= 0);
     if (marked.length === 0) return { kind: 'none', body: lines.join('\n') };
     const at = marked[marked.length - 1];
-    const body = lines.slice(0, at).join('\n').replace(/\s+$/, '');
+    const body = lines.slice(0, at).join('\n').trimEnd();
     if (marked.length > 1) return { kind: 'invalid', body, reason: 'multiple' };
     if (at !== lines.length - 1) return { kind: 'invalid', body, reason: 'not-terminal' };
     const parsed = parseVerdictLine(lines[at]);
