@@ -26,7 +26,7 @@ import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
     APPROVAL_SCHEMA, SEAL_PROTOCOL, BINDING_SCHEMA, approvalDigest, cycleDir, publishApproval, readApproval, readPhaseName, readReceiptBinding,
-    rootDigest, writePhase, writeReceiptBinding, writeWorktree, type Approval, type SealLevel, type SealedPlan, type SealedSensors, type SealedVerdict,
+    rootDigest, writePhase, writeReceiptBinding, writeWorktree, type Approval, type PhaseName, type SealLevel, type SealedPlan, type SealedSensors, type SealedVerdict,
 } from './approval-record';
 import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
@@ -310,6 +310,40 @@ function finish(root: string, approval: Approval, recovered: boolean): SealOutco
     return { status: 'sealed', approval, warnings, recovered };
 }
 
+/** El candado de `seal` y `reopen`; si está tomado, el aviso nombra su propia ruta. */
+function sealLocked<T>(root: string, runId: string, action: () => T): T {
+    const directory = cycleDir(root, runId, true)!;
+    return withLock(path.join(directory, 'seal.lock'), action, undefined,
+        `the seal lock is held; retry, or remove .awm/evidence/cycles/${runId}/seal.lock if no awm process is running`);
+}
+
+/**
+ * Un fallo a medias no deja el ciclo congelado sin salida: sin sello publicado la ejecución vuelve a
+ * `active`, y en ambos casos se dice qué falló y cómo seguir.
+ */
+function interrupted(root: string, runId: string, error: unknown): AuditError {
+    // Un error del sistema trae rutas en su texto: basta su código.
+    const { code: system, message } = error as NodeJS.ErrnoException;
+    const cause = error instanceof AuditError ? error.message : system ?? message;
+    const code = error instanceof AuditError ? error.code : 'io';
+    const again = `run \`awm cycle seal --run ${runId}\` again`;
+    try {
+        if (readApproval(root, runId) !== null) return new AuditError(code, `the seal is published but not finished (${cause}): fix that and ${again}`);
+        if (readPhaseName(root, runId) === 'sealing') writePhase(root, runId, 'active');
+    } catch {
+        return new AuditError(code, `the seal failed (${cause}) and its state cannot be read or set back: run \`awm cycle reopen --run ${runId}\``);
+    }
+    return new AuditError(code, `nothing was sealed (${cause}): fix that and ${again}`);
+}
+
+function explained<T>(root: string, runId: string, action: () => T): T {
+    try {
+        return action();
+    } catch (error) {
+        throw interrupted(root, runId, error);
+    }
+}
+
 /**
  * Sella la ejecución `runId`, o explica por qué no. No ejecuta nada del proyecto: consume los
  * dictámenes, el gate y el recibo que ya existen. Sobre un ciclo ya sellado solo retoma lo que faltara.
@@ -317,40 +351,43 @@ function finish(root: string, approval: Approval, recovered: boolean): SealOutco
 export function sealCycle(cwd: string, runId: string, options: SealOptions = {}): SealOutcome {
     const started = Date.now();
     const { root, base } = custodyRoot(cwd, runId);
-    const directory = cycleDir(root, runId, true)!;
-    return withLock(path.join(directory, 'seal.lock'), () => {
+    return sealLocked(root, runId, (): SealOutcome => {
         const phase = readPhaseName(root, runId);
         if (phase === 'closed') throw new AuditError('closed', 'the cycle is already closed');
         const existing = readApproval(root, runId);
         if (existing !== null) {
-            if (phase !== 'sealing' && phase !== 'sealed') return { status: 'rejected', reasons: ['seal-incoherent'] } as const;
+            if (phase !== 'sealing' && phase !== 'sealed') return { status: 'rejected', reasons: ['seal-incoherent'] };
             // Se retoma la transacción, sin juzgar de nuevo: basta que siga siendo este checkout y esta historia.
-            if (existing.rootDigest !== rootDigest(root)) return { status: 'rejected', reasons: ['seal-foreign-checkout'] } as const;
+            if (existing.rootDigest !== rootDigest(root)) return { status: 'rejected', reasons: ['seal-foreign-checkout'] };
             const head = headSha(root);
-            if (head === null || !isAncestor(root, existing.commit, head)) return { status: 'rejected', reasons: ['history-rewritten'] } as const;
-            return finish(root, existing, true);
+            if (head === null || !isAncestor(root, existing.commit, head)) return { status: 'rejected', reasons: ['history-rewritten'] };
+            return explained(root, runId, () => finish(root, existing, true));
         }
-        if (phase === 'sealed') return { status: 'rejected', reasons: ['seal-lost'] } as const;
-
-        const assessed = assess(root, runId, base, options);
-        if (!('draft' in assessed)) {
-            if (phase === 'sealing') writePhase(root, runId, 'active');
-            return { status: 'rejected', reasons: assessed.reasons } as const;
-        }
-        writePhase(root, runId, 'sealing');
-        const own = ownAuditDelta(root);
-        const again = gitState(root, true, own === null ? [] : [own]);
-        if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit
-            || !diskIsCommit(root, runId, assessed.draft.commit, assessed.draft.level)) {
-            writePhase(root, runId, 'active');
-            return { status: 'rejected', reasons: ['candidate-changed'] } as const;
-        }
-        const worktreeDigest = writeWorktree(root, runId, captureWorktree(root, assessed.draft.commit, `${AUDIT_DIR}/${runId}.jsonl`));
-        const body = { ...assessed.draft, worktreeDigest, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };
-        const approval: Approval = { ...body, digest: approvalDigest(body) };
-        publishApproval(root, approval);
-        return finish(root, approval, false);
+        if (phase === 'sealed') return { status: 'rejected', reasons: ['seal-lost'] };
+        return explained(root, runId, () => take(root, runId, base, options, phase, started));
     });
+}
+
+/** Juzga las obligaciones y, si se cumplen, publica el sello. */
+function take(root: string, runId: string, base: string, options: SealOptions, phase: PhaseName | null, started: number): SealOutcome {
+    const assessed = assess(root, runId, base, options);
+    if (!('draft' in assessed)) {
+        if (phase === 'sealing') writePhase(root, runId, 'active');
+        return { status: 'rejected', reasons: assessed.reasons };
+    }
+    writePhase(root, runId, 'sealing');
+    const own = ownAuditDelta(root);
+    const again = gitState(root, true, own === null ? [] : [own]);
+    if (again.kind !== 'ok' || again.dirty || again.commit !== assessed.draft.commit
+        || !diskIsCommit(root, runId, assessed.draft.commit, assessed.draft.level)) {
+        writePhase(root, runId, 'active');
+        return { status: 'rejected', reasons: ['candidate-changed'] };
+    }
+    const worktreeDigest = writeWorktree(root, runId, captureWorktree(root, assessed.draft.commit, `${AUDIT_DIR}/${runId}.jsonl`));
+    const body = { ...assessed.draft, worktreeDigest, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };
+    const approval: Approval = { ...body, digest: approvalDigest(body) };
+    publishApproval(root, approval);
+    return finish(root, approval, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -362,8 +399,8 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
  */
 export function reopenCycle(cwd: string, runId: string): { state: 'active'; markerRemoved: boolean } {
     const { root, base } = custodyRoot(cwd, runId);
-    const directory = cycleDir(root, runId, true)!;
-    return withLock(path.join(directory, 'seal.lock'), () => {
+    return sealLocked(root, runId, () => {
+        const directory = cycleDir(root, runId, true)!;
         let phase: string | null = null;
         try { phase = readPhaseName(root, runId); } catch { /* un estado ilegible también se reabre */ }
         if (phase === 'closed') throw new AuditError('closed', 'a closed cycle is not reopened: open a new run');

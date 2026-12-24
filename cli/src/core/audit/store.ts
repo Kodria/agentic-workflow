@@ -200,7 +200,10 @@ function breakAbandoned(lockFile: string, observed: string): void {
  * Exclusión local por archivo creado con `wx`. `assertHeld` se llama antes de
  * publicar: si otro proceso dio el lock por abandonado, no se escribe.
  */
-export function withLock<T>(lockFile: string, critical: (assertHeld: () => void) => T, timeoutMs = LOCK_TIMEOUT_MS): T {
+export function withLock<T>(
+    lockFile: string, critical: (assertHeld: () => void) => T, timeoutMs = LOCK_TIMEOUT_MS,
+    busy = 'cycle lock is held; retry, or remove the lock file under <git-common-dir>/awm/cycles if no awm process is running',
+): T {
     const nonce = crypto.randomBytes(16).toString('hex');
     const body = JSON.stringify({ pid: process.pid, host: os.hostname(), nonce } satisfies LockOwner);
     const deadline = Date.now() + timeoutMs;
@@ -215,7 +218,7 @@ export function withLock<T>(lockFile: string, critical: (assertHeld: () => void)
         }
         const observed = lockContent(lockFile);
         if (observed !== null && isAbandoned(lockFile, observed)) breakAbandoned(lockFile, observed);
-        if (Date.now() >= deadline) throw new AuditError('busy', 'cycle lock is held; retry, or remove the lock file under <git-common-dir>/awm/cycles if no awm process is running');
+        if (Date.now() >= deadline) throw new AuditError('busy', busy);
         sleep(20);
     }
     const assertHeld = (): void => {

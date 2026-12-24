@@ -12,7 +12,7 @@ import { readPhaseName, writePhase } from '../../../src/core/evidence/approval-r
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
 import { executionPlanDigest } from '../../../src/core/plan/identity';
-import { readPhaseState } from '../../../src/core/evidence/phase-state';
+import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
 import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
 import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
 import * as auditStore from '../../../src/core/audit/store';
@@ -532,6 +532,43 @@ describe('native seal', () => {
   const seal = (options: { plan?: string } = { plan: PLAN_FILE }) => sealCycle(repo.root, repo.runId, options);
   const rejected = (...reasons: string[]) => ({ status: 'rejected', reasons: expect.arrayContaining(reasons) });
   const phaseIs = () => readPhaseState(repo.root);
+
+  const cycleFile = (name: string): string => path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, name);
+
+  test('a failure while sealing leaves the run active and says what to do', () => {
+    bothReviews();
+    fs.mkdirSync(cycleFile('worktree.json/held'), { recursive: true });
+
+    expect(() => seal()).toThrow(/nothing was sealed.*awm cycle seal --run/);
+    expect(readPhaseName(repo.root, repo.runId)).toBe('active');
+    expect(launchBlock(repo.root)).toBeNull();
+
+    fs.rmSync(cycleFile('worktree.json'), { recursive: true });
+    expect(seal()).toMatchObject({ status: 'sealed' });
+  });
+
+  test('a failure after publication keeps the seal and says how to finish it', () => {
+    bothReviews();
+    const real = fs.renameSync;
+    const spy = jest.spyOn(fs, 'renameSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to).endsWith('feature.md')) throw Object.assign(new Error('denied'), { code: 'EDQUOT' });
+      return real(from, to);
+    }) as never);
+    try {
+      expect(() => seal()).toThrow(/published but not finished.*awm cycle seal --run/);
+    } finally { spy.mockRestore(); }
+
+    expect(seal()).toMatchObject({ status: 'sealed', recovered: true });
+    expect(read(PLAN_FILE)).toContain('awm-qa-complete');
+  });
+
+  test('a held seal lock is named by its own path', () => {
+    bothReviews();
+    fs.mkdirSync(path.dirname(cycleFile('seal.lock')), { recursive: true });
+    fs.writeFileSync(cycleFile('seal.lock'), JSON.stringify({ pid: process.pid, host: os.hostname(), nonce: 'other' }));
+
+    expect(() => seal()).toThrow(`.awm/evidence/cycles/${repo.runId}/seal.lock`);
+  }, 30_000);
 
   test('without any accredited return there is no seal, and nothing freezes', () => {
     expect(seal()).toEqual(rejected('verdicts-missing'));
