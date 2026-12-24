@@ -2,7 +2,7 @@
 // so the Windows rules run on every runner. The proof against a real Windows is program-path.win32.test.ts.
 import os from 'os';
 import { simpleGit } from 'simple-git';
-import { programLaunch, programPath, searchDirectories, type ProgramHost } from '../../src/core/program-path';
+import { programLaunch, programPath, searchDirectories, type ProgramHost, withoutCurrentDirectorySearch } from '../../src/core/program-path';
 import { registryGitBinary } from '../../src/core/registry-git';
 
 const win = (files: string[], env: NodeJS.ProcessEnv = {}): ProgramHost => ({
@@ -121,6 +121,14 @@ describe('programLaunch', () => {
 
     it('keeps a program given by path as it is', () => {
         expect(programLaunch('C:\\x\\codex.exe', ['-e', 'a b'], win([]))).toEqual({ file: 'C:\\x\\codex.exe', args: ['-e', 'a b'], options: {} });
+    });
+});
+
+describe('withoutCurrentDirectorySearch', () => {
+    it('sets the variable cmd.exe looks for, replacing any other spelling of it', () => {
+        const env = { PATH: 'C:\\tools', NODEFAULTCURRENTDIRECTORYINEXEPATH: '', nodefaultcurrentdirectoryinexepath: '0' };
+        expect(withoutCurrentDirectorySearch(env)).toEqual({ PATH: 'C:\\tools', NoDefaultCurrentDirectoryInExePath: '1' });
+        expect(Object.keys(env)).toHaveLength(3);
     });
 });
 

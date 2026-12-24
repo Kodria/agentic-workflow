@@ -8,6 +8,7 @@ import {
     descendantActivity,
 } from '../../../src/core/journal/process';
 import { isWindowsNative } from '../../../src/core/paths';
+import { programName } from '../../helpers/program-name';
 
 describe('process identity', () => {
     test('spawnStructured produce ProcessRef con tupla completa (R2.1, R4.7)', async () => {  // verifies R2.1
@@ -287,7 +288,7 @@ describe('process identity', () => {
         const { child, ref } = spawnStructured(['node', '-e', 'setTimeout(()=>{}, 3000)'], process.cwd(), 'n5');
         const spy = jest.spyOn(cp, 'execFileSync').mockImplementation((...args) => {
             const cmd = args[0];
-            if (cmd === 'ps') {
+            if (programName(cmd) === 'ps') {
                 const err: any = new Error('spawn ps ENOENT');
                 err.code = 'ENOENT';
                 throw err;

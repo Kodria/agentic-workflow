@@ -13,6 +13,7 @@ import * as renderModule from '../../../src/core/changes/render';
 import { validateRecordShape } from '../../../src/core/changes/validate-shape';
 import { MAX_RECORD_BYTES, PENDING_MARKER, type DerivedFields, type Verification } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
+import { programName } from '../../helpers/program-name';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -413,7 +414,7 @@ describe('awm change new: HEAD is pinned before the derivation', () => {
         let fired = false;
         return jest.spyOn(childProcess, 'execFileSync').mockImplementation(((...args: Parameters<typeof real>) => {
             const git = Array.isArray(args[1]) ? (args[1] as string[]) : [];
-            const hit = !fired && args[0] === 'git' && git.includes(sub);
+            const hit = !fired && programName(args[0]) === 'git' && git.includes(sub);
             if (hit) fired = true;
             if (hit && when === 'before') act();
             const out = real(...args);

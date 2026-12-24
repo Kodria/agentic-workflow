@@ -3,7 +3,7 @@ import { assertProviderSupported } from '../../src/core/provider-version';
 describe('assertProviderSupported', () => {
     it('accepts the current stable Codex line', () => {
         const exec = jest.fn(() => Buffer.from('codex-cli 0.145.0\n'));
-        expect(assertProviderSupported('codex', exec)).toEqual({
+        expect(assertProviderSupported('codex', exec, { platform: 'linux' })).toEqual({
             provider: 'codex',
             version: '0.145.0',
         });
@@ -112,7 +112,7 @@ describe('assertProviderSupported', () => {
 
     it('accepts the Cursor date-based agent line (Plan C)', () => {
         const exec = jest.fn(() => Buffer.from('2026.09.26-dd393fe\n'));
-        expect(assertProviderSupported('cursor', exec)).toEqual({
+        expect(assertProviderSupported('cursor', exec, { platform: 'linux' })).toEqual({
             provider: 'cursor',
             version: '2026.09.26',
         });

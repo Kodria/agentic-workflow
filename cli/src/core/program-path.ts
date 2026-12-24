@@ -72,7 +72,8 @@ export function unresolvedProgram(name: string, host: ProgramHost = {}): string 
     return system32(host, '<not-found>', name);
 }
 
-function regularFile(file: string): boolean {
+/** Whether this path is something a launch can start: a file, or a link to one. */
+export function isProgramFile(file: string): boolean {
     try { return fs.statSync(file).isFile(); }
     catch {
         // Store app aliases cannot be followed by stat, yet Windows starts them.
@@ -83,7 +84,7 @@ function regularFile(file: string): boolean {
 /** First match, directory by directory. As libuv does, a name with an extension is also tried as written. */
 function find(name: string, extensions: string[], host: ProgramHost): string | undefined {
     const names = [...(/\.[^.]+$/.test(name) ? [name] : []), ...extensions.map((extension) => name + extension)];
-    const isFile = host.isFile ?? regularFile;
+    const isFile = host.isFile ?? isProgramFile;
     for (const directory of searchDirectories(host)) {
         for (const candidate of names) {
             const file = path.win32.join(directory, candidate);
@@ -102,6 +103,13 @@ export function programPath(name: string, host: ProgramHost = {}): string {
     return find(name, ['.com', '.exe'], host) ?? unresolvedProgram(name, host);
 }
 
+/** The environment that stops `cmd.exe`, and what inherits it, from looking for a program in the current directory. */
+export function withoutCurrentDirectorySearch(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    // Windows looks only at whether the variable is there, under any spelling.
+    const others = Object.entries(env).filter(([key]) => key.toUpperCase() !== 'NODEFAULTCURRENTDIRECTORYINEXEPATH');
+    return { ...Object.fromEntries(others), NoDefaultCurrentDirectoryInExePath: '1' };
+}
+
 /**
  * How to start a program that on Windows may be a `.cmd` shim (npm installs `npm`, `codex` and the like that way),
  * which only `cmd.exe` can run. The shim is named by its full path, and both `cmd.exe` and the shim looking for
@@ -112,7 +120,7 @@ export function programLaunch(name: string, args: string[], host: ProgramHost = 
     if (!windows(host) || isPath(name)) return { file: name, args, options: {} };
     if (![name, ...args].every((word) => SHELL_WORD.test(word))) throw new Error(`invalid argument to launch ${name} on Windows`);
     const env = host.env ?? process.env;
-    const options = { cwd: os.homedir(), env: { ...env, NoDefaultCurrentDirectoryInExePath: '1' }, windowsHide: true };
+    const options = { cwd: os.homedir(), env: withoutCurrentDirectorySearch(env), windowsHide: true };
     const extensions = (variable(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(';')
         .filter((extension) => ['.com', '.exe', '.bat', '.cmd'].includes(extension));
     const found = find(name, extensions, host);

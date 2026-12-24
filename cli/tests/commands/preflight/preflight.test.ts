@@ -9,6 +9,8 @@ import { exitCodeFor, formatReport } from '../../../src/commands/preflight';
 import { runSensors } from '../../../src/commands/sensors/run';
 import { checkCurrentness } from '../../../src/core/currentness/check';
 import { readEffectivePolicy } from '../../../src/core/model-policy/store';
+import { upsertAwmGitignore } from '../../../src/core/awm-gitignore';
+import * as programs from '../../../src/core/program-path';
 import * as setupReadiness from '../../../src/core/model-policy/setup-readiness';
 import { registerPlanCommand } from '../../../src/commands/plan';
 import { validatePlanFile } from '../../../src/core/plan/validate';
@@ -595,16 +597,29 @@ describe('preflight', () => {
         // "no esta en PATH", que antes dependian de que la maquina no lo tuviera.
         let pathDir: string;
         let originalPath: string | undefined;
+        let gitResolution: jest.SpyInstance;
         beforeEach(() => {
             pathDir = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-preflight-path-'));
             originalPath = process.env.PATH;
+            // On Windows the CLI resolves `git` over PATH itself, so under the isolated one it would not be found.
+            // Only git is resolved beforehand: `gh` and `glab` are still looked up in `pathDir` alone.
+            const resolve = programs.programPath;
+            const git = resolve('git');
+            gitResolution = jest.spyOn(programs, 'programPath').mockImplementation((name, host) => (name === 'git' ? git : resolve(name, host)));
             process.env.PATH = pathDir;
         });
         afterEach(() => {
+            gitResolution.mockRestore();
             if (originalPath === undefined) delete process.env.PATH;
             else process.env.PATH = originalPath;
             fs.rmSync(pathDir, { recursive: true, force: true });
         });
+        // With git resolved the `awm-gitignore` check runs as well: the fixture carries the block it asks for, so that
+        // these tests stay about the host.
+        function hostRepo(dir: string, remoteUrl?: string) {
+            gitRepo(dir, remoteUrl);
+            upsertAwmGitignore(dir);
+        }
         function installOnPath(tool: string) {
             const f = path.join(pathDir, tool);
             fs.writeFileSync(f, '#!/bin/sh\nexit 0\n');
@@ -613,7 +628,7 @@ describe('preflight', () => {
 
         it('reports github + gh available, and does not affect status', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@github.com:kodria/agentic-workflow.git');
+            hostRepo(dir, 'git@github.com:kodria/agentic-workflow.git');
             installOnPath('gh');
 
             const report = await preflight(dir);
@@ -627,7 +642,7 @@ describe('preflight', () => {
             // The only thing "wrong" in this fixture is the missing `glab` — proving the
             // advisory contract: it must not drag an otherwise-clean repo to `degraded`.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://gitlab.com/kodria/agentic-workflow.git');
+            hostRepo(dir, 'https://gitlab.com/kodria/agentic-workflow.git');
             // PATH aislado y vacio => glab no resuelve.
 
             const report = await preflight(dir);
@@ -652,7 +667,7 @@ describe('preflight', () => {
 
         it('handles a git repo with no origin remote configured gracefully', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir); // git init, no remote
+            hostRepo(dir); // git init, no remote
 
             const report = await preflight(dir);
 
@@ -662,7 +677,7 @@ describe('preflight', () => {
 
         it('does not overclaim support for an unrecognized host', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@bitbucket.org:kodria/agentic-workflow.git');
+            hostRepo(dir, 'git@bitbucket.org:kodria/agentic-workflow.git');
 
             const report = await preflight(dir);
 
@@ -677,7 +692,7 @@ describe('preflight', () => {
             // the actual host is unrelated. Hostname must be extracted first and matched
             // in isolation.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@github.enterprise.internal:kodria/gitlab-migration-tool.git');
+            hostRepo(dir, 'git@github.enterprise.internal:kodria/gitlab-migration-tool.git');
 
             const report = await preflight(dir);
 
@@ -690,7 +705,7 @@ describe('preflight', () => {
             // Same class of bug on the github side: "something-github-tool" is a repo
             // name, not the host.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://example.com/kodria/something-github-tool.git');
+            hostRepo(dir, 'https://example.com/kodria/something-github-tool.git');
 
             const report = await preflight(dir);
 
@@ -712,7 +727,7 @@ describe('preflight', () => {
             // separate, pre-existing design, not part of this fix). The regression this
             // test guards is that it must never again read as gitlab.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'ssh://gitlab@github.company-internal.com:22/team/repo.git');
+            hostRepo(dir, 'ssh://gitlab@github.company-internal.com:22/team/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -729,7 +744,7 @@ describe('preflight', () => {
             // token or password happens to contain "gitlab", it must not leak into the
             // matched host either.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://user:gitlab@example-host.com/org/repo.git');
+            hostRepo(dir, 'https://user:gitlab@example-host.com/org/repo.git');
 
             const report = await preflight(dir);
 
@@ -745,7 +760,7 @@ describe('preflight', () => {
             // the host-capture group excludes "@", so this fails to match at all and
             // falls through to "unrecognized" rather than misclassifying as gitlab.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'user@github.com@gitlab.evil:org/repo.git');
+            hostRepo(dir, 'user@github.com@gitlab.evil:org/repo.git');
 
             const report = await preflight(dir);
 
@@ -756,7 +771,7 @@ describe('preflight', () => {
 
         it('still detects github.com over HTTPS', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://github.com/org/repo.git');
+            hostRepo(dir, 'https://github.com/org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -766,7 +781,7 @@ describe('preflight', () => {
 
         it('still detects github.com over SSH shorthand', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@github.com:org/repo.git');
+            hostRepo(dir, 'git@github.com:org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -776,7 +791,7 @@ describe('preflight', () => {
 
         it('still detects gitlab over HTTPS', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://gitlab.example.com/org/repo.git');
+            hostRepo(dir, 'https://gitlab.example.com/org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -786,7 +801,7 @@ describe('preflight', () => {
 
         it('still detects gitlab over SSH shorthand', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@gitlab.example.com:org/repo.git');
+            hostRepo(dir, 'git@gitlab.example.com:org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);

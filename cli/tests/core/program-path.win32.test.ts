@@ -1,11 +1,12 @@
 // The proof on a real Windows (runs only there: the CI Windows runners). A repository carries programs named
-// `git.exe`, `taskkill.exe`, `codex.cmd` and `npm.cmd`, and the CLI's own launches, made from or into that
+// `git.exe`, `taskkill.exe`, `codex.cmd`, `npm.cmd` and `npx.cmd`, and the CLI's own launches, made from or into that
 // checkout, still run the installed ones. Each control shows that the bare name does run the planted file, so
 // the assertions after it cannot pass for want of an impostor.
 import { execFileSync, spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { runCommand } from '../../src/commands/sensors/exec';
 import { execGit } from '../../src/core/changes/git-env';
 import { captureRefFor, spawnStructured, terminateGroupConfirmed } from '../../src/core/journal/process';
 import { detectBranch } from '../../src/core/ledger/store';
@@ -40,6 +41,7 @@ describeWindows('a program committed to the checkout is never run (real Windows)
         fs.copyFileSync(process.execPath, path.join(repo, 'taskkill.exe'));
         fs.writeFileSync(path.join(repo, 'codex.cmd'), shim('codex-cli 0.0.1'));
         fs.writeFileSync(path.join(repo, 'npm.cmd'), shim('planted'));
+        fs.writeFileSync(path.join(repo, 'npx.cmd'), shim('planted'));
         fs.writeFileSync(path.join(bin, 'codex.cmd'), shim('codex-cli 999.0.0'));
     });
 
@@ -87,6 +89,17 @@ describeWindows('a program committed to the checkout is never run (real Windows)
     it('the codex probe runs the shim on PATH, not the one in the checkout', () => {
         expect(execFileSync('codex', ['--version'], { cwd: repo, shell: true, encoding: 'utf8', stdio: 'pipe' })).toContain('0.0.1');
         expect(assertProviderSupported('codex')).toEqual({ provider: 'codex', version: '999.0.0' });
+    });
+
+    it('a sensor command line runs the installed npx, and the repository one only when written `.\\npx`', async () => {
+        const env = Object.fromEntries(Object.entries(process.env)
+            .filter(([key]) => key.toUpperCase() !== 'NODEFAULTCURRENTDIRECTORYINEXEPATH'));
+        expect(execFileSync('npx', ['--version'], { cwd: repo, env, shell: true, encoding: 'utf8', stdio: 'pipe' }).trim()).toBe('planted');
+
+        const installed = await runCommand('npx --version', { cwd: repo, timeout: 60_000 });
+        expect(installed).toMatchObject({ code: 0, stdout: expect.stringMatching(/^\d+\.\d+\.\d+/) });
+        const own = await runCommand('.\\npx --version', { cwd: repo, timeout: 60_000 });
+        expect(own).toMatchObject({ code: 0, stdout: expect.stringContaining('planted') });
     });
 
     it('the self-update launch runs the installed npm', () => {

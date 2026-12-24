@@ -41,7 +41,8 @@ describe('simple-git v4 pin (#238)', () => {
         // The one opt-in, and only on Windows (where the binary is not plain `git`): simple-git refuses a full path
         // such as `C:\\Program Files\\Git\\cmd\\git.exe` without it. The path comes from PATH resolution, never
         // from a caller, so that a `git.exe` in the clone cannot run (core/program-path.ts). Nothing else is unsafe.
-        expect([...new Set(factory.match(/allowUnsafe\w*/g))]).toEqual(['allowUnsafeCustomBinary']);
+        // Twice and no more: the declared return type and the one object that sets it.
+        expect(factory.match(/allowUnsafe\w*/g)).toEqual(['allowUnsafeCustomBinary', 'allowUnsafeCustomBinary']);
         expect(factory).toMatch(/const binary = programPath\('git', host\);\s*return binary === 'git' \? \{\} : /);
         // B1 / V1: factory must use the shared constant (not a duplicated literal).
         expect(factory).toMatch(/timeout:\s*\{\s*block:\s*REGISTRY_GIT_TIMEOUT_MS\s*\}/);

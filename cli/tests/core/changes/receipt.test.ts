@@ -16,6 +16,7 @@ import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
 import { resolveSensorProject } from '../../../src/commands/sensors/project';
 import { exitCodeForVerdict } from '../../../src/commands/sensors/verdict';
+import { programName } from '../../helpers/program-name';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'];
 const ORIGINAL = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -346,7 +347,7 @@ describe('receipt', () => {
         const failStatusWith = (code: string) => {
             const real = childProcess.execFileSync;
             spy = jest.spyOn(childProcess, 'execFileSync').mockImplementation(((cmd: string, args: string[], opts: Record<string, unknown>) => {
-                if (cmd === 'git' && args[0] === 'status') { throw Object.assign(new Error(`spawnSync git ${code}`), { code }); }
+                if (programName(cmd) === 'git' && args[0] === 'status') { throw Object.assign(new Error(`spawnSync git ${code}`), { code }); }
                 return (real as (...a: unknown[]) => unknown)(cmd, args, opts);
             }) as never);
         };

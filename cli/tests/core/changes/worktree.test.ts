@@ -8,6 +8,7 @@ import { readRun } from '../../../src/core/audit/read';
 import { appendSessionEvents, bindSession, resolveSession } from '../../../src/core/audit/sessions';
 import { auditFile, auditLines, check, commonCycleDir, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } from '../../../src/core/changes/worktree';
+import { programName } from '../../helpers/program-name';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'];
 const ORIGINAL = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -42,7 +43,7 @@ afterAll(() => {
 /** Intercepts git invocations whose first argument is `first`; every other call reaches the real git. */
 const intercept = (first: string, handler: (opts: Record<string, unknown>, args: string[]) => string | never) => {
     spy = jest.spyOn(childProcess, 'execFileSync').mockImplementation(((cmd: string, args: string[], opts: Record<string, unknown>) => {
-        if (cmd === 'git' && args[0] === first) return handler(opts, args);
+        if (programName(cmd) === 'git' && args[0] === first) return handler(opts, args);
         return (real as (...a: unknown[]) => unknown)(cmd, args, opts);
     }) as never);
 };

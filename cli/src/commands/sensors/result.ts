@@ -1,4 +1,6 @@
+import fs from 'fs';
 import path from 'path';
+import { isWindowsNative } from '../../core/paths';
 import { runCommand, runStructuredCommand, type ExecResult } from './exec';
 import { partition } from './baseline';
 import { parseTscOutput } from './formatters/tsc';
@@ -154,8 +156,36 @@ function interpretTestFindings(
     ));
 }
 
+/**
+ * Sensor command lines do not find programs in the current directory on Windows (see exec.ts): when cmd.exe did not
+ * recognize a name that is a script right there, how to write it.
+ */
+function currentDirectoryHint(prepared: PreparedSensorExecution, raw: ExecResult, cwd: string): string | undefined {
+    if (!isWindowsNative() || prepared.command?.kind !== 'legacy' || raw.code === 0) return undefined;
+    // A plain name only: it comes from the output, and is used to look inside `cwd`.
+    const name = /'([A-Za-z0-9_][A-Za-z0-9._-]*)' is not recognized as/.exec(raw.stdout + raw.stderr)?.[1];
+    if (name === undefined) return undefined;
+    const files = /\.(com|exe|bat|cmd)$/i.test(name) ? [name] : ['.com', '.exe', '.bat', '.cmd'].map((extension) => name + extension);
+    if (!files.some((file) => fs.existsSync(path.join(cwd, file)))) return undefined;
+    return `Sensor commands do not look for programs in the current directory: if you mean this repository's ${name}, write \`.\\${name}\`.`;
+}
+
 /** Interpret one raw bounded process result without knowing its manifest format. */
 export function interpretResult(
+    prepared: PreparedSensorExecution,
+    raw: ExecResult,
+    opts?: InterpretResultOpts,
+): SensorResult {
+    const result = judgeResult(prepared, raw, opts);
+    const hint = currentDirectoryHint(prepared, raw, opts?.cwd ?? process.cwd());
+    if (hint === undefined || result.status === 'pass') return result;
+    const [first, ...rest] = result.errors;
+    return first
+        ? { ...result, errors: [{ ...first, message: `${first.message}\n${hint}` }, ...rest] }
+        : { ...result, skipReason: `${result.skipReason}\n${hint}` };
+}
+
+function judgeResult(
     prepared: PreparedSensorExecution,
     raw: ExecResult,
     opts?: InterpretResultOpts,

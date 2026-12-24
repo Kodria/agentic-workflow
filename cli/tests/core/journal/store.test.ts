@@ -13,6 +13,7 @@ import { recordLocalFacts } from '../../../src/core/audit/events';
 import { readRun } from '../../../src/core/audit/read';
 import { accountUsage } from '../../../src/core/audit/usage';
 import { makeNativeRepo, type NativeRepo } from '../../helpers/native-fixture';
+import { programName } from '../../helpers/program-name';
 
 describe('journal store', () => {
     let repo: string;
@@ -239,7 +240,8 @@ describe('usage accounting and capture overhead (LED-03, OBS-04)', () => {
         const spies = (['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork'] as const).map((name) => {
             const real = childProcess[name];
             return jest.spyOn(childProcess, name).mockImplementation((...args: unknown[]) => {
-                processes.push(path.basename(String(args[0]).split(' ')[0]));
+                // `exec` and `execSync` take a command line; the others take the program, whose path may hold spaces.
+                processes.push(programName(name === 'exec' || name === 'execSync' ? String(args[0]).split(' ')[0] : args[0]));
                 return real.apply(childProcess, args);
             });
         });
@@ -251,7 +253,7 @@ describe('usage accounting and capture overhead (LED-03, OBS-04)', () => {
         } finally { for (const spy of [...spies, connect, fetch]) spy.mockRestore(); }
     }
     /** Git is how the writer reads branch and commit; the rest would be a new step or a provider call. */
-    const beyondGit = (launched: { processes: string[] }) => launched.processes.filter((name) => !/^git(\.exe)?$/.test(name));
+    const beyondGit = (launched: { processes: string[] }) => launched.processes.filter((name) => name !== 'git');
 
     test('capture overhead: a job and a gate record their time with an injected clock and add no process or connection', async () => {
         const marker = path.join(repo.root, 'executions');

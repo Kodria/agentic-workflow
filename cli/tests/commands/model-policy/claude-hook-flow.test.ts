@@ -532,9 +532,14 @@ describe('Claude native verdict capture (no journal)', () => {
         fs.writeFileSync(preload, `
 const fs = require('fs'); const childProcess = require('child_process'); const net = require('net');
 const note = (value) => fs.appendFileSync(${JSON.stringify(log)}, value + '\\n');
+// The program's name, not its path: on Windows the CLI launches git.exe by full path, which may hold spaces.
 for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
     const real = childProcess[name];
-    childProcess[name] = function (...args) { note('process ' + String(args[0]).split(/[\\\\/ ]/).pop()); return real.apply(this, args); };
+    childProcess[name] = function (...args) {
+        const launched = name === 'exec' || name === 'execSync' ? String(args[0]).split(' ')[0] : String(args[0]);
+        note('process ' + require('path').win32.basename(launched).replace(/\\.(exe|com|cmd|bat)$/i, ''));
+        return real.apply(this, args);
+    };
 }
 const connect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function (...args) { note('network'); return connect.apply(this, args); };
