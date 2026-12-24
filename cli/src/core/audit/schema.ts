@@ -3,11 +3,13 @@
 // Esquema cerrado `awm-audit/v1`. Puro: no toca disco.
 //
 // Default-deny (CTX-CONSTITUTION-009): no existe ningún campo de texto libre. Cada
-// atributo es un ID acotado, un enum, un digest, un entero, una ruta relativa o la
-// estructura de flujo ya validada. Lo no reconocido se rechaza, y el diagnóstico
+// atributo es un ID de forma cerrada, un enum, un digest `sha256:`, un número, la
+// ruta de un plan del repositorio o la estructura de flujo ya validada.
+// Límite conocido: un ID sigue siendo un token corto elegido por quien escribe, y
+// ninguna forma ni filtro reconoce todo secreto corto (p. ej. una contraseña que
+// parece una palabra) ni impide cifrar unas pocas palabras en él. Lo no reconocido se rechaza, y el diagnóstico
 // nombra solo campos del esquema: jamás repite el valor ni una clave recibida.
 import crypto from 'crypto';
-import { isSafeRelativePath } from '../changes/text-safety';
 import { FLOW_FACTS, FLOW_KINDS, FLOW_REPEATS, isFlowFact, isFlowId, isFlowStepId } from '../process/flow-index';
 
 export const AUDIT_SCHEMA = 'awm-audit/v1';
@@ -23,7 +25,7 @@ export type AuditErrorCode =
     | 'invalid-event' | 'invalid-run' | 'run-not-found' | 'not-repository' | 'foreign-repository' | 'wrong-root'
     | 'stale-generation' | 'transfer-pending' | 'already-bound' | 'invalid-destination' | 'destination-occupied'
     | 'destination-divergent' | 'log-divergent' | 'log-missing' | 'event-conflict' | 'limit-exceeded' | 'unsafe-path'
-    | 'invalid-state' | 'busy' | 'session-collision' | 'invalid-session' | 'closed' | 'io';
+    | 'branch-mismatch' | 'invalid-state' | 'busy' | 'session-collision' | 'invalid-session' | 'closed' | 'io';
 
 /** Mensajes siempre estáticos o derivados del esquema: nunca llevan rutas ni valores recibidos. */
 export class AuditError extends Error {
@@ -75,8 +77,20 @@ export interface AuditEvent {
 }
 
 const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const SAFE_ID = /^[A-Za-z0-9._:-]{1,96}$/;
-const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._@:#+/ -]{0,255}$/;
+/** Tramos admitidos en un ID: palabra, número o palabra con un sufijo numérico corto (`S4`, `sha256`, `r1a`, `4o`). */
+const ID_PART = /^(?:[a-z]{1,20}|[A-Z]{1,16}|[A-Z][a-z]{1,19}|[0-9]{1,10}|[a-z]{1,8}[0-9]{1,4}[a-z]?|[A-Z]{1,8}[0-9]{1,4}|[0-9]{1,2}[a-z]{1,2})$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_ID = 64;
+const MAX_ID_PARTS = 6;
+const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}(?:\/[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}){0,4}$/;
+/** `CTX-PROCESS-001`, `SRC-S4`, `SRC-CURSOR-HOOK`: palabras y, al final, un número corto. */
+const SOURCE_ID = /^(?:CTX|SRC)(?=-)(?:-[A-Z]{1,16}){0,3}(?:-[A-Z]{0,4}[0-9]{1,4})?$/;
+const MODEL_PART = '(?:[a-z]{1,12}|[0-9]{1,8}|[0-9][a-z]|v[0-9]{1,2})';
+const MODEL_ID = new RegExp(`^(?:claude|gpt|gemini|grok|composer|codex|o[0-9]|us\\.anthropic\\.claude)(?:[.:-]${MODEL_PART}){0,8}$`);
+const PLAN_NAME = '[a-z0-9]{1,20}(?:[.-][a-z0-9]{1,20})*';
+const PLAN_REF = new RegExp(`^docs/plans/(?:${PLAN_NAME}/){0,2}${PLAN_NAME}\\.md$`);
+const SEMVER = /^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[a-z]{1,12}(?:\.[0-9]{1,6})?)?$/;
+export const isCliVersion = (value: unknown): value is string => typeof value === 'string' && SEMVER.test(value);
 const SAFE_BRANCH = /^[\p{L}\p{N}._/@+#=,-]{1,255}$/u;
 /** Git no admite `:` en un nombre de rama: la referencia opaca no puede chocar con una real. */
 const REDACTED_BRANCH = /^redacted:[0-9a-f]{16}$/;
@@ -92,13 +106,24 @@ export function looksSecret(value: string): boolean {
 }
 
 export const isRunId = (value: unknown): value is string => typeof value === 'string' && RUN_ID.test(value);
-export const isSafeId = (value: unknown): value is string => typeof value === 'string' && SAFE_ID.test(value) && !looksSecret(value);
+/** UUID, o a lo sumo seis tramos cortos de forma conocida: lo demás (hex largo, mezcla aleatoria, frases) se rechaza. */
+export function isSafeId(value: unknown): value is string {
+    if (typeof value !== 'string' || value.length > MAX_ID || looksSecret(value)) return false;
+    if (UUID.test(value)) return true;
+    const parts = value.split(/[._:-]/);
+    return parts.length <= MAX_ID_PARTS && parts.every((part) => ID_PART.test(part));
+}
 const isLabel = (value: unknown): value is string =>
-    typeof value === 'string' && SAFE_LABEL.test(value) && !/^[A-Za-z]:/.test(value) && !value.includes('..') && !looksSecret(value);
-const isRepoPath = (value: unknown): value is string =>
-    isSafeRelativePath(value) && value.length <= 256 && /^[A-Za-z0-9._@+/-]+$/.test(value) && !looksSecret(value);
-const isDigest = (value: unknown): value is string =>
-    typeof value === 'string' && (value.startsWith('sha256:') ? HEX64.test(value.slice(7)) : COMMIT.test(value));
+    typeof value === 'string' && SAFE_LABEL.test(value) && !value.includes('..') && !looksSecret(value);
+/**
+ * Origen del flujo (nombre de registry, que el usuario no elige al abrir): la etiqueta si tiene
+ * forma segura; si no, su huella. El de una excepción, que relaja una obligación, se rechaza.
+ */
+export const sourceLabel = (value: unknown): string => (isLabel(value) ? value : opaqueRef(String(value)));
+/** Solo la forma; que el plan exista lo comprueba el escritor contra el checkout. */
+const isPlanRef = (value: unknown): value is string =>
+    typeof value === 'string' && value.length <= 256 && PLAN_REF.test(value) && !looksSecret(value);
+const isDigest = (value: unknown): value is string => typeof value === 'string' && value.startsWith('sha256:') && HEX64.test(value.slice(7));
 
 export function auditRelativePath(runId: string): string {
     if (!isRunId(runId)) throw new AuditError('invalid-run', 'runId must be a lowercase UUID v4');
@@ -139,8 +164,13 @@ const commit = when((value) => typeof value === 'string' && COMMIT.test(value));
 const hex64 = when((value) => typeof value === 'string' && HEX64.test(value));
 const slug = when((value) => isFlowStepId(value) && !looksSecret(value));
 const flowName = when((value) => isFlowId(value) && !looksSecret(value));
-const label = when(isLabel);
-const repoPath = when(isRepoPath);
+const label = when((value) => isDigest(value) || isLabel(value));
+const planPath = when(isPlanRef);
+/** Fase y paso del sobre: slug de flujo y además forma de ID. */
+const flowRef = when((value) => isFlowStepId(value) && isSafeId(value));
+const matching = (pattern: RegExp): Check => when((value) => typeof value === 'string' && value.length <= MAX_ID && pattern.test(value) && !looksSecret(value));
+const sourceId = when((value) => isDigest(value) || (typeof value === 'string' && value.length <= MAX_ID && SOURCE_ID.test(value) && !looksSecret(value)));
+const defectClass = when((value) => isSafeId(value) && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value));
 const branchName = when((value) => typeof value === 'string' && sanitizeBranch(value) === value);
 const list = (item: Check, max = MAX_LIST): Check => (value) => {
     if (!Array.isArray(value) || value.length > max) return undefined;
@@ -210,33 +240,54 @@ const flowHeader = nested({
 });
 
 const severity = oneOf('blocker', 'important', 'minor', 'info');
+const reasonCode = oneOf(
+    'not-applicable', 'cached', 'timeout', 'missing-tool', 'not-configured', 'user-skip', 'policy', 'dependency-failed', 'interrupted', 'error', 'unknown',
+);
+const signalName = oneOf('SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGABRT', 'SIGKILL', 'SIGSEGV', 'SIGPIPE', 'SIGTERM', 'other');
+const guarantee = oneOf('certified', 'not-certified', 'provider-bound', 'local-bound', 'presence-only', 'unverified', 'unknown');
+const checkScope = oneOf('task', 'slice', 'branch', 'changed', 'full', 'unknown');
+const checkProducer = oneOf('cli', 'provider', 'agent', 'controller', 'hook', 'unknown');
+const reviewRole = oneOf('implementer', 'specification', 'code-quality', 'fidelity', 'quality-lens', 'design-fidelity', 'security', 'controller', 'other');
+const reviewLens = oneOf('security', 'robustness', 'performance', 'maintainability', 'integration', 'testing', 'architecture', 'design', 'general', 'other');
+/** `selective` o el disparador de contexto completo de Evidence Capsule v1. */
+const contextPolicy = oneOf(
+    'selective', 'ambiguous', 'security-or-robustness', 'root-configuration', 'public-contract', 'uncertain-cross-cutting-impact',
+    'second-context-request', 'legacy-metadata', 'malformed-or-missing-evidence', 'selection-uncertain', 'missing-or-invalid-indexed-source', 'unknown',
+);
+const usageSource = oneOf('provider', 'host', 'cli', 'controller', 'owner', 'unobservable');
+const usageLevel = oneOf('call', 'turn', 'role', 'session', 'run', 'aggregate');
 
 const SHAPES = {
     'run.open': {
         part: req(int(0, 63)), parts: req(int(1, 64)), steps: req(list(flowStep, 256)), flow: opt(flowHeader),
-        protocol: opt(oneOf(CYCLE_PROTOCOL)), cliVersion: opt(id), indexDigest: opt(hex64), base: opt(commit),
+        protocol: opt(oneOf(CYCLE_PROTOCOL)), cliVersion: opt(when(isCliVersion)), indexDigest: opt(hex64), base: opt(commit),
     },
     'run.resume': { generation: req(count) },
-    'run.close': { decision: req(id) },
+    'run.close': { decision: req(oneOf('merged', 'pull-request', 'kept', 'discarded', 'unknown')) },
     'custody.transfer': { fromBranch: opt(branchName), toBranch: opt(branchName), fromCommit: req(commit), toCommit: req(commit), generation: req(count) },
     route: { fact: req(oneOf(...FLOW_FACTS.filter((fact) => fact !== 'always'))), value: req(bool) },
-    'plan.bound': { planRef: req(repoPath), planDigest: opt(digest) },
-    'check.request': { checkId: req(id), command: opt(id), params: opt(list(id)), guarantee: opt(id), scope: opt(id), producer: opt(id), attempt: opt(int(1, 1000)) },
+    'plan.bound': { planRef: req(planPath), planDigest: opt(digest) },
+    // Sin parámetros en claro: solo su huella.
+    'check.request': {
+        checkId: req(id), command: opt(id), paramsDigest: opt(digest), guarantee: opt(guarantee), scope: opt(checkScope),
+        producer: opt(checkProducer), attempt: opt(int(1, 1000)),
+    },
     'check.result': {
         checkId: req(id), result: req(oneOf('pass', 'fail', 'error', 'skipped', 'interrupted', 'unknown')), exitCode: opt(int(-(2 ** 31), 2 ** 32)),
-        signal: opt(id), durationMs: opt(count), reason: opt(id), receiptRef: opt(id), attempt: opt(int(1, 1000)),
+        signal: opt(signalName), durationMs: opt(count), reason: opt(reasonCode), receiptRef: opt(digest), attempt: opt(int(1, 1000)),
     },
-    'review.start': { reviewId: req(id), role: req(id), lens: opt(id), round: req(int(0, 1000)), candidateDigest: opt(digest) },
+    'review.start': { reviewId: req(id), role: req(reviewRole), lens: opt(reviewLens), round: req(int(0, 1000)), candidateDigest: opt(digest) },
     'review.end': { reviewId: req(id), outcome: req(oneOf('clean', 'changes-requested', 'interrupted', 'no-response', 'unknown')) },
-    finding: { reviewId: req(id), findingId: req(id), severity: req(severity), defectClass: opt(id), evidenceRef: opt(repoPath) },
-    resolution: { findingId: req(id), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(id) },
-    context: { sourceIds: opt(list(id)), retrievedIds: opt(list(id)), bytes: opt(count), expansions: opt(count), policy: opt(id), model: opt(id) },
+    finding: { reviewId: req(id), findingId: req(id), severity: req(severity), defectClass: opt(defectClass), evidenceRef: opt(digest) },
+    resolution: { findingId: req(id), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(digest) },
+    context: { sourceIds: opt(list(sourceId)), retrievedIds: opt(list(sourceId)), bytes: opt(count), expansions: opt(count), policy: opt(contextPolicy), model: opt(matching(MODEL_ID)) },
     usage: {
         calls: opt(count), inputTokens: opt(count), outputTokens: opt(count), cacheReadTokens: opt(count), cacheWriteTokens: opt(count),
-        currency: opt(id), cost: opt(amount), durationMs: opt(count), source: req(id), level: opt(id),
+        currency: opt(matching(/^[A-Z]{3}$/)), cost: opt(amount), durationMs: opt(count), source: req(usageSource), level: opt(usageLevel),
     },
-    'qa.approved': { identity: req(digest), result: req(oneOf('certified', 'limited', 'rejected')) },
-    'phase.end': { outcome: req(oneOf('completed', 'skipped', 'failed', 'interrupted', 'unknown')), reason: opt(id) },
+    // La identidad técnica puede ser un árbol de git o una huella del candidato.
+    'qa.approved': { identity: req(when((value) => isDigest(value) || (typeof value === 'string' && COMMIT.test(value)))), result: req(oneOf('certified', 'limited', 'rejected')) },
+    'phase.end': { outcome: req(oneOf('completed', 'skipped', 'failed', 'interrupted', 'unknown')), reason: opt(reasonCode) },
 } satisfies Record<string, Shape>;
 
 export type AuditEventType = keyof typeof SHAPES;
@@ -250,7 +301,7 @@ const isType = (value: unknown): value is AuditEventType => typeof value === 'st
 
 const INPUT_SHAPE: Shape = {
     type: req(when(isType)), producer: req(id), operationId: req(id), ordinal: opt(int(0, 1000000)),
-    phase: opt(slug), step: opt(slug), candidate: opt(digest),
+    phase: opt(flowRef), step: opt(flowRef), candidate: opt(digest),
     ids: opt(nested({ slice: opt(id), dispatch: opt(id), session: opt(digest) })),
     data: req(when(isPlain)),
 };

@@ -224,42 +224,32 @@ export function withLock<T>(lockFile: string, critical: (assertHeld: () => void)
     }
 }
 
-/** La cola coincide con lo verificado: misma identidad, mismo tamaño y misma última línea. */
-function cursorMatches(file: string, stats: fs.BigIntStats, cursor: AuditCursor): boolean {
-    if (!sameIdentity(identityOfStats(stats), cursor.file) || stats.size !== BigInt(cursor.bytes)) return false;
-    if (!cursor.tail) return cursor.bytes === 0;
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW);
-    try {
-        const tail = Buffer.alloc(cursor.bytes - cursor.tail.offset);
-        return tail.length <= MAX_EVENT_BYTES && fs.readSync(fd, tail, 0, tail.length, cursor.tail.offset) === tail.length && sha256(tail) === cursor.tail.digest;
-    } finally {
-        fs.closeSync(fd);
-    }
+/** Un checkout con autocrlf reescribe con `\r\n`; el JSON escapa todo `\r`, así que quitarlo es exacto. */
+export function toLf(content: Buffer): Buffer {
+    return content.includes('\r\n') ? Buffer.from(content.toString('utf8').replace(/\r\n/g, '\n'), 'utf8') : content;
 }
 
+export interface SyncedLog { cursor: AuditCursor; content: Buffer; }
+
 /**
- * Pone el cursor al día con el archivo. Sin historial releído en el caso común.
- * Una cola a medio escribir se copia a `quarantine` (estado local) antes de
- * publicar el prefijo verificado; un prefijo distinto se conserva y se rechaza.
+ * Verifica el prefijo entero contra el cursor y lo pone al día. Una cola a medio
+ * escribir se copia a `quarantine` (estado local) antes de publicar el prefijo
+ * verificado; un prefijo distinto se conserva y se rechaza.
  */
-export function syncLog(file: string, cursor: AuditCursor, runId: string, quarantine: string): AuditCursor {
-    const stats = leafStat(file);
-    if (!stats) {
+export function syncLog(file: string, cursor: AuditCursor, runId: string, quarantine: string): SyncedLog {
+    if (!leafStat(file)) {
         if (cursor.seq > 0) throw new AuditError('log-missing', 'audit log is missing; it is not recreated');
-        return cursor;
+        return { cursor, content: Buffer.alloc(0) };
     }
-    if (cursorMatches(file, stats, cursor)) return cursor;
     const found = readBounded(file, MAX_AUDIT_BYTES)!;
-    // Un checkout con autocrlf reescribe con `\r\n`. El JSON escapa todo `\r`, así que
-    // quitarlo del fin de línea es exacto; el cursor sigue exigiendo el prefijo verificado.
-    const crlf = found.includes('\r\n');
-    const content = crlf ? Buffer.from(found.toString('utf8').replace(/\r\n/g, '\n'), 'utf8') : found;
+    const content = toLf(found);
     const recovered = recoverCursor(content, cursor, runId);
+    const verified = content.subarray(0, recovered.cursor.bytes);
     if (recovered.partial) {
         publishExclusive(path.join(quarantine, `partial-${sha256(recovered.partial).slice(0, 16)}`), recovered.partial, 0o600);
     }
-    if (recovered.partial || crlf) replaceFile(file, content.subarray(0, recovered.cursor.bytes).toString('utf8'), 0o644);
-    return { ...recovered.cursor, file: identityOfStats(leafStat(file)!) };
+    if (recovered.partial || content.length !== found.length) replaceFile(file, verified.toString('utf8'), 0o644);
+    return { cursor: recovered.cursor, content: verified };
 }
 
 export interface AppendResult { eventId: string; duplicate: boolean; }
@@ -267,11 +257,12 @@ export interface AppendResult { eventId: string; duplicate: boolean; }
 /**
  * Anexa los eventos que falten en una sola escritura. Todos se validan antes de
  * tocar el archivo: un ID repetido con otro contenido no escribe ninguno.
- * `cursor` debe venir de `syncLog`.
+ * `synced` es el resultado de `syncLog`: el digest nuevo se calcula sobre lo verificado.
  */
 export function appendToLog(
-    file: string, cursor: AuditCursor, builders: ReadonlyArray<(seq: number) => AuditEvent>, assertHeld: () => void,
+    file: string, synced: SyncedLog, builders: ReadonlyArray<(seq: number) => AuditEvent>, assertHeld: () => void,
 ): { cursor: AuditCursor; results: AppendResult[] } {
+    const { cursor, content } = synced;
     let next: AuditCursor = { ...cursor, keys: { ...cursor.keys } };
     const lines: Buffer[] = [];
     const results: AppendResult[] = [];
@@ -285,7 +276,7 @@ export function appendToLog(
         }
         const line = Buffer.from(serializeEvent(event), 'utf8');
         if (next.seq >= MAX_EVENTS || next.bytes + line.length > MAX_AUDIT_BYTES) throw new AuditError('limit-exceeded', 'audit log is full');
-        next = advanceCursor(next, event, line);
+        next = advanceCursor(next, event, line.length);
         lines.push(line);
         results.push({ eventId: event.eventId, duplicate: false });
     }
@@ -301,7 +292,7 @@ export function appendToLog(
         const buffer = Buffer.concat(lines);
         for (let written = 0; written < buffer.length;) written += fs.writeSync(fd, buffer, written, buffer.length - written);
         fs.fsyncSync(fd);
-        next = { ...next, file: identityOfStats(opened) };
+        next = { ...next, digest: sha256(Buffer.concat([content, buffer])) };
     } finally {
         fs.closeSync(fd);
     }

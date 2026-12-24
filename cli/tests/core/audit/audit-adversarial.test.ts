@@ -77,18 +77,41 @@ describe('cuts and damaged content', () => {
         expect(auditLines(repo.root, runId).filter((e) => e.operationId === 'crashed')).toHaveLength(1);
     });
 
+    /** run.open, custody.transfer and two check results: there is history before the last line. */
+    const history = (): string => {
+        const runId = bound();
+        observeEvent(repo.root, runId, check('first', 'fail'));
+        observeEvent(repo.root, runId, check('second', 'fail'));
+        return runId;
+    };
+
     test.each([
-        ['rewritten prefix', (text: string) => text.replace('custody.transfer', 'custody.tampered')],
-        ['same-size edit of the last line', (text: string) => text.replace(/"toBranch":"main"/, '"toBranch":"mayn"')],
+        ['a same-length edit of an earlier result (fail to pass)', (text: string) => text.replace('"result":"fail"', '"result":"pass"')],
+        ['a same-length edit of the first line', (text: string) => text.replace('"flowId":"development-process"', '"flowId":"development-procesz"')],
+        ['a same-length edit of the last line', (text: string) => text.replace(/"result":"fail"(?![\s\S]*"result":"fail")/, '"result":"pass"')],
+        ['two earlier lines swapped', (text: string) => { const l = text.split('\n'); [l[1], l[2]] = [l[2], l[1]]; return l.join('\n'); }],
         ['truncation to a shorter prefix', (text: string) => text.slice(0, text.indexOf('\n') + 1)],
         ['foreign complete line', (text: string) => `${text}{"hello":1}\n`],
-    ])('%s is refused and left as found', (_name, damage) => {
-        const runId = bound();
+    ])('%s is detected by append, resume and read, and left as found', (_name, damage) => {
+        const runId = history();
         const damaged = damage(read(runId));
         expect(damaged).not.toBe(read(runId));
         fs.writeFileSync(auditFile(repo.root, runId), damaged);
         expect(() => observeEvent(repo.root, runId, check('x'))).toThrow(/diverg/);
+        expect(() => resumeRun(repo.root, runId)).toThrow(/diverg/);
+        expect(readRun(repo.root, runId).diagnostics.join(' ')).toMatch(/diverg|not a valid/);
         expect(read(runId)).toBe(damaged);
+    });
+
+    test('an earlier line of the provisional queue cannot be rewritten before the transfer', () => {
+        const run = openRun(repo.root, openOptions());
+        observeEvent(repo.root, run.runId, check('first', 'fail'));
+        observeEvent(repo.root, run.runId, check('second', 'fail'));
+        const queue = path.join(commonCycleDir(repo.root, run.runId), 'queue.jsonl');
+        fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').replace('"result":"fail"', '"result":"pass"'));
+        expect(readRun(repo.root, run.runId).diagnostics.join(' ')).toMatch(/diverg/);
+        expect(() => bindRun(repo.root, run.runId, repo.root)).toThrow(/diverg/);
+        expect(fs.existsSync(auditFile(repo.root, run.runId))).toBe(false);
     });
 
     test('a deleted audit file is not silently recreated', () => {
@@ -316,3 +339,67 @@ test('a CRLF checkout of the verified record is restored and keeps accepting eve
     expect(() => observeEvent(repo.root, runId, check('y'))).toThrow(/diverg/);
     expect(read(runId)).toBe(edited);
 });
+
+describe('custody records and verifies the branch (design section 4)', () => {
+    const record = (runId: string): { branch: string | null } =>
+        JSON.parse(fs.readFileSync(path.join(commonCycleDir(repo.root, runId), 'owner.json'), 'utf8'));
+
+    test('owner.json keeps the emitter branch and then the bound branch', () => {
+        const run = openRun(repo.root, openOptions());
+        expect(record(run.runId).branch).toBe('main');
+        bindRun(repo.root, run.runId, repo.worktree('feat/owned'));
+        expect(record(run.runId).branch).toBe('feat/owned');
+    });
+
+    test('bind is refused once the emitter left the branch the run was opened from', () => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/dest');
+        repo.git('checkout', '-q', '-b', 'other-work');
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow(/branch/);
+        expect(() => bindRun(repo.root, run.runId, repo.root)).toThrow(/branch/);
+        expect(fs.existsSync(auditFile(destination, run.runId))).toBe(false);
+        repo.git('checkout', '-q', 'main');
+        expect(bindRun(repo.root, run.runId, destination).state).toBe('bound');
+    });
+
+    test('a run opened on a detached HEAD binds only while the emitter stays detached', () => {
+        repo.git('checkout', '-q', '--detach');
+        const run = openRun(repo.root, openOptions());
+        expect(record(run.runId).branch).toBeNull();
+        repo.git('checkout', '-q', 'main');
+        expect(() => bindRun(repo.root, run.runId, repo.root)).toThrow(/branch/);
+        repo.git('checkout', '-q', '--detach');
+        expect(bindRun(repo.root, run.runId, repo.root).state).toBe('bound');
+    });
+
+    test('an interrupted transfer and a repeated bind require the recorded destination branch', () => {
+        const run = openRun(repo.root, openOptions());
+        const destination = repo.worktree('feat/moving');
+        jest.spyOn(fs, 'linkSync').mockImplementationOnce(() => { throw Object.assign(new Error('cut'), { code: 'EIO' }); });
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow(/EIO/);
+        repo.git('-C', destination, 'checkout', '-q', '-b', 'feat/switched');
+        expect(() => resumeRun(destination, run.runId)).toThrow(/branch/);
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow(/branch/);
+        expect(fs.existsSync(auditFile(destination, run.runId))).toBe(false);
+        repo.git('-C', destination, 'checkout', '-q', 'feat/moving');
+        expect(bindRun(repo.root, run.runId, destination).state).toBe('bound');
+        repo.git('-C', destination, 'checkout', '-q', 'feat/switched');
+        expect(() => bindRun(repo.root, run.runId, destination)).toThrow(/branch/);
+    });
+});
+
+test.each(['dev', '9.25.0-rc.1+build.5', ''])('a CLI version outside the semver shape (%p) is recorded as unknown, not a reason to fail open', (cliVersion) => {
+    const run = openRun(repo.root, { ...openOptions(), cliVersion });
+    bindRun(repo.root, run.runId, repo.root);
+    expect((auditLines(repo.root, run.runId)[0].data as { cliVersion: unknown }).cliVersion).toBeNull();
+});
+
+test.each(['mi registro/skills/development-process', 'equipo-ñandú/skills/development-process'])(
+    'a source label outside the safe shape (%s) is kept as a digest and the run still opens and reads back', (source) => {
+        const options = openOptions();
+        const run = openRun(repo.root, { ...options, flow: { ...options.flow, source } });
+        bindRun(repo.root, run.runId, repo.root);
+        expect(fs.readFileSync(auditFile(repo.root, run.runId), 'utf8')).not.toContain(source.split('/')[0]);
+        expect(flowFromEvents(readRun(repo.root, run.runId).events)?.source).toMatch(/^sha256:[0-9a-f]{64}$/);
+    },
+);

@@ -12,17 +12,18 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { isRegularFileInside } from '../changes/fs-safe';
 import { commonGitDir, currentBranch, headSha, isAncestor, listWorktreeRoots, repoRoot } from '../changes/git';
 import { addFlowDecision, parseFlowSnapshot, type FlowSnapshot } from '../process/flow-selection';
-import { emptyCursor, parseCursor, recoverCursor, type AuditCursor } from './cursor';
+import { emptyCursor, parseCursor, recoverCursor, verifiesPrefix, type AuditCursor } from './cursor';
 import {
     AUDIT_DIR, AuditError, CYCLE_PROTOCOL, MAX_AUDIT_BYTES, MAX_FLOW_BYTES, OBSERVABLE_TYPES, SESSION_PROVIDERS,
-    auditRelativePath, buildEvent, isRunId, isSafeId, sanitizeBranch, serializeEvent, sha256,
+    auditRelativePath, buildEvent, isCliVersion, isRunId, sanitizeBranch, sourceLabel, serializeEvent, sha256,
     type AuditEvent, type AuditEventInput, type AuditOrigin, type SessionProvider,
 } from './schema';
 import {
     appendToLog, directoryIdentity, leafStat, publishExclusive, readAuditLog, readBounded, realDirectory, replaceFile, safeDirectory,
-    sameIdentity, sanitized, syncLog, withLock, type AppendResult, type FileIdentity,
+    sameIdentity, sanitized, syncLog, toLf, withLock, type AppendResult, type FileIdentity,
 } from './store';
 
 const OWNER_SCHEMA = 'awm-cycle-owner/v1';
@@ -43,11 +44,13 @@ interface Owner {
     repository: FileIdentity;
     emitter: Place;
     base: string;
+    /** Rama del emisor al abrir; tras el traspaso, la del destino. `null` si HEAD está separado. */
+    branch: string | null;
     generation: number;
     state: RunState;
     /** Raíz con custodia: el emisor mientras está `pending`. */
     root: Place;
-    transfer: { target: Place; line: string; prefix: string } | null;
+    transfer: { target: Place; branch: string | null; line: string; prefix: string } | null;
     sessions: string[];
     cursor: AuditCursor;
 }
@@ -93,24 +96,26 @@ function parsePlace(raw: unknown): Place | undefined {
     return { path: raw.path, dev: raw.dev, ino: raw.ino };
 }
 
+const isBranch = (value: unknown): value is string | null => value === null || (typeof value === 'string' && value.length > 0 && value.length <= 4096);
+
 function parseOwner(raw: unknown, runId: string): Owner | undefined {
     if (!isPlain(raw) || raw.schema !== OWNER_SCHEMA || raw.protocol !== CYCLE_PROTOCOL || raw.runId !== runId) return undefined;
-    const { repository, base, generation, state, transfer, sessions } = raw;
+    const { repository, base, branch, generation, state, transfer, sessions } = raw;
     const emitter = parsePlace(raw.emitter);
     const root = parsePlace(raw.root);
     const cursor = parseCursor(raw.cursor);
     if (!emitter || !root || !cursor || !isPlain(repository) || typeof repository.dev !== 'string' || typeof repository.ino !== 'string'
-        || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/.test(base) || !Number.isSafeInteger(generation) || (generation as number) < 1
+        || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/.test(base) || !isBranch(branch) || !Number.isSafeInteger(generation) || (generation as number) < 1
         || !['pending', 'moving', 'bound', 'closed'].includes(state as string)
         || !Array.isArray(sessions) || sessions.length > MAX_SESSIONS || !sessions.every((key) => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key))) return undefined;
     let parsedTransfer: Owner['transfer'] = null;
     if (state === 'moving') {
         const target = isPlain(transfer) ? parsePlace(transfer.target) : undefined;
-        if (!isPlain(transfer) || !target || typeof transfer.line !== 'string' || typeof transfer.prefix !== 'string') return undefined;
-        parsedTransfer = { target, line: transfer.line, prefix: transfer.prefix };
+        if (!isPlain(transfer) || !target || !isBranch(transfer.branch) || typeof transfer.line !== 'string' || typeof transfer.prefix !== 'string') return undefined;
+        parsedTransfer = { target, branch: transfer.branch, line: transfer.line, prefix: transfer.prefix };
     }
     return {
-        schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base,
+        schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
         generation: generation as number, state: state as RunState, root, transfer: parsedTransfer, sessions: sessions as string[], cursor,
     };
 }
@@ -189,12 +194,25 @@ function environment(root: string): { ts: string; branch: string | null; commit:
     return { ts: new Date().toISOString(), branch: sanitizeBranch(branch), commit: branch === null ? headSha(root) : null };
 }
 
+function assertBranch(root: string, recorded: string | null): void {
+    if (currentBranch(root) !== recorded) throw new AuditError('branch-mismatch', 'the checkout is not on the branch recorded for the run');
+}
+
+/** Un plan referido tiene que ser un archivo real del checkout, escrito tal cual. */
+function assertReferences(root: string, event: AuditEvent): AuditEvent {
+    if (event.type === 'plan.bound' && !isRegularFileInside(root, event.data.planRef as string)) {
+        throw new AuditError('invalid-event', 'data.planRef is not an accepted value');
+    }
+    return event;
+}
+
 /** Anexa al log vigente y confirma el cursor; el llamador ya tiene el lock y la custodia. */
 function write(directory: string, owner: Owner, origin: AuditOrigin, inputs: readonly unknown[], assertHeld: () => void): AppendResult[] {
     const log = logOf(directory, owner);
-    const cursor = syncLog(log, owner.cursor, owner.runId, directory);
+    const synced = syncLog(log, owner.cursor, owner.runId, directory);
     const env = environment(owner.root.path);
-    const appended = appendToLog(log, cursor, inputs.map((input) => (seq: number) => buildEvent(owner.runId, origin, input, { ...env, seq })), assertHeld);
+    const builders = inputs.map((input) => (seq: number) => assertReferences(owner.root.path, buildEvent(owner.runId, origin, input, { ...env, seq })));
+    const appended = appendToLog(log, synced, builders, assertHeld);
     owner.cursor = appended.cursor;
     saveOwner(directory, owner);
     return appended.results;
@@ -210,7 +228,11 @@ function openingEvents(options: OpenRunOptions, base: string): AuditEventInput[]
     const { snapshot } = parseFlowSnapshot(structuredClone(options.flow));
     if (!snapshot) throw new AuditError('invalid-event', 'flow snapshot is invalid');
     const { steps, ...header } = snapshot;
-    const flow = { ...header, diagnostics: [] };
+    const flow = {
+        ...header,
+        ...(header.source === undefined ? {} : { source: sourceLabel(header.source) }),
+        diagnostics: [],
+    };
     if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > MAX_FLOW_BYTES) throw new AuditError('limit-exceeded', 'flow snapshot exceeds 1 MiB');
     const chunks: unknown[][] = [[]];
     let size = Buffer.byteLength(JSON.stringify(flow), 'utf8');
@@ -226,7 +248,7 @@ function openingEvents(options: OpenRunOptions, base: string): AuditEventInput[]
     return chunks.map((chunk, part) => ({
         type: 'run.open', producer: 'cli', operationId: 'open', ordinal: part,
         data: part === 0
-            ? { part, parts: chunks.length, steps: chunk, flow, protocol: CYCLE_PROTOCOL, cliVersion: isSafeId(options.cliVersion) ? options.cliVersion : null, indexDigest: options.indexDigest, base }
+            ? { part, parts: chunks.length, steps: chunk, flow, protocol: CYCLE_PROTOCOL, cliVersion: isCliVersion(options.cliVersion) ? options.cliVersion : null, indexDigest: options.indexDigest, base }
             : { part, parts: chunks.length, steps: chunk },
     }));
 }
@@ -245,7 +267,7 @@ export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
         fs.mkdirSync(directory, { mode: 0o700 });
         const owner: Owner = {
             schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: checkout.repository, emitter: checkout.root, base,
-            generation: 1, state: 'pending', root: checkout.root, transfer: null, sessions: [], cursor: emptyCursor(),
+            branch: currentBranch(checkout.root.path), generation: 1, state: 'pending', root: checkout.root, transfer: null, sessions: [], cursor: emptyCursor(),
         };
         // La cola se escribe antes que owner.json: sin él, el directorio no es una ejecución.
         write(directory, owner, 'cli', inputs, () => {});
@@ -296,8 +318,9 @@ function removeLeftovers(file: string): void {
 
 /** `moving` → `bound`: materializa exactamente el prefijo registrado y confirma la custodia. */
 function completeTransfer(checkout: Checkout, directory: string, owner: Owner, assertHeld: () => void): void {
-    const { target, line, prefix } = owner.transfer!;
+    const { target, branch, line, prefix } = owner.transfer!;
     assertRootPresent(target);
+    assertBranch(target.path, branch);
     const queue = readBounded(path.join(directory, 'queue.jsonl'), MAX_AUDIT_BYTES);
     const expected = Buffer.concat([queue ?? Buffer.alloc(0), Buffer.from(line, 'utf8')]);
     if (sha256(expected) !== prefix) throw new AuditError('destination-divergent', 'provisional queue diverges from the recorded transfer');
@@ -314,10 +337,8 @@ function completeTransfer(checkout: Checkout, directory: string, owner: Owner, a
         replaceFile(file, expected.toString('utf8'), 0o644);
     }
     const { cursor } = recoverCursor(expected, emptyCursor(), owner.runId);
-    const stats = leafStat(file)!;
-    cursor.file = { dev: stats.dev.toString(), ino: stats.ino.toString() };
     assertHeld();
-    Object.assign(owner, { state: 'bound', generation: owner.generation + 1, root: target, transfer: null, cursor });
+    Object.assign(owner, { state: 'bound', generation: owner.generation + 1, root: target, branch, transfer: null, cursor });
     saveOwner(directory, owner);
 }
 
@@ -342,17 +363,20 @@ export function bindRun(cwd: string, runId: string, worktree: string): RunHandle
                 if (!samePlace(current, target.root)) throw new AuditError('already-bound', 'run is already bound to another destination');
                 if (!samePlace(checkout.root, owner.emitter) && !samePlace(checkout.root, target.root)) throw new AuditError('wrong-root', 'this checkout is neither the emitter nor the bound root of the run');
                 if (owner.state === 'moving') completeTransfer(checkout, directory, owner, assertHeld);
+                else assertBranch(target.root.path, owner.branch);
                 settle(checkout, directory, owner);
                 return handle(owner);
             }
             if (!samePlace(checkout.root, owner.emitter)) throw new AuditError('wrong-root', 'bind runs from the checkout that opened the run, not from another root');
+            assertBranch(checkout.root.path, owner.branch);
             const head = headSha(target.root.path);
             if (head === null || !isAncestor(target.root.path, owner.base, head)) throw new AuditError('invalid-destination', 'destination does not descend from the base of the run');
             assertUnowned(checkout, runId, target.root);
             const existing = auditFileAt(target.root, runId, false);
             if (existing !== null && leafStat(existing)) throw new AuditError('destination-occupied', 'destination already has an audit file for this run');
 
-            owner.cursor = syncLog(path.join(directory, 'queue.jsonl'), owner.cursor, runId, directory);
+            const synced = syncLog(path.join(directory, 'queue.jsonl'), owner.cursor, runId, directory);
+            owner.cursor = synced.cursor;
             const from = environment(checkout.root.path);
             const to = environment(target.root.path);
             const generation = owner.generation + 1;
@@ -360,9 +384,11 @@ export function bindRun(cwd: string, runId: string, worktree: string): RunHandle
                 type: 'custody.transfer', producer: 'cli', operationId: `bind-${generation}`,
                 data: { fromBranch: from.branch, toBranch: to.branch, fromCommit: headSha(checkout.root.path), toCommit: head, generation },
             }, { ...to, seq: owner.cursor.seq + 1 }));
-            const queue = readBounded(path.join(directory, 'queue.jsonl'), MAX_AUDIT_BYTES)!;
             owner.state = 'moving';
-            owner.transfer = { target: target.root, line, prefix: sha256(Buffer.concat([queue, Buffer.from(line, 'utf8')])) };
+            owner.transfer = {
+                target: target.root, branch: currentBranch(target.root.path), line,
+                prefix: sha256(Buffer.concat([synced.content, Buffer.from(line, 'utf8')])),
+            };
             assertHeld();
             saveOwner(directory, owner);
             completeTransfer(checkout, directory, owner, assertHeld);
@@ -562,7 +588,10 @@ export function readRun(cwd: string, runId: string): RunRead {
         if (file === null || !leafStat(file)) file = safeDirectory(checkout.root.path, AUDIT_SEGMENTS, false) === null ? null : path.join(checkout.root.path, relative);
         const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
         if (content === null) throw new AuditError('run-not-found', 'no audit record for this run in this checkout');
-        return { runId, ...readAuditLog(content, runId), custody: owner ? 'local' : 'none', state: owner?.state ?? null };
+        const read = readAuditLog(content, runId);
+        // Con custodia local, lo leído tiene que conservar el prefijo que el escritor verificó.
+        if (owner && !verifiesPrefix(toLf(content), owner.cursor)) read.diagnostics.unshift('audit log diverges from the verified prefix');
+        return { runId, ...read, custody: owner ? 'local' : 'none', state: owner?.state ?? null };
     });
 }
 
