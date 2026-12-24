@@ -1019,6 +1019,77 @@ describe('authoring contract v1', () => {
         expect(checkAuthoring(`${prefix}\n${MARK}\n`, report.manifest)).toMatchObject({ state: 'invalid', diagnostic: { code: 'PLAN_IMPACT' } });
     });
 
+    test.each([
+        '<!-- AWM-AUTHORING v1 -->', '<!-- AWM: AUTHORING v1 -->', '<!-- AWM :AUTHORING v1 -->',
+        '<!-- AWM_AUTHORING v1 -->', '<!--AWM AUTHORING v1-->', '<!-- awmauthoring -->',
+    ])('rejects the near-miss mark %s', mark => {
+        rejects({ mark, surfaces: 'One surface.' }, 'PLAN_AUTHORING');
+    });
+
+    test.each([
+        ['prose', 'The AWM-AUTHORING mark is optional.'],
+        ['inline code', '`<!-- AWM-AUTHORING v1 -->`'],
+        ['a fence', '```\n<!-- AWM: AUTHORING v1 -->\n```'],
+        ['an unrelated comment', '<!-- see the AWM authoring guide -->'],
+        ['a fence after a stray comment opener', `Comments open with <!-- in HTML.\n\`\`\`\n${MARK}\n\`\`\``],
+    ])('leaves a legacy plan that mentions the mark in %s unmarked', (_name, mark) => {
+        const report = check({ mark, surfaces: 'One surface.', evidence: 'One evidence item.' });
+        expect(report.state).toBe('valid');
+        expect(report).not.toHaveProperty('authoring');
+    });
+
+    test.each([
+        ['a mid-line opener', (line: string) => `Prose <!--\n${line}\n-->`],
+        ['a second opener on the closing line', (line: string) => `a <!-- b --> c <!--\n${line}\n-->`],
+        ['an opener after a code span', (line: string) => `\`code\` <!--\n${line}\n-->`],
+        ['an opener between escaped backticks', (line: string) => `\\\` <!-- \\\`\n${line}\n-->`],
+        ['a block comment closed and reopened', (line: string) => `<!--\nx\n--> y <!--\n${line}\n-->`],
+    ])('ignores declarations hidden by %s', (_name, hide) => {
+        rejects({ surfaces: hide(IMPACT) }, 'PLAN_IMPACT');
+        rejects({ evidence: hide(PROOF) }, 'PLAN_PROOF');
+    });
+
+    test.each([
+        ['inside a code span', 'Write `<!--` to open a comment.'],
+        ['inside a double backtick span', 'Write `` ` <!-- `` to open.'],
+        ['escaped', 'Write \\<!-- literally.'],
+        ['closed on the same line', 'Note <!-- aside --> here.'],
+        ['an immediately closed comment', 'Note <!--> here.'],
+        ['never closed before a blank line', 'Comments open with <!-- in HTML.\n'],
+    ])('keeps declarations visible when the opener is %s', (_name, prose) => {
+        expect(check({ surfaces: `${prose}\n${IMPACT}` }).state).toBe('valid');
+    });
+
+    test('a stray mid-line opener cannot swallow the following headings', () => {
+        expect(check({ surfaces: `${IMPACT}\nComments open with <!-- in HTML.` }).state).toBe('valid');
+    });
+
+    test.each([
+        ['a long backtick run ending in a line separator', `${'`'.repeat(100_000)}\u2028\n`],
+        ['many unmatched backtick runs', Array.from({ length: 900 }, (_, i) => '`'.repeat(i + 1)).join(' ')],
+        ['a long backslash run', `x${'\\'.repeat(300_000)}y`],
+    ])('scans %s in linear time', (_name, text) => {
+        const report = validatePlanFile(authored(), root);
+        if (report.state !== 'valid') throw new Error('fixture must validate');
+        const started = Date.now();
+        expect(checkAuthoring(text, report.manifest)).toEqual({ state: 'unmarked' });
+        expect(Date.now() - started).toBeLessThan(1000);
+    });
+
+    test.each([
+        ['outside Evidence', { implementation: PROOF }, /line \d+ \(R4-VAL-2\) must be under Evidence/],
+        ['with missing fields', { evidence: 'Prueba | R4-VAL-2 | falla' }, /line \d+ \(R4-VAL-2\) must have exactly/],
+        ['for a foreign requirement', { evidence: `${PROOF}\nPrueba | R9-NOPE-1 | falla | CMD-ONE` }, /line \d+ names a requirement this slice does not own/],
+    ])('locates a proof line %s', (_name, options, message) => {
+        expect(check(options)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF', message: expect.stringMatching(message) }] });
+    });
+
+    test('reports the line number of the offending proof line', () => {
+        const plan = authored({ evidence: 'Prueba | R4-VAL-2 | falla' });
+        const line = fs.readFileSync(plan, 'utf8').split('\n').indexOf('Prueba | R4-VAL-2 | falla') + 1;
+        expect(validatePlanFile(plan, root)).toMatchObject({ diagnostics: [{ message: expect.stringContaining(`line ${line} `) }] });
+    });
+
     test('fails loudly on unusable inputs', () => {
         expect(() => checkAuthoring(undefined as never, {} as never)).toThrow('plan text');
         expect(() => checkAuthoring('', {} as never)).toThrow('manifest');
