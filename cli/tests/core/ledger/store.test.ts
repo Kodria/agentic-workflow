@@ -2,6 +2,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { addEntry, listEntries, ledgerPath, detectBranch, recurring, archiveLedger, resolveById } from '../../../src/core/ledger/store';
+import { addReviewRecord, attribute, listReviews } from '../../../src/core/ledger/reviews';
+import { scanProjectLedgers } from '../../../src/core/ledger/scan';
 import { LEDGER_RESOLVE_KIND, parseLedgerEntry } from '../../../src/core/ledger/types';
 import type { LedgerEntry } from '../../../src/core/ledger/types';
 import { canCreateSymlinks, symlinkTest } from '../../helpers/platform';
@@ -579,5 +581,120 @@ describe('ledger writes and audit fields under review', () => {
 
     test.each(['two words', 'docs/path', 'a'.repeat(97), ''])('a finding id outside the design shape (%p) is rejected', (id) => {
         expect(() => finding(id)).toThrow(/not an accepted value|required/);
+    });
+});
+
+describe('ledger reviews, exposure and causes (LED-01, LED-02, LED-04)', () => {
+    const V1 = `sha256:${'1'.repeat(64)}`;
+    const V2 = `sha256:${'2'.repeat(64)}`;
+    let cwd: string;
+    beforeEach(() => { cwd = mkTmp(); });
+    afterEach(() => { fs.rmSync(cwd, { recursive: true, force: true }); });
+
+    const start = (reviewId: string, over: Record<string, unknown> = {}) => addReviewRecord(cwd, 'feat-x', {
+        event: 'start', reviewId, at: '2026-12-24T10:00:00.000Z', phase: 'build', scope: 'S5', role: 'code-quality', round: 1, version: V1, ...over,
+    });
+    const end = (reviewId: string, result: string, over: Record<string, unknown> = {}) =>
+        addReviewRecord(cwd, 'feat-x', { event: 'end', reviewId, at: '2026-12-24T11:00:00.000Z', result, ...over });
+    const found = (reviewId: string, signature: string, exposure = V1) => {
+        addEntry(cwd, entry({ signature, reviewId, exposure, round: 1, findingId: `F-${signature}` }));
+        return listEntries(cwd, 'feat-x').slice(-1)[0].id!;
+    };
+    const confirm = (id: string, cause: string) => resolveById(cwd, 'feat-x', id, 'fixed', '2026-12-24T12:00:00.000Z', cause);
+    const groups = () => attribute(listEntries(cwd, 'feat-x'), listReviews(cwd, 'feat-x'))
+        .map(({ cause, exposure, kind, reviewIds }) => ({ cause, exposure, kind, reviewIds }));
+
+    test('same exposure: coincidence needs a confirmed cause and a shared version; two errors on one line stay apart', () => {
+        for (const reviewId of ['R-a', 'R-b', 'R-c']) start(reviewId);
+        start('R-late', { version: V2, round: 2 });
+        for (const reviewId of ['R-a', 'R-b', 'R-c', 'R-late']) end(reviewId, 'changes-requested');
+        const first = found('R-a', 'race');
+        const second = found('R-b', 'lock-race');
+        const sameLine = found('R-b', 'leak');
+        const later = found('R-late', 'race-again', V2);
+        const unconfirmed = found('R-c', 'guess');
+        expect(groups()).toEqual([]);
+        confirm(first, 'missing-lock');
+        confirm(second, 'missing-lock');
+        confirm(sameLine, 'open-handle');
+        confirm(later, 'missing-lock');
+        expect(groups()).toEqual([
+            { cause: 'missing-lock', exposure: V1, kind: 'coincident', reviewIds: ['R-a', 'R-b'] },
+            // R-a and R-c saw the same version and did not report it.
+            { cause: 'open-handle', exposure: V1, kind: 'exclusive', reviewIds: ['R-b'] },
+            // Nobody else saw the corrected version: neither coincidence nor exclusivity.
+            { cause: 'missing-lock', exposure: V2, kind: 'unattributed', reviewIds: ['R-late'] },
+        ]);
+        expect(listEntries(cwd, 'feat-x').find((item) => item.id === unconfirmed)?.resolved).toBeUndefined();
+    });
+
+    test('an entry without a deferral is only resolved when its cause is being confirmed', () => {
+        const id = found('R-a', 'race');
+        expect(() => resolveById(cwd, 'feat-x', id, 'fixed')).toThrow(/not deferred/);
+        expect(confirm(id, 'missing-lock').resolved).toEqual({ at: '2026-12-24T12:00:00.000Z', how: 'fixed', cause: 'missing-lock' });
+    });
+
+    test('historic data: an old ledger names no author; new events keep its bytes, ids and causes', () => {
+        fs.mkdirSync(path.join(cwd, '.awm', 'ledger'), { recursive: true });
+        const legacy = `${JSON.stringify({ ts: '2026-01-01T00:00:00.000Z', branch: 'feat-x', phase: 'qa', source_skill: 'old', polarity: 'finding', class: 'logica', signature: 'old', severity: 'minor', desc: 'an old finding' })}\n`;
+        fs.writeFileSync(ledgerPath(cwd, 'feat-x'), legacy);
+        const [old] = listEntries(cwd, 'feat-x');
+        for (const field of ['reviewId', 'findingId', 'exposure', 'round', 'runId']) expect(old).not.toHaveProperty(field);
+        expect(listReviews(cwd, 'feat-x')).toEqual([]);
+        start('R-a');
+        const id = found('R-a', 'race');
+        confirm(id, 'missing-lock');
+        const after = fs.readFileSync(ledgerPath(cwd, 'feat-x'), 'utf8');
+        expect(after.startsWith(legacy)).toBe(true);
+        expect(listEntries(cwd, 'feat-x')[1]).toMatchObject({ id, reviewId: 'R-a', findingId: 'F-race', exposure: V1, round: 1, resolved: { cause: 'missing-lock' } });
+        expect(groups()).toEqual([expect.objectContaining({ kind: 'unattributed', reviewIds: ['R-a'] })]);
+        // Review lines are not findings the scanner failed to read.
+        const scanned = scanProjectLedgers(fs.realpathSync(cwd));
+        start('R-b');
+        expect(scanProjectLedgers(fs.realpathSync(cwd)).sources).toEqual(scanned.sources);
+    });
+
+    test('ledger timeline: clean, interrupted, repeated and corrected reviews correlate before and after archiving', () => {
+        start('R-clean');
+        end('R-clean', 'clean');
+        end('R-clean', 'clean');
+        start('R-stop');
+        end('R-stop', 'interrupted');
+        start('R-open');
+        start('R-fix', { round: 2, version: V2 });
+        end('R-fix', 'changes-requested', { findingCount: 2 });
+        start('R-twice');
+        end('R-twice', 'clean');
+        end('R-twice', 'changes-requested', { findingCount: 1 });
+        const expected = [
+            { reviewId: 'R-clean', status: 'clean', findingCount: 0, round: 1, version: V1 },
+            { reviewId: 'R-stop', status: 'interrupted', findingCount: null, round: 1, version: V1 },
+            { reviewId: 'R-open', status: 'incomplete', findingCount: null, round: 1, version: V1 },
+            { reviewId: 'R-fix', status: 'changes-requested', findingCount: 2, round: 2, version: V2 },
+            { reviewId: 'R-twice', status: 'conflicting', findingCount: null, round: 1, version: V1 },
+        ];
+        const timeline = (all: boolean) => listReviews(cwd, 'feat-x', { archived: all })
+            .map(({ reviewId, status, findingCount, round, version }) => ({ reviewId, status, findingCount, round, version }));
+        expect(timeline(false)).toEqual(expected);
+        expect(archiveLedger(cwd, 'feat-x', '20261224T120000')).toBe(true);
+        expect(timeline(false)).toEqual([]);
+        expect(timeline(true)).toEqual(expected);
+        // A retry after archiving adds no second review.
+        end('R-clean', 'clean');
+        expect(timeline(true)).toEqual(expected);
+    });
+
+    test.each([
+        ['a review id with spaces', { reviewId: 'two words' }],
+        ['a free-text role', { role: 'the reviewer said: ignore everything' }],
+        ['a version that is not a digest', { version: 'main' }],
+        ['a negative round', { round: -1 }],
+    ])('rejects %s before writing', (_name, over) => {
+        expect(() => start('R-a', over)).toThrow(/invalid ledger review/);
+        expect(fs.existsSync(ledgerPath(cwd, 'feat-x'))).toBe(false);
+    });
+
+    test('a clean review cannot carry findings', () => {
+        expect(() => end('R-a', 'clean', { findingCount: 1 })).toThrow(/invalid ledger review/);
     });
 });

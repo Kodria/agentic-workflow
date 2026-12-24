@@ -4,6 +4,9 @@ import path from 'path';
 import { Command } from 'commander';
 import { registerLedgerCommand } from '../../../src/commands/ledger';
 import { listEntries } from '../../../src/core/ledger/store';
+import { bindRun, openRun } from '../../../src/core/audit/binding';
+import { readRun } from '../../../src/core/audit/read';
+import { auditFile, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 
 function mkTmp(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'awm-ledger-cli-'));
@@ -89,5 +92,69 @@ describe('awm ledger CLI', () => {
              '--signature', 's', '--severity', 'minor', '--desc', 'x'], cwd);
         run(['archive', '--branch', 'feat-x'], cwd);
         expect(listEntries(cwd, 'feat-x')).toEqual([]);
+    });
+});
+
+describe('awm ledger review timeline (LED-01)', () => {
+    const version = (digit: string) => `sha256:${digit.repeat(64)}`;
+    let repo: AuditRepo; let runId: string;
+    beforeEach(() => {
+        repo = makeAuditRepo();
+        runId = openRun(repo.root, openOptions()).runId;
+        bindRun(repo.root, runId, repo.root);
+    });
+    afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+
+    const ledger = (...argv: string[]) => run(argv, repo.root);
+    const start = (id: string, role: string, round: number, digit: string, ...more: string[]) => ledger('review', 'start', '--branch', 'main',
+        '--review', id, '--phase', 'build', '--scope', 'S5', '--role', role, '--lens', 'robustness', '--round', String(round), '--version', version(digit), ...more);
+    const end = (id: string, result: string, ...more: string[]) => ledger('review', 'end', '--branch', 'main', '--review', id, '--result', result, ...more);
+
+    test('all rounds: clean, incomplete and finding states keep role, version and round, and reach the run record', () => {
+        start('R1', 'specification', 1, '1', '--run', runId, '--requested-model', 'claude-sonnet-5-6');
+        end('R1', 'clean');
+        start('R2', 'code-quality', 1, '1', '--run', runId);
+        start('R3', 'code-quality', 2, '2', '--run', runId);
+        ledger('add', '--branch', 'main', '--polarity', 'finding', '--class', 'logica', '--signature', 'race', '--severity', 'important',
+            '--desc', 'two writers drop a line', '--run', runId, '--review', 'R3', '--finding-id', 'F1', '--round', '2', '--exposure', version('2'));
+        end('R3', 'changes-requested', '--finding-count', '1');
+        const reviews = JSON.parse(ledger('reviews', '--branch', 'main'));
+        const [clean, incomplete, findings] = reviews;
+        expect(clean.findingCount).toBe(0);
+        expect(clean).toMatchObject({ status: 'clean', role: 'specification', round: 1, version: version('1'), requestedModel: 'claude-sonnet-5-6', observedModel: null });
+        expect(incomplete).toMatchObject({ status: 'incomplete', role: 'code-quality', findingCount: null });
+        expect(findings).toMatchObject({ status: 'changes-requested', round: 2, version: version('2'), findingCount: 1 });
+
+        const id = listEntries(repo.root, 'main')[0].id!;
+        ledger('resolve', '--branch', 'main', '--id', id, '--how', 'fixed', '--cause', 'missing-lock');
+        expect(JSON.parse(ledger('attribution', '--branch', 'main'))).toEqual([expect.objectContaining({ cause: 'missing-lock', kind: 'unattributed', reviewIds: ['R3'] })]);
+
+        const events = readRun(repo.root, runId).events.filter((event) => ['review.start', 'review.end', 'finding', 'resolution'].includes(event.type));
+        expect(events.map((event) => event.type)).toEqual(['review.start', 'review.end', 'review.start', 'review.start', 'finding', 'review.end', 'resolution']);
+        expect(events.every((event) => event.origin === 'agent')).toBe(true);
+        expect(events[1].data).toMatchObject({ reviewId: 'R1', outcome: 'clean', findingCount: 0 });
+        expect(events[4].data).toMatchObject({ reviewId: 'R3', findingId: 'F1' });
+        expect(events[6].data).toMatchObject({ findingId: 'F1', how: 'fixed', causeRef: expect.stringMatching(/^sha256:/) });
+        expect(fs.readFileSync(auditFile(repo.root, runId), 'utf8')).not.toContain('two writers');
+    });
+
+    test('a failing audit sink leaves the ledger written and the exit code untouched', () => {
+        const warnings = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        start('R1', 'code-quality', 1, '1', '--run', '00000000-0000-4000-8000-000000000000');
+        expect(process.exitCode ?? 0).toBe(0);
+        expect(JSON.parse(ledger('reviews', '--branch', 'main'))).toHaveLength(1);
+        expect(warnings.mock.calls.map((call) => String(call[0])).join('')).toBe('awm ledger: the run record was not updated\n');
+    });
+
+    test.each([
+        [['review', 'end', '--review', 'R1', '--result', 'approved'], /--result/],
+        [['review', 'start', '--review', 'R1', '--phase', 'build', '--scope', 'S5', '--role', 'code-quality', '--round', 'two'], /--round/],
+        [['review', 'start', '--review', '--phase', 'build', '--scope', 'S5', '--role', 'code-quality'], /--review|--phase/],
+        [['add', '--polarity', 'finding', '--class', 'logica', '--signature', 's', '--severity', 'minor', '--desc', 'a real finding', '--exposure', 'main'], /invalid ledger entry/],
+    ])('rejects %p before writing', (argv, message) => {
+        jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        expect(() => ledger(...argv, '--branch', 'main')).toThrow(message);
+        expect(listEntries(repo.root, 'main')).toEqual([]);
+        expect(JSON.parse(ledger('reviews', '--branch', 'main'))).toEqual([]);
     });
 });

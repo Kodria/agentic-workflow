@@ -94,7 +94,7 @@ function resolvesInside(root: string, directory: string): boolean {
  * dentro del proyecto, la hoja no puede ser un enlace y una línea cortada no se
  * pega a la nueva (los lectores ya descartan la línea ilegible).
  */
-function appendLedgerLine(cwd: string, file: string, line: string): void {
+export function appendLedgerLine(cwd: string, file: string, line: string): void {
     const projectRoot = fs.realpathSync(cwd);
     const awm = path.join(cwd, '.awm');
     if (sourceExists(awm) && !resolvesInside(projectRoot, awm)) throw unsafeLedger('.awm is a symbolic link that resolves outside the project');
@@ -191,16 +191,34 @@ function appendResolveRecord(cwd: string, branch: string, record: LedgerResolveR
     appendLedgerLine(cwd, ledgerPath(cwd, branch), JSON.stringify(parsed.record) + '\n');
 }
 
-export function resolveById(cwd: string, branch: string, id: string, how: ResolvedHow, at: string = new Date().toISOString()): LedgerEntry {
+export function resolveById(cwd: string, branch: string, id: string, how: ResolvedHow, at: string = new Date().toISOString(), cause?: string): LedgerEntry {
     if (typeof id !== 'string' || id.length === 0) throw new Error('resolve requires a non-empty --id');
     const entries = listEntries(cwd, branch);
     const target = entries.find(e => e.id === id);
     if (target === undefined) throw new Error(`ledger entry not found for id "${id}"`);
     if (target.resolved !== undefined) throw new Error(`ledger entry "${id}" is already resolved`);
-    if (target.deferred === undefined) throw new Error(`ledger entry "${id}" is not deferred`);
-    const resolved = { at, how };
+    // Confirming a cause also closes a finding that was fixed without ever being deferred.
+    if (target.deferred === undefined && cause === undefined) throw new Error(`ledger entry "${id}" is not deferred`);
+    const resolved = { at, how, ...(cause === undefined ? {} : { cause }) };
     appendResolveRecord(cwd, branch, { kind: LEDGER_RESOLVE_KIND, id, resolved });
     return { ...target, resolved };
+}
+
+/** Archived ledger files of one branch, oldest first. Links and other shapes are refused. */
+export function archivedLedgers(cwd: string, branch: string): string[] {
+    const directory = path.join(cwd, LEDGER_DIR, 'archive');
+    const prefix = `${ledgerFilename(branch)}-`;
+    if (!sourceExists(directory)) return [];
+    const projectRoot = fs.realpathSync(cwd);
+    const archiveRoot = assertSafeDirectory(directory, projectRoot, 'archive');
+    return fs.readdirSync(archiveRoot)
+        .filter((name) => name.startsWith(prefix) && /^\d{8}T\d{6}Z?\.jsonl$/.test(name.slice(prefix.length)))
+        .sort()
+        .map((name) => {
+            const file = path.join(archiveRoot, name);
+            assertSafeLedgerSource(file, archiveRoot);
+            return file;
+        });
 }
 
 /** Explicit multi-resolve for deferred-open entries sharing a signature (never the default path). */
