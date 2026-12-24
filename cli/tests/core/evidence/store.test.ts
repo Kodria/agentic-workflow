@@ -575,6 +575,22 @@ describe('native seal', () => {
     expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: false, reasons: ['seal-lost'] });
   });
 
+  // The fixture seals limited (opt-out): absent files are allowed there, a name spelled otherwise is not absent.
+  test('a limited seal refuses a file the disk spells otherwise, and says how to rename it', () => {
+    bothReviews();
+    const real = fs.readdirSync as (...a: unknown[]) => unknown[];
+    const spy = jest.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+      const names = real(target, ...rest);
+      return path.resolve(String(target)) === path.resolve(repo.root, 'src') ? names.map((name) => (name === 'app.ts' ? 'App.ts' : name)) : names;
+    }) as never);
+    try {
+      expect(seal()).toMatchObject({
+        status: 'rejected', reasons: ['disk-differs-from-commit'],
+        details: [{ paths: ['src/app.ts'], next: expect.stringContaining('git mv') }],
+      });
+    } finally { spy.mockRestore(); }
+  });
+
   test('a held seal lock is named by its own path', () => {
     bothReviews();
     fs.mkdirSync(path.dirname(cycleFile('seal.lock')), { recursive: true });

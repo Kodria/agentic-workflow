@@ -18,12 +18,16 @@ export function notePaths(found: ReasonPaths, reason: string, ...paths: string[]
 
 function nextStep(reason: string, runId: string): string | undefined {
     const seal = `\`awm cycle seal --run ${runId}\``;
+    // Con un sistema de archivos que no distingue mayúsculas, restaurar o confirmar no renombra nada.
+    const recase = 'a name that differs only in case needs `git mv`, or deleting the file and checking it out again';
     const reopen = `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`;
     const afterSeal = `undo the change, or ${reopen}`;
+    const afterSealFile = `undo the change (${recase}), or ${reopen}`;
     const steps: Record<string, string> = {
         'tree-dirty': 'commit or remove these changes, run the sensors on the new commit and seal again',
         'disk-differs-from-commit': 'make these files match the commit (clear skip-worktree or assume-unchanged, then restore or commit them), '
-            + 'run the sensors and seal again; a checkout filter other than CRLF or Git LFS cannot be sealed',
+            + `run the sensors and seal again; ${recase} (restoring or committing does not rename it); `
+            + 'a checkout filter other than CRLF or Git LFS cannot be sealed',
         'candidate-changed': 'leave the checkout still and seal again',
         'git-unavailable': 'check that Git can read this repository, then try again',
         'sensors-receipt-missing': 'run `awm sensors run` on this commit, then seal again',
@@ -51,8 +55,9 @@ function nextStep(reason: string, runId: string): string | undefined {
         'seal-foreign-checkout': `deliver from the checkout that sealed, or ${reopen}`,
         'second-change-record': 'keep a single Change Record',
     };
-    for (const after of ['history-rewritten', 'technical-change', 'forbidden-change', 'merge-after-seal', 'too-many-commits',
+    for (const after of ['history-rewritten', 'technical-change', 'merge-after-seal', 'too-many-commits',
         'plan-changed', 'qa-marker-missing', 'audit-foreign', 'policy-changed', 'sensors-receipt-changed', 'sensors-policy-changed']) steps[after] = afterSeal;
+    if (reason === 'forbidden-change') return afterSealFile;
     return steps[reason];
 }
 

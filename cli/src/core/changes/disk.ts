@@ -52,9 +52,13 @@ export const indexEntries = (root: string): Map<string, Entry> => entries(listed
 
 const digest = (content: Buffer | string): string => crypto.createHash('sha256').update(content).digest('hex');
 
+/** Hay algo, pero el directorio lo lista con otro nombre: no es esa ruta y tampoco está ausente. */
+export const MISSPELLED = 'misspelled';
+
 /**
- * Lo que hay en esa ruta del disco con ese nombre exacto, o `null` si no hay nada. Los enlaces no se
- * siguen. `listings` ahorra volver a listar cada directorio durante una misma pasada.
+ * Lo que hay en esa ruta del disco, o `null` si no hay nada. Lo que solo responde a ella porque el
+ * sistema de archivos no distingue mayúsculas es `MISSPELLED`. Los enlaces no se siguen.
+ * `listings` ahorra volver a listar cada directorio durante una misma pasada.
  */
 export function diskState(root: string, file: string, listings: Listings = new Map()): { mode: string; digest: string; content: Buffer | null } | null {
     const full = path.join(root, ...file.split('/'));
@@ -67,7 +71,7 @@ export function diskState(root: string, file: string, listings: Listings = new M
         throw error;
     }
     // Un sistema de archivos que no distingue mayúsculas abre igual el archivo que se renombró.
-    if (!isSpelledAsListed(root, file, listings)) return null;
+    if (!isSpelledAsListed(root, file, listings)) return { mode: MISSPELLED, digest: '', content: null };
     if (stat.isSymbolicLink()) {
         const target = fs.readlinkSync(full);
         // Git guarda el destino con barras normales; Windows lo devuelve con las suyas.
@@ -127,6 +131,7 @@ export function diskDivergence(root: string, commit: string, options: { flaggedO
         const entry = tree.get(file);
         if (entry === undefined || isRuntimeState(file) || options.skip?.includes(file)) continue;
         const now = diskState(root, file, listings);
+        if (now?.mode === MISSPELLED) { found.changed.push(file); continue; }
         if (entry.mode === '160000') {
             // Un submódulo sin inicializar no oculta nada; inicializado, debe ser su revisión.
             if (now?.mode !== '160000') continue;

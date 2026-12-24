@@ -622,6 +622,15 @@ describe('the appends of the current run are not a change of the tree', () => {
 const posixTest = process.platform === 'win32' ? it.skip : it;
 
 // S9 (VAL-13): around the seal nothing but the closed inventory counts as the same delivery.
+/** What a case-insensitive file system does after a rename: the old spelling still opens, the listing shows the new one. */
+function listedInUpperCase(directory: string, name: string): jest.SpyInstance {
+    const real = fs.readdirSync as (...a: unknown[]) => unknown[];
+    return jest.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+        const names = real(target, ...rest);
+        return path.resolve(String(target)) === path.resolve(directory) ? names.map((entry) => (entry === name ? name.toUpperCase() : entry)) : names;
+    }) as never);
+}
+
 describe('bypass delta: what already existed at the seal, and what the project ignores', () => {
     let repo: SealedRepo;
     afterEach(() => { repo.cleanup(); });
@@ -722,18 +731,29 @@ describe('bypass delta: what already existed at the seal, and what the project i
         } finally { failing.restore(); }
     });
 
-    // What a case-insensitive file system does: the old spelling still opens the file, the listing shows the new one.
     it.each([['a file', 'src', 'app.ts'], ['a folder', '.', 'src']])('stops at %s renamed only in case', (_name, parent, name) => {
         repo = makeSealedRepo();
         expect(delivery()).toMatchObject({ canDeliver: true });
-        const directory = path.join(repo.root, parent);
-        const real = fs.readdirSync;
-        const spy = jest.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-            const names = (real as (...a: unknown[]) => unknown[])(target, ...rest);
-            return path.resolve(String(target)) === path.resolve(directory) ? names.map((entry) => (entry === name ? name.toUpperCase() : entry)) : names;
-        }) as never);
+        const spy = listedInUpperCase(path.join(repo.root, parent), name);
         try {
             expect(delivery().reasons).toEqual(['forbidden-change']);
+        } finally { spy.mockRestore(); }
+    });
+
+    // Absent from the sealed checkout, so nothing was recorded for it: appearing under another case is still a change.
+    it('does not skip a file that appears after the seal under another case', () => {
+        repo = makeSealedRepo({
+            beforeSeal: (built) => {
+                built.git('update-index', '--skip-worktree', 'src/app.ts');
+                fs.rmSync(path.join(built.root, 'src', 'app.ts'));
+            },
+        });
+        repo.put('src/app.ts', 'export const app = 2;\n');
+        const spy = listedInUpperCase(path.join(repo.root, 'src'), 'app.ts');
+        try {
+            const { reasons, details } = delivery();
+            expect(reasons).toEqual(['forbidden-change']);
+            expect(details[0]).toMatchObject({ paths: ['src/app.ts'], next: expect.stringContaining('differs only in case') });
         } finally { spy.mockRestore(); }
     });
 
