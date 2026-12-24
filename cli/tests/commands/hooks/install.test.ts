@@ -340,6 +340,52 @@ describe('installHook (happy path + merge)', () => {
     });
 });
 
+describe('Claude verdict capture hooks', () => {
+    const { entryFixture } = require('../../helpers/entry-fixture');
+    let f: ReturnType<typeof import('../../helpers/entry-fixture').entryFixture>;
+    const handback = { matcher: '^SubagentHandback$', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event handback', async: false }] };
+    const sensor = { matcher: 'Write|Edit|MultiEdit', hooks: [{ type: 'command', command: 'awm sensors run --fast' }] };
+    const foreign = { matcher: '^SubagentHandback$', hooks: [{ type: 'command', command: 'third-party-audit' }] };
+
+    beforeEach(() => {
+        jest.resetModules();
+        f = entryFixture();
+        fs.mkdirSync(path.join(f.registry, 'hooks'), { recursive: true });
+        for (const name of ['session-start', 'run-hook.cmd']) fs.writeFileSync(path.join(f.registry, 'hooks', name), '#!/bin/sh\n', { mode: 0o755 });
+        fs.mkdirSync(path.join(f.registry, 'skills', 'using-awm'), { recursive: true });
+        fs.writeFileSync(path.join(f.registry, 'skills', 'using-awm', 'SKILL.md'), '---\nname: using-awm\n---\nbody');
+    });
+    afterEach(() => f.cleanup());
+
+    it('installs start, stop and the Handback matcher without policy, once, beside other entries, and removes only its own', () => {
+        const settingsPath = path.join(f.home, '.claude', 'settings.json');
+        fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+        fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { PostToolUse: [sensor, foreign] } }));
+        const { installHook } = require('../../../src/commands/hooks/install');
+        const { computeHookStatus } = require('../../../src/commands/hooks/status');
+        const { uninstallHook } = require('../../../src/commands/hooks/uninstall');
+        const options = { agent: 'claude-code', registryRoot: f.registry, installMethod: 'copy' };
+        const read = () => JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+
+        expect(installHook(options).status).toBe('installed');
+        expect(installHook(options).status).toBe('already-up-to-date');
+        expect(read().hooks.PostToolUse).toEqual([sensor, foreign, handback]);
+        expect(read().hooks.SubagentStart).toHaveLength(1);
+        expect(read().hooks.SubagentStop).toHaveLength(1);
+        expect(computeHookStatus('claude-code').checks.routingCapture).toMatchObject({ ok: true });
+
+        const settings = read();
+        settings.hooks.PostToolUse = [sensor, foreign];
+        fs.writeFileSync(settingsPath, JSON.stringify(settings));
+        expect(computeHookStatus('claude-code').checks.routingCapture).toMatchObject({ ok: false });
+        expect(installHook(options).status).toBe('installed');
+        expect(read().hooks.PostToolUse).toEqual([sensor, foreign, handback]);
+
+        expect(uninstallHook({ agent: 'claude-code' }).status).toBe('uninstalled');
+        expect(read().hooks).toEqual({ PostToolUse: [sensor, foreign] });
+    });
+});
+
 describe('entry receipt hook adapters (ENT-02)', () => {
     const { entryFixture } = require('../../helpers/entry-fixture');
     let f: ReturnType<typeof import('../../helpers/entry-fixture').entryFixture>;

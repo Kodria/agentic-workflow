@@ -41,7 +41,8 @@ describe('computeHookStatus', () => {
                         { type: 'command', command: 'awm hooks entry-receipt --agent claude-code', async: false }]
                 }],
                 SubagentStart: [{ matcher: '.+', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event start', async: false }] }],
-                SubagentStop: [{ matcher: '.+', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event stop', async: false }] }]
+                SubagentStop: [{ matcher: '.+', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event stop', async: false }] }],
+                PostToolUse: [{ matcher: '^SubagentHandback$', hooks: [{ type: 'command', command: 'awm model-policy hook-event --event handback', async: false }] }]
             }
         }, null, 2));
     }
