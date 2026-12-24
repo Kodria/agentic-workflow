@@ -1,6 +1,7 @@
 import type { Selection } from './types';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import os from 'os';
+import path from 'path';
 import { readCodexRolloutSelection } from './native-codex-rollout';
 import type { ObservedContext } from '../audit/events';
 import { assessReturn, dispatchIdOf, observedContext } from '../evidence/native-verdict';
@@ -279,10 +280,19 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
 /** What `cmd.exe` passes through as written. */
 const SHELL_WORD = /^[A-Za-z0-9._=-]+$/;
 
+/** `taskkill` by its full name: a bare one is looked up in the current directory first. */
+function taskkillPath(): string {
+    const root = process.env.SystemRoot;
+    return path.win32.join(root && path.win32.isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'taskkill.exe');
+}
+
 /**
  * Starts the app-server and knows how to end everything it started. On Windows a
  * command looked up on PATH may be the npm `.cmd` shim, which only a shell can run:
- * it then gets nothing but plain words.
+ * it then gets nothing but plain words. `cmd.exe`, and the shim looking for `node`,
+ * would search the current directory before PATH, and that is a checkout anyone can
+ * commit a `codex.cmd` to: the shell starts elsewhere and is told not to look there.
+ * The app-server reads threads from its own home and needs no checkout.
  */
 function launcher(command: string, args: string[], host: ProcessHost): () => { child: ChildProcessWithoutNullStreams; end: () => void } {
     const windows = host.platform === 'win32';
@@ -291,12 +301,15 @@ function launcher(command: string, args: string[], host: ProcessHost): () => { c
     return () => {
         // Its own process group on POSIX, so that ending it reaches its descendants.
         const child = (shell
-            ? host.spawn([command, ...args].join(' '), [], { stdio: ['pipe', 'pipe', 'ignore'], shell: true, windowsHide: true })
+            ? host.spawn([command, ...args].join(' '), [], {
+                stdio: ['pipe', 'pipe', 'ignore'], shell: true, windowsHide: true,
+                cwd: os.homedir(), env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' },
+            })
             : host.spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false, windowsHide: true, detached: !windows })) as unknown as ChildProcessWithoutNullStreams;
         const end = (): void => {
             try {
                 if (child.pid !== undefined) {
-                    if (windows) host.execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+                    if (windows) host.execFileSync(taskkillPath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
                     else process.kill(-child.pid, 'SIGKILL');
                 }
             } catch { /* already gone */ }

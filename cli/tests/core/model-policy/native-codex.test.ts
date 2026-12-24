@@ -336,11 +336,21 @@ describe('launching the Codex app-server', () => {
     });
     const host = (platform: NodeJS.Platform) => ({ platform, spawn: jest.fn(() => silent()), execFileSync: jest.fn() });
 
-    it('goes through the shell on Windows to reach the npm shim, and ends its whole tree', async () => {
+    it('goes through the shell on Windows to reach the npm shim, resolving nothing from the checkout', async () => {
         const windows = host('win32');
-        await expect(queryCodexDispatchReturn({ ...base, command: 'codex', args: ['app-server', '--stdio'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
-        expect(windows.spawn).toHaveBeenCalledWith('codex app-server --stdio', [], expect.objectContaining({ shell: true }));
-        expect(windows.execFileSync).toHaveBeenCalledWith('taskkill', ['/pid', '4242', '/T', '/F'], expect.anything());
+        const systemRoot = process.env.SystemRoot;
+        process.env.SystemRoot = 'D:\\Windows';
+        try {
+            await expect(queryCodexDispatchReturn({ ...base, command: 'codex', args: ['app-server', '--stdio'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
+        } finally {
+            if (systemRoot === undefined) delete process.env.SystemRoot;
+            else process.env.SystemRoot = systemRoot;
+        }
+        // cmd.exe looks in the current directory before PATH: neither there nor anywhere a repository can write.
+        expect(windows.spawn).toHaveBeenCalledWith('codex app-server --stdio', [], expect.objectContaining({
+            shell: true, cwd: os.homedir(), env: expect.objectContaining({ NoDefaultCurrentDirectoryInExePath: '1' }),
+        }));
+        expect(windows.execFileSync).toHaveBeenCalledWith('D:\\Windows\\System32\\taskkill.exe', ['/pid', '4242', '/T', '/F'], expect.anything());
     });
 
     it('never hands the shell anything it would interpret', () => {
