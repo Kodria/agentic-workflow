@@ -1,5 +1,7 @@
 import yaml from 'js-yaml';
 import { parseProcessFrontmatter } from '../../../src/core/process/model';
+import { composeFlowIndex, extractFlowBlocks, validateFlowDefinition } from '../../../src/core/process/flow-index';
+import { evaluateFlowCondition, openFlowSelection, projectFlow } from '../../../src/core/process/flow-selection';
 
 const valid = `---
 awm: process-model
@@ -652,5 +654,129 @@ describe('parseProcessFrontmatter', () => {
                 load.mockRestore();
             }
         });
+    });
+});
+
+const step = (id: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id, phase: 'execution', after: [], alternatives: [], repeat: 'once', when: 'always', kind: 'required', ...extra,
+});
+const definition = (...steps: unknown[]): Record<string, unknown> => ({ flowId: 'demo', revision: 1, steps });
+const block = (value: unknown): string =>
+    `<!-- AWM:FLOW v1 -->\n${typeof value === 'string' ? value : JSON.stringify(value, null, 2)}\n<!-- /AWM:FLOW -->`;
+const index = (...texts: string[]) => composeFlowIndex(texts.map((text, i) => ({ source: `r/skills/s${i}`, text })));
+const good = block(definition(step('a'), step('b', { after: ['a'] })));
+
+describe('flow graph (OBS-06)', () => {
+    it('admite la bifurcación de la gramática, con CRLF, BOM y cerca json opcional', () => {
+        const flow = definition(
+            step('diagnose', { alternatives: ['write-plan', 'tdd'] }),
+            step('write-plan', { after: ['diagnose'], alternatives: ['tdd'], when: { all: ['change.required', 'plan.required'] }, kind: 'conditional' }),
+            step('tdd', { after: ['diagnose', 'write-plan'], repeat: 'round', when: 'change.required', kind: 'conditional' }),
+        );
+        for (const text of [block(flow), `\uFEFF${block(flow)}`.replace(/\n/g, '\r\n'), block(['```json', JSON.stringify(flow), '```'].join('\n'))]) {
+            const composed = index(text);
+            expect(composed.diagnostics).toEqual([]);
+            expect(composed.flows.map((f) => [f.flowId, f.revision, f.steps.length])).toEqual([['demo', 1, 3]]);
+            expect(composed.flows[0].digest).toMatch(/^[0-9a-f]{64}$/);
+        }
+    });
+
+    it('un bloque con referencia rota produce estado desconocido', () => {
+        const composed = index(block(definition(step('a', { after: ['ghost'] }))));
+        expect(composed.flows).toEqual([]);
+        expect(composed.rejected).toEqual([{ flowId: 'demo', reason: 'invalid-flow' }]);
+        const snapshot = openFlowSelection(composed, 'demo');
+        expect([snapshot.state, snapshot.reason, snapshot.steps]).toEqual(['unknown', 'invalid-flow', []]);
+        expect(projectFlow(snapshot).steps).toEqual([]);
+    });
+
+    it.each<[string, unknown]>([
+        ['dangling alternative', definition(step('a', { alternatives: ['ghost'] }))],
+        ['alternative not allowing this predecessor', definition(step('a', { alternatives: ['b'] }), step('b'))],
+        ['cycle', definition(step('a', { after: ['b'] }), step('b', { after: ['a'] }))],
+        ['self reference', definition(step('a', { after: ['a'] }))],
+        ['duplicate id', definition(step('a'), step('a'))],
+        ['repeated reference', definition(step('a'), step('b', { after: ['a', 'a'] }))],
+        ['bad repeat', definition(step('a', { repeat: 'forever' }))],
+        ['bad kind', definition(step('a', { kind: 'mandatory' }))],
+        ['unknown operator', definition(step('a', { when: { xor: ['always'] } }))],
+        ['two operators', definition(step('a', { when: { not: 'always', all: ['always'] } }))],
+        ['unknown fact', definition(step('a', { when: '__proto__' }))],
+        ['empty all', definition(step('a', { when: { all: [] } }))],
+        ['empty any', definition(step('a', { when: { any: [] } }))],
+        ['too many operands', definition(step('a', { when: { any: Array(33).fill('always') } }))],
+        ['too deep', definition(step('a', { when: Array(9).fill(0).reduce((inner) => ({ not: inner }), 'always' as unknown) }))],
+        ['unknown step field', definition(step('a', { extra: 1 }))],
+        ['missing step field', definition(Object.fromEntries(Object.entries(step('a')).filter(([key]) => key !== 'kind')))],
+        ['unknown root field', { ...definition(step('a')), extra: true }],
+        ['no steps', definition()],
+        ['too many steps', definition(...Array.from({ length: 257 }, (_, i) => step(`s${i}`)))],
+        ['bad revision', { ...definition(step('a')), revision: 1.5 }],
+        ['bad step id', definition(step('__proto__'))],
+        ['null step', definition(null)],
+    ])('rechaza %s', (_label, raw) => {
+        expect(validateFlowDefinition(raw).flow).toBeUndefined();
+        expect(validateFlowDefinition(raw).problems.length).toBeGreaterThan(0);
+    });
+
+    it('admite los límites exactos (256 pasos, profundidad 8, 32 operandos)', () => {
+        const deep = Array(8).fill(0).reduce((inner) => ({ not: inner }), 'always' as unknown);
+        const raw = definition(step('s0', { when: deep }), step('s1', { when: { all: Array(32).fill('always') } }),
+            ...Array.from({ length: 254 }, (_, i) => step(`x${i}`)));
+        expect(validateFlowDefinition(raw).problems).toEqual([]);
+    });
+
+    it.each([
+        ['duplicate JSON key', block('{"flowId":"demo","revision":1,"revision":2,"steps":[]}')],
+        ['__proto__ key', block(JSON.stringify(definition(step('a'))).replace('{', '{"__proto__":{},'))],
+        ['hostile nesting', block('['.repeat(100000))],
+        ['oversized block', block(' '.repeat(140 * 1024))],
+        ['unterminated', `<!-- AWM:FLOW v1 -->\n{}`],
+        ['closer without opener', `<!-- /AWM:FLOW -->`],
+        ['nested opener', `<!-- AWM:FLOW v1 -->\n${good}`],
+        ['other version', good.replace('v1', 'v2')],
+        ['spacing near miss', good.replace('<!-- AWM:FLOW v1 -->', '<!--AWM:FLOW v1-->')],
+        ['case near miss', good.replace('AWM:FLOW v1', 'awm:flow v1')],
+        ['indented marker', good.replace('<!--', '    <!--')],
+        ['trailing content', good.replace('v1 -->', 'v1 --> x')],
+        ['unclosed fence hiding a block', `\`\`\`\n${good}`],
+    ])('diagnostica y no publica flujo: %s', (_label, text) => {
+        const composed = index(text);
+        expect(composed.flows).toEqual([]);
+        expect(composed.diagnostics.length).toBeGreaterThan(0);
+        expect(composed.diagnostics.every((d) => d.length <= 400 && !/[\n\r\x1b]/.test(d))).toBe(true);
+    });
+
+    it('ignora marcadores dentro de cercas o en prosa', () => {
+        const text = `Usa \`<!-- AWM:FLOW v1 -->\` para delimitar.\n\n\`\`\`\`md\n\`\`\`\n${good}\n\`\`\`\n\`\`\`\`\n\n~~~\n${good}\n~~~\n`;
+        expect(extractFlowBlocks(text)).toEqual({ blocks: [], problems: [] });
+    });
+
+    it('flowId declarado dos veces con contenido distinto queda desconocido; copia idéntica no', () => {
+        const other = block(definition(step('z')));
+        expect(openFlowSelection(index(good, other), 'demo').reason).toBe('duplicate-flow');
+        expect(openFlowSelection(index(good, good), 'demo').state).toBe('selected');
+        const broken = block(definition(step('a', { after: ['ghost'] })));
+        expect(openFlowSelection(index(good, broken), 'demo').reason).toBe('invalid-flow');
+    });
+
+    it('un bloque ilegible o sin flowId descarta todos los flujos de su documento', () => {
+        for (const bad of [block('{'), block({ revision: 2, steps: [] })]) {
+            expect(openFlowSelection(index(`${good}\n${bad}`), 'demo').state).toBe('unknown');
+        }
+    });
+
+    it.each<[unknown, Record<string, boolean>, boolean | 'unknown']>([
+        ['always', {}, true],
+        ['change.required', {}, 'unknown'],
+        [{ not: 'change.required' }, {}, 'unknown'],
+        [{ not: 'change.required' }, { 'change.required': true }, false],
+        [{ all: ['change.required', 'plan.required'] }, { 'plan.required': false }, false],
+        [{ all: ['change.required', 'plan.required'] }, { 'plan.required': true }, 'unknown'],
+        [{ any: ['change.required', 'plan.required'] }, { 'plan.required': true }, true],
+        [{ any: ['change.required', 'plan.required'] }, { 'plan.required': false }, 'unknown'],
+        [{ any: ['change.required', 'plan.required'] }, { 'change.required': false, 'plan.required': false }, false],
+    ])('tres valores: %j con %j', (when, facts, expected) => {
+        expect(evaluateFlowCondition(when as never, new Map(Object.entries(facts)))).toBe(expected);
     });
 });
