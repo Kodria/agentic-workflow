@@ -417,6 +417,11 @@ Aislar el último negativo fijando la identidad de archivo ya asociada al implem
 
 **T6 y T8 · origen del hook.** Tras `bind` ejecutar ambos procesos desde el checkout principal, sin `--cwd` ni `AWM_RUN_ID`. Resolver la sesión mediante S4 y contrastar el candidato en el worktree vinculado, incluso cuando los árboles difieren. Comprobar exactamente un recibo en destino y ninguno en origen. Repetir desde otro clon y con índice ambiguo o caducado. No debe aparecer otro recibo.
 
+**Enmienda de implementación S5 (24-12-2026).** Originada en la revisión de especificación.
+
+- **Instalación en Cursor (ítem 5).** La entrada `subagentStop` se instala con el CLI compatible, no según el protocolo de un ciclo: `hooks.json` existe antes de cualquier ciclo y el protocolo se fija por ejecución. Sin reserva v1 el comando no escribe nada.
+- **Versión desconocida (T8).** Ningún host de Cursor está verificado todavía, así que no existe lista de versiones admitidas. Se trata como desconocida la versión ausente o mal formada en `cursor_version`, y el formato de transcript no reconocido. Ninguno acredita. La versión observada queda registrada para exigir más adelante una lista respaldada por pares evento y transcript reales. No se anuncia compatibilidad.
+
 #### Evidence
 
 Fuentes SRC-S5, SRC-D4, SRC-OWN, SRC-NATIVE, SRC-HOST, SRC-ENTRY, SRC-PAIR, SRC-THREAD, SRC-CURSOR-HOOK, SRC-HOOK-CLI. Suites de CMD-S5 bajo `cli/`, en orden de argumentos.
