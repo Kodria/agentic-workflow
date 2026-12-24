@@ -5,6 +5,8 @@ import { execFileSync } from 'child_process';
 import { EXEC_STDIO } from './process';
 import type { JournalState, PlanBinding } from './types';
 import { attributableAuditFiles } from '../audit/read';
+import { AUDIT_DIR } from '../audit/schema';
+import { readJournal } from './store';
 
 function sha(parts: string[]): string {
     return crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
@@ -94,6 +96,25 @@ export function resolveWorkingDirectory(repoRoot: string, cwdRel: string): { rel
 /** El journal jamás invalida evidencia: .awm/ queda fuera de toda expansión. */
 const EXCLUDE_JOURNAL = ':(exclude).awm';
 
+/** The files that declared path globs reach; none when the whole tree is the default. */
+function declaredFiles(repoRoot: string, pathGlobs: string[]): string[] {
+    if (pathGlobs.length === 0) return [];
+    return git(repoRoot, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...pathGlobs]).split('\0').filter(Boolean);
+}
+
+/**
+ * Whether a job or a verdict of this branch's journal declares the run record as
+ * an input (design §8): writing to it would then change what they observe.
+ */
+export function journalDeclaresAuditRecord(repoRoot: string): boolean {
+    const journal = readJournal(repoRoot, git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()).state;
+    if (journal === null) return false;
+    const declared = [...Object.values(journal.jobs), ...Object.values(journal.verdicts ?? {})]
+        .map((item) => item.paths ?? []).filter((paths) => paths.length > 0);
+    return [...new Map(declared.map((paths) => [JSON.stringify(paths), paths])).values()]
+        .some((paths) => declaredFiles(repoRoot, paths).some((file) => file.startsWith(`${AUDIT_DIR}/`)));
+}
+
 /** Componentes SEPARADOS (design R3.4, bloqueador 7 de la review):
  *  argv exacto + cwd relativo REAL + HEAD + índice real (`ls-files --stage`
  *  hasheado) + digest de contenido por archivo tracked/untracked/deleted. */
@@ -104,8 +125,11 @@ export function computeFingerprint(repoRoot: string, argv: string[], pathGlobs: 
     const head = git(repoRoot, ['rev-parse', 'HEAD']).trim();
     const pathspecs = pathGlobs.length > 0 ? pathGlobs : ['.'];
     // Los hechos que el propio CLI anota tampoco invalidan evidencia (OBS-02), pero
-    // solo el archivo exacto que su escritor puede atribuirse, nunca el directorio.
-    const excluded = [EXCLUDE_JOURNAL, ...attributableAuditFiles(repoRoot).map((file) => `:(top,exclude,literal)${file}`)];
+    // solo el archivo exacto que su escritor puede atribuirse, nunca el directorio, y
+    // nunca uno que las rutas declaradas alcancen: ahí es un insumo real.
+    const attributable = attributableAuditFiles(repoRoot);
+    const declared = new Set(attributable.length === 0 ? [] : declaredFiles(repoRoot, pathGlobs));
+    const excluded = [EXCLUDE_JOURNAL, ...attributable.filter((file) => !declared.has(file)).map((file) => `:(top,exclude,literal)${file}`)];
     // Índice REAL: modos + blobs + stages + paths — un cambio staged-only con
     // worktree idéntico produce salida distinta aquí. Sin -z a propósito: esta
     // salida se hashea completa como texto opaco, nunca se separa en paths
