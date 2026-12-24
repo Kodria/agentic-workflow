@@ -206,6 +206,7 @@ export function registerSensorsCommand(program: Command): void {
         .action(async () => {
             const output = await runSensors({ fast: true, requestedBy: 'hook' });
             process.stdout.write(JSON.stringify(output) + '\n');
+            maybeAdviseTestBaselineRefresh(output.sensors, findManifestDir(process.cwd()) ?? process.cwd());
             process.exitCode = exitCodeForVerdict(output.overall);
         });
 

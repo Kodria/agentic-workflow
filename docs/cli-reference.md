@@ -1019,7 +1019,7 @@ Stdout is always a JSON verdict object (there is no `--json` flag on this comman
 
 | Flag | Description |
 |---|---|
-| `--fast` | Fast sensors only (tsc, lint) — what the per-edit hook runs. |
+| `--fast` | Fast sensors only (tsc, lint). Kept for older per-edit hooks: like `hook-fast`, it runs nothing while the cycle is frozen. |
 | `--slow` | Slow sensors only (semgrep, mutation). |
 | `--all` | All sensors regardless of speed. |
 | `--slice` | Every selected enabled applicable sensor whose effective `closureOnly` is not true, plus any `closureOnly` sensor that opts in with a usable structured `sliceCommand` (see below). Bare `closureOnly` without `sliceCommand` is still skipped with a synthetic `skipped` reason. Makes `isFullSelection` false — **no Change Record receipt**. Combined with `--fast` means the intersection (fast ∧ (not closureOnly ∨ has sliceCommand)). `--slice` cannot be combined with `--all` or `--slow` (the CLI refuses those invocations). |
@@ -1204,7 +1204,11 @@ Do **not** combine `--coverage` / coverage thresholds on the test sensor command
 
 ### `awm sensors install`
 
-Install the **`PostToolUse`** hook in `~/.claude/settings.json` so fast sensors run automatically after each file edit. This installs **only the per-edit *trigger*, not the sensors** — the checks and the completion gate are identical on every agent. **Claude Code only:** OpenCode has no hooks, so it has nothing to install here; it runs the same sensors at the completion gate (`awm sensors run`, via `verification-before-completion`). The difference is *cadence* (Claude gets an extra early loop), not *coverage*.
+Install the **`PostToolUse`** hook in `~/.claude/settings.json` so fast sensors run automatically after each file edit. This installs **only the per-edit *trigger*, not the sensors** — the checks and the completion gate are identical on every agent. **Claude Code only:** OpenCode has no hooks, so it has nothing to install here; it runs the same sensors at the completion gate (`awm sensors run`, via `verification-before-completion`). The difference is *cadence* (Claude gets an extra early loop), not *coverage*. The installed command is `awm sensors hook-fast`; an entry that still says `awm sensors run --fast` is updated in place by `awm sensors install` and `awm update`, leaving other hooks as they are.
+
+### `awm sensors hook-fast`
+
+What the `PostToolUse` hook runs: the fast sensors, unless the quality cycle of this checkout is frozen (QA is sealing, sealed or closed, the current branch's plan already carries `awm-qa-complete`, or the cycle's phase record cannot be trusted). Then nothing is launched and the output is `overall: "skipped"` with `reason: "quality-cycle-<state>"`, never a pass.
 
 ---
 
