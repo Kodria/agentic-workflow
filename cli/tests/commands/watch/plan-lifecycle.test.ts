@@ -4,10 +4,10 @@ import { spawnSync } from 'child_process';
 import { initWatch, rebindWatchPlan } from '../../../src/commands/watch/init';
 import { runnerTick } from '../../../src/commands/watch/runner';
 import type { Job } from '../../../src/core/journal/types';
-import { reopenCycle } from '../../../src/core/evidence/approval';
+import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { finishPhase } from '../../../src/core/evidence/post-qa';
-import { makeSealedRepo, runCli, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
+import { accreditReviews, makeNativeRepo, makeSealedRepo, runCli, SEALED_PLAN, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import { journalDir, requestsDir, statePath, supervisorLockPath } from '../../../src/core/journal/paths';
 import { validatePlanFile } from '../../../src/core/plan/validate';
@@ -347,5 +347,65 @@ describe('marker authority', () => {
         expect(finishPhase(repo.root, repo.runId, 'docs')).toMatchObject({ status: 'rejected', reasons: ['not-sealed'] });
         const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'docs'], repo.root);
         expect({ status: refused.status, output: JSON.parse(refused.stdout) }).toEqual({ status: 1, output: { status: 'rejected', reasons: ['not-sealed'] } });
+    });
+});
+
+// S9: a journal in progress keeps its authority over the seal; the native receipts do not replace its gate.
+describe('bound approval under a journal', () => {
+    let repo: NativeRepo;
+    let branch: string;
+    beforeEach(() => {
+        repo = makeNativeRepo();
+        fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+        repo.git('add', '-f', '.awm/sensors.json');
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'feat: candidate');
+        branch = repo.git('rev-parse', '--abbrev-ref', 'HEAD');
+        accreditReviews(repo.root, repo.runId);
+        initJournal(repo.root, branch);
+    });
+    afterEach(() => { repo.cleanup(); });
+
+    test('accredited reviews do not seal over a journal whose gate is not satisfied, nor over a corrupt one', () => {
+        const unmet = sealCycle(repo.root, repo.runId);
+        expect(unmet).toEqual({ status: 'rejected', reasons: ['journal-gate'] });
+
+        fs.writeFileSync(statePath(repo.root, branch), '{ broken');
+        expect(sealCycle(repo.root, repo.runId)).toEqual({ status: 'rejected', reasons: ['journal-corrupt'] });
+    });
+
+    test('a journal of an already completed cycle does not decide this one', () => {
+        const state = readJournal(repo.root, branch).state!;
+        state.cycle.status = 'COMPLETE';
+        writeJournal(repo.root, branch, state);
+
+        expect(sealCycle(repo.root, repo.runId)).toMatchObject({ status: 'sealed', approval: { journalRevision: null } });
+    });
+
+    test('a protocol declaration removed after the seal stops delivery; a new seal is a new generation', () => {
+        const state = readJournal(repo.root, branch).state!;
+        state.cycle.status = 'COMPLETE';
+        writeJournal(repo.root, branch, state);
+        const plan = 'docs/plans/protocol.md';
+        fs.mkdirSync(path.join(repo.root, 'docs', 'plans'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, plan), '# Plan\n\n<!-- AWM:PROTOCOL quality-evidence/v1 -->\n');
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'docs: plan');
+        accreditReviews(repo.root, repo.runId, 2);
+        const first = sealCycle(repo.root, repo.runId, { plan });
+        if (first.status !== 'sealed') throw new Error(first.reasons.join(', '));
+
+        fs.writeFileSync(path.join(repo.root, plan), '# Plan\n');
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: false, reasons: ['plan-changed'] });
+
+        reopenCycle(repo.root, repo.runId);
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'docs: protocol changed');
+        accreditReviews(repo.root, repo.runId, 3);
+        const second = sealCycle(repo.root, repo.runId);
+        if (second.status !== 'sealed') throw new Error(second.reasons.join(', '));
+        expect(second.approval.digest).not.toBe(first.approval.digest);
+        expect(second.approval.commit).not.toBe(first.approval.commit);
     });
 });

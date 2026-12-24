@@ -1,7 +1,9 @@
 import { admitPlan, sanitizeAdmissionReport } from '../../../src/core/admission';
 import { admitRegistryPlan } from '../../../src/core/admission/registry-contracts';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
-import { makeNativeRepo, makeSealedRepo, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { sealCycle } from '../../../src/core/evidence/approval';
+import { policyAt, writableBy } from '../../../src/core/evidence/write-policy';
+import { accreditReviews, makeNativeRepo, makeSealedRepo, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { closeRun } from '../../../src/core/audit/binding';
 import fs from 'fs';
 import path from 'path';
@@ -608,5 +610,44 @@ describe('bound approval: declared-limited admission', () => {
             fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
             expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked' } });
         });
+    });
+});
+
+// S9 (PEN-02): the path policy is local and strict; capture time is recorded, with no threshold.
+describe('offline policy at the seal', () => {
+    let repo: NativeRepo;
+    const put = (file: string, content: string) => {
+        fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, file), content);
+    };
+    const commit = () => { repo.git('add', '-A'); repo.git('commit', '-q', '--allow-empty', '-m', 'candidate'); };
+    beforeEach(() => {
+        repo = makeNativeRepo();
+        put('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+        repo.git('add', '-f', '.awm/sensors.json');
+        commit();
+    });
+    afterEach(() => { repo.cleanup(); });
+
+    it.each([
+        ['partial', JSON.stringify({ schema: 'awm-workflow/v1', docs: [] })],
+        ['unapproved', JSON.stringify({ schema: 'awm-workflow/v1', docs: ['docs/a.md'], retro: [], technical: [], flows: [] })],
+        ['unreadable', '{'],
+    ])('a %s policy file grants nothing and denies the seal', (_name, content) => {
+        put('docs/awm/workflow.json', content);
+        commit();
+        accreditReviews(repo.root, repo.runId);
+
+        expect(sealCycle(repo.root, repo.runId)).toEqual({ status: 'rejected', reasons: ['policy-invalid'] });
+        expect(writableBy(policyAt(repo.root, 'HEAD'), 'docs')).toEqual([]);
+    });
+
+    it('seals with no policy and no remote, and records how long capture took', () => {
+        accreditReviews(repo.root, repo.runId);
+
+        const outcome = sealCycle(repo.root, repo.runId);
+
+        expect(outcome).toMatchObject({ status: 'sealed', approval: { policyDigest: null } });
+        if (outcome.status === 'sealed') expect(Number.isSafeInteger(outcome.approval.captureMs)).toBe(true);
     });
 });

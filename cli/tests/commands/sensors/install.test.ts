@@ -4,6 +4,8 @@ import os from 'os';
 import { spawnSync } from 'child_process';
 import { makeRepo, type TestRepo } from '../../core/changes/helpers';
 import { symlinkTest } from '../../helpers/platform';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { accreditReviews, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('sensor hook install/uninstall', () => {
     let tmpDir: string;
@@ -228,5 +230,52 @@ describe('the installed PostToolUse command around the QA seal', () => {
         phase('closed');
 
         expect(invoke('awm sensors run').spawns).toBe(1);
+    });
+});
+
+// S9 (VAL-13): the whole certified path. After the real seal nothing AWM offers launches a sensor again.
+describe('after a certified seal', () => {
+    let repo: NativeRepo;
+    let counter: string;
+    beforeEach(() => {
+        repo = makeNativeRepo();
+        counter = path.join(repo.home, 'sensor-spawns');
+        fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({
+            schemaVersion: 3, mode: 'project-sensors', sensors: {
+                unit: {
+                    source: 'project', enabled: true, fast: true, formatter: 'exit-code',
+                    command: { executable: 'node', resolution: 'path', args: ['-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'x')`] },
+                },
+            },
+        }));
+        repo.git('add', '-f', '.awm/sensors.json');
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'feat: candidate');
+    });
+    afterEach(() => { repo.cleanup(); });
+    const spawned = () => (fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').length : 0);
+
+    it('delivers while the consumed receipt stands, with zero sensor processes', () => {
+        expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
+        accreditReviews(repo.root, repo.runId);
+        expect(runCli(['cycle', 'seal', '--run', repo.runId], repo.root).status).toBe(0);
+        const before = spawned();
+
+        const postQaSpawns: string[] = [];
+        for (const args of [['sensors', 'hook-fast'], ['sensors', 'run'], ['sensors', 'run', '--all'], ['cycle', 'seal', '--run', repo.runId]]) {
+            const at = spawned();
+            runCli(args, repo.root);
+            if (spawned() !== at) postQaSpawns.push(args.join(' '));
+        }
+
+        expect(before).toBe(1);
+        expect(postQaSpawns).toEqual([]);
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ level: 'certified', canDeliver: true });
+
+        fs.rmSync(path.join(repo.root, '.awm', 'sensors'), { recursive: true, force: true });
+        const lost = verifyDelivery(repo.root, repo.runId);
+        expect(lost).toMatchObject({ canDeliver: false, reasons: ['sensors-receipt-changed'], launchSensors: false });
+        expect(spawned()).toBe(1);
     });
 });
