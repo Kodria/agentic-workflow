@@ -2,7 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { execFileSync } from 'child_process';
-import { bindRun, observeEvent, openRun, readRun } from '../../../src/core/audit/binding';
+import { bindRun, observeEvent, openRun } from '../../../src/core/audit/binding';
+import { readRun } from '../../../src/core/audit/read';
 import { auditLines, check, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 
 test('.awm (and therefore .awm/ledger) is gitignored — raw ledger never committed', () => {

@@ -3,7 +3,9 @@ import os from 'os';
 import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
 import { emptyGitConfig, makeHiddenSubmodule } from './helpers';
-import { appendRunEvents, appendSessionEvents, bindRun, bindSession, openRun, readRun, resolveSession, resumeRun, observeEvent } from '../../../src/core/audit/binding';
+import { appendRunEvents, bindRun, openRun, resumeRun, observeEvent } from '../../../src/core/audit/binding';
+import { readRun } from '../../../src/core/audit/read';
+import { appendSessionEvents, bindSession, resolveSession } from '../../../src/core/audit/sessions';
 import { auditFile, auditLines, check, commonCycleDir, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } from '../../../src/core/changes/worktree';
 

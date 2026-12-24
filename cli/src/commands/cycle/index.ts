@@ -8,7 +8,8 @@ import { cliVersion } from '../../core/cli-version';
 import { collectFlowIndex } from '../../core/orchestrators';
 import { openFlowSelection } from '../../core/process/flow-selection';
 import { isFlowId, type FlowIndex } from '../../core/process/flow-index';
-import { bindRun, bindSession, observeEvent, openRun, resumeRun, type RunHandle } from '../../core/audit/binding';
+import { bindRun, observeEvent, openRun, resumeRun, type RunHandle } from '../../core/audit/binding';
+import { bindSession } from '../../core/audit/sessions';
 import { AuditError, MAX_EVENT_BYTES, isRunId, sha256 } from '../../core/audit/schema';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 

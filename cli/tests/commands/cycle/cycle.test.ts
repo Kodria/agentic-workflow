@@ -3,7 +3,7 @@ import { Readable } from 'stream';
 import { Command } from 'commander';
 import { registerCycleCommand } from '../../../src/commands/cycle';
 import { program as realProgram } from '../../../src/index';
-import { resolveSession } from '../../../src/core/audit/binding';
+import { resolveSession } from '../../../src/core/audit/sessions';
 import { auditFile, auditLines, check, makeAuditRepo, type AuditRepo } from '../../helpers/audit-fixture';
 
 let repo: AuditRepo;

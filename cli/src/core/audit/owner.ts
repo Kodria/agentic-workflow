@@ -1,0 +1,88 @@
+// cli/src/core/audit/owner.ts
+//
+// Registro de custodia: `<git-common-dir>/awm/cycles/<runId>/owner.json`. Forma,
+// lectura estricta y publicación atómica; no decide quién puede escribir.
+import path from 'path';
+import { parseCursor, type AuditCursor } from './cursor';
+import { AuditError, CYCLE_PROTOCOL } from './schema';
+import { readBounded, replaceFile, sameIdentity, type FileIdentity } from './store';
+
+export const OWNER_SCHEMA = 'awm-cycle-owner/v1';
+const MAX_OWNER_BYTES = 4 * 1024 * 1024;
+export const MAX_SESSIONS = 64;
+
+export type RunState = 'pending' | 'moving' | 'bound' | 'closed';
+export interface Place extends FileIdentity { path: string; }
+export interface Owner {
+    schema: typeof OWNER_SCHEMA;
+    protocol: typeof CYCLE_PROTOCOL;
+    runId: string;
+    repository: FileIdentity;
+    emitter: Place;
+    base: string;
+    /** Rama del emisor al abrir; tras el traspaso, la del destino. `null` si HEAD está separado. */
+    branch: string | null;
+    generation: number;
+    state: RunState;
+    /** Raíz con custodia: el emisor mientras está `pending`. */
+    root: Place;
+    transfer: { target: Place; branch: string | null; line: string; prefix: string } | null;
+    sessions: string[];
+    cursor: AuditCursor;
+}
+export interface Checkout { root: Place; commonDir: string; repository: FileIdentity; }
+export interface RunHandle { runId: string; generation: number; state: RunState; root: string; }
+export type SessionResolution =
+    | { ok: true; runId: string; generation: number; root: string; auditPath: string }
+    | { ok: false; reason: 'no-binding' | 'invalid-index' | 'not-bound' | 'stale-generation' | 'destination-unavailable' };
+
+export const isPlain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const samePlace = (left: FileIdentity, right: FileIdentity): boolean => sameIdentity(left, right);
+export const handle = (owner: Owner): RunHandle => ({ runId: owner.runId, generation: owner.generation, state: owner.state, root: owner.root.path });
+
+function parsePlace(raw: unknown): Place | undefined {
+    if (!isPlain(raw) || typeof raw.path !== 'string' || !path.isAbsolute(raw.path) || typeof raw.dev !== 'string' || typeof raw.ino !== 'string') return undefined;
+    return { path: raw.path, dev: raw.dev, ino: raw.ino };
+}
+
+const isBranch = (value: unknown): value is string | null => value === null || (typeof value === 'string' && value.length > 0 && value.length <= 4096);
+
+function parseOwner(raw: unknown, runId: string): Owner | undefined {
+    if (!isPlain(raw) || raw.schema !== OWNER_SCHEMA || raw.protocol !== CYCLE_PROTOCOL || raw.runId !== runId) return undefined;
+    const { repository, base, branch, generation, state, transfer, sessions } = raw;
+    const emitter = parsePlace(raw.emitter);
+    const root = parsePlace(raw.root);
+    const cursor = parseCursor(raw.cursor);
+    if (!emitter || !root || !cursor || !isPlain(repository) || typeof repository.dev !== 'string' || typeof repository.ino !== 'string'
+        || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/.test(base) || !isBranch(branch) || !Number.isSafeInteger(generation) || (generation as number) < 1
+        || !['pending', 'moving', 'bound', 'closed'].includes(state as string)
+        || !Array.isArray(sessions) || sessions.length > MAX_SESSIONS || !sessions.every((key) => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key))) return undefined;
+    let parsedTransfer: Owner['transfer'] = null;
+    if (state === 'moving') {
+        const target = isPlain(transfer) ? parsePlace(transfer.target) : undefined;
+        if (!isPlain(transfer) || !target || !isBranch(transfer.branch) || typeof transfer.line !== 'string' || typeof transfer.prefix !== 'string') return undefined;
+        parsedTransfer = { target, branch: transfer.branch, line: transfer.line, prefix: transfer.prefix };
+    }
+    return {
+        schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
+        generation: generation as number, state: state as RunState, root, transfer: parsedTransfer, sessions: sessions as string[], cursor,
+    };
+}
+
+export function readJson(file: string, maxBytes: number): unknown {
+    const content = readBounded(file, maxBytes);
+    if (content === null) return null;
+    try { return JSON.parse(content.toString('utf8')) as unknown; } catch { return undefined; }
+}
+
+export function readOwner(directory: string, runId: string): Owner | null {
+    const raw = readJson(path.join(directory, 'owner.json'), MAX_OWNER_BYTES);
+    if (raw === null) return null;
+    const owner = parseOwner(raw, runId);
+    if (!owner) throw new AuditError('invalid-state', 'cycle record is invalid; it is preserved untouched');
+    return owner;
+}
+
+export function saveOwner(directory: string, owner: Owner): void {
+    replaceFile(path.join(directory, 'owner.json'), `${JSON.stringify(owner)}\n`);
+}
