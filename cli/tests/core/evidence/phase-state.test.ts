@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { bindRun, openRun } from '../../../src/core/audit/binding';
+import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
 import { readPhaseState } from '../../../src/core/evidence/phase-state';
 import { makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { bad, posixOnly } from '../changes/helpers';
@@ -61,7 +61,25 @@ describe('cycle freeze reader (design 6.2)', () => {
         expect(phase()).toEqual({ frozen: true, state: 'recovery' });
     });
 
-    describe('a plan marked complete with no state record', () => {
+    const mark = (file: string, ...lines: string[]) => {
+        fs.mkdirSync(path.join(repo.root, 'docs', 'plans'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, file), plan(...lines));
+    };
+    const commitAll = (message: string) => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
+    /** An explicit execution of this checkout, naming `planRef` when given (the plan has to exist by then). */
+    const execute = (planRef?: string): string => {
+        const { runId } = openRun(repo.root, openOptions());
+        bindRun(repo.root, runId, '.');
+        if (planRef !== undefined) {
+            if (!fs.existsSync(path.join(repo.root, planRef))) mark(planRef, 'work');
+            appendRunEvents(repo.root, runId, 'cli', [{ type: 'plan.bound', producer: 'cli', operationId: 'plan', data: { planRef } }]);
+        }
+        return runId;
+    };
+    const RECOVERY = { frozen: true, state: 'recovery' };
+    const NEW = 'docs/plans/new-plan.md';
+
+    describe('a plan marked complete with no state record and no run', () => {
         beforeEach(() => {
             repo.commit({ 'docs/plans/old-plan.md': plan('work', QA) }, 'docs: an earlier cycle');
             repo.git('checkout', '-q', '-b', 'feat/next');
@@ -69,27 +87,112 @@ describe('cycle freeze reader (design 6.2)', () => {
 
         it('completed on an earlier cycle does not silence this one, even when its text is edited', () => {
             expect(phase()).toEqual({ frozen: false });
-            fs.writeFileSync(path.join(repo.root, 'docs/plans/old-plan.md'), plan('work, reworded', QA));
+            mark('docs/plans/old-plan.md', 'work, reworded', QA);
             expect(phase()).toEqual({ frozen: false });
         });
 
-        it.each([
-            ['uncommitted', () => fs.writeFileSync(path.join(repo.root, 'docs/plans/new-plan.md'), plan(QA))],
-            ['committed on this branch', () => { repo.commit({ 'docs/plans/new-plan.md': plan(QA) }, 'docs: qa'); }],
-        ])('completed by this cycle (%s) is legacy-complete', (_name, complete) => {
-            complete();
+        it('committed on this branch is legacy-complete', () => {
+            mark(NEW, QA);
+            commitAll('docs: qa');
             expect(phase()).toEqual({ frozen: true, state: 'legacy-complete' });
         });
 
+        it('present in no commit has no proven provenance', () => {
+            mark(NEW, QA);
+            expect(phase()).toEqual(RECOVERY);
+        });
+
         it('that declares the new protocol has lost its seal', () => {
-            repo.commit({ 'docs/plans/new-plan.md': plan(PROTOCOL, QA) }, 'docs: qa');
-            expect(phase()).toEqual({ frozen: true, state: 'recovery' });
+            mark(NEW, PROTOCOL, QA);
+            commitAll('docs: qa');
+            expect(phase()).toEqual(RECOVERY);
         });
 
         it('only quoting the marker inside a fence is not complete', () => {
-            fs.writeFileSync(path.join(repo.root, 'docs/plans/new-plan.md'), plan('```markdown', QA, '```'));
+            mark(NEW, '```markdown', QA, '```');
             expect(phase()).toEqual({ frozen: false });
         });
+    });
+
+    describe('under an open run', () => {
+        beforeEach(() => { repo.git('checkout', '-q', '-b', 'feat/next'); });
+
+        it.each([['naming the plan', NEW], ['naming no plan', undefined]])('%s, a marker of this cycle with no seal is recovery, committed or not', (_name, planRef) => {
+            execute(planRef);
+            expect(phase()).toEqual({ frozen: false });
+            mark(NEW, QA);
+            expect(phase()).toEqual(RECOVERY);
+            commitAll('docs: qa');
+            expect(phase()).toEqual(RECOVERY);
+        });
+
+        it.each([['naming another plan', 'docs/plans/next-plan.md'], ['naming no plan', undefined]])('a later execution %s does not inherit the silence', (_name, planRef) => {
+            const earlier = execute(NEW);
+            mark(NEW, QA);
+            commitAll('docs: qa');
+            expect(phase()).toEqual(RECOVERY);
+
+            closeRun(repo.root, earlier);
+            execute(planRef);
+            expect(phase()).toEqual({ frozen: false });
+        });
+
+        it('a later execution of a plan whose earlier cycle closed starts unfrozen', () => {
+            const earlier = execute(NEW);
+            mark(NEW, PROTOCOL, QA);
+            commitAll('docs: qa');
+            state('closed', earlier);
+            closeRun(repo.root, earlier);
+            expect(phase()).toEqual({ frozen: true, state: 'closed' });
+
+            execute(NEW);
+            expect(phase()).toEqual({ frozen: false });
+        });
+
+        it('a run opened but never bound does not lift what the bound one freezes', () => {
+            execute(NEW);
+            mark(NEW, QA);
+            commitAll('docs: qa');
+            openRun(repo.root, openOptions());
+            expect(phase()).toEqual(RECOVERY);
+        });
+
+        it('an audit file that is not in the checkout does not decide the state by itself', () => {
+            const runId = execute(NEW);
+            fs.rmSync(path.join(repo.root, 'docs', 'awm', 'audit', `${runId}.jsonl`));
+            expect(phase()).toEqual({ frozen: false });
+            mark(NEW, QA);
+            expect(phase()).toEqual(RECOVERY);
+        });
+
+        it('an unrelated closed cycle does not stand for the seal of this plan', () => {
+            state('closed');
+            execute(NEW);
+            mark(NEW, PROTOCOL, QA);
+            commitAll('docs: qa');
+            expect(phase()).toEqual(RECOVERY);
+        });
+    });
+
+    it('an unrelated closed cycle does not hide a lost seal when no run is open', () => {
+        repo.git('checkout', '-q', '-b', 'feat/next');
+        state('closed');
+        mark(NEW, PROTOCOL, QA);
+        commitAll('docs: qa');
+        expect(phase()).toEqual(RECOVERY);
+    });
+
+    it('stays frozen on the base branch after the marker is committed while a run names the plan', () => {
+        execute(NEW);
+        mark(NEW, QA);
+        commitAll('docs: qa');
+        expect(phase()).toEqual(RECOVERY);
+    });
+
+    it('a marker committed straight to the base branch, with no run or state, is the documented limit', () => {
+        mark(NEW, QA);
+        commitAll('docs: qa');
+        expect(phase()).toEqual({ frozen: false });
     });
 
     it('works outside a repository and rejects a non-directory argument', () => {
