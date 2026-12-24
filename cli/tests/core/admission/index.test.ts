@@ -1,7 +1,8 @@
 import { admitPlan, sanitizeAdmissionReport } from '../../../src/core/admission';
 import { admitRegistryPlan } from '../../../src/core/admission/registry-contracts';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
-import { makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { makeNativeRepo, makeSealedRepo, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { closeRun } from '../../../src/core/audit/binding';
 import fs from 'fs';
 import path from 'path';
 import { makeRequestRepo } from '../../helpers/request-fixture';
@@ -526,5 +527,86 @@ describe('frozen delta: delivery after the QA seal', () => {
         repo.put('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'native-gate', reason: 'something else' }));
 
         expect(delivery()).toMatchObject({ canDeliver: false, reasons: expect.arrayContaining(['sensors-policy-changed']) });
+    });
+});
+
+// S9 (QA-06): a declared sensor limitation admits protocol v1 work and is never reported as a pass.
+describe('bound approval: declared-limited admission', () => {
+    const plan: PlanValidationReport = {
+        state: 'valid', schema: 'compact-slices/v1', planDigest: 'a'.repeat(64),
+        manifest: { schema: 'compact-slices/v1', planId: 'limited', requirements: [], sources: [], commands: [], closureCommands: [], slices: [] },
+    };
+    const declared = (mode: string) => ({ overall: 'not_certified', sensors: [], mode, reason: `${mode}-declared`, projectRoot: '/r', manifestPath: '/r/.awm/sensors.json' } as any);
+
+    it.each(['opt-out', 'native-gate'])('admits a verified %s declaration as not certified', async (mode) => {
+        const base = { plan, provider: 'codex', cwd: process.cwd(), enabledAgents: ['codex'] as const, verifySensors: true, sensors: declared(mode) };
+
+        const report = await admitPlan({ ...base, sensorClosurePolicy: 'declared-limited' });
+
+        expect(report).toMatchObject({ state: 'admitted', sensors: 'not-certified', sensorEvidence: 'declared-limited' });
+        expect(sanitizeAdmissionReport(report).sensorEvidence).toBe('declared-limited');
+        expect((await admitPlan(base)).state).toBe('blocked');
+    });
+
+    it('never applies the limitation to an invalid, missing or failing configuration', async () => {
+        for (const sensors of [declared('missing'), declared('invalid'), { ...declared('opt-out'), overall: 'fail' }]) {
+            const report = await admitPlan({ plan, provider: 'codex', cwd: process.cwd(), enabledAgents: ['codex'], verifySensors: true, sensors, sensorClosurePolicy: 'declared-limited' });
+            expect(report.state).toBe('blocked');
+            expect(report.sensorEvidence).toBeUndefined();
+        }
+    });
+
+    describe('through the registry admission authority', () => {
+        let repo: NativeRepo;
+        const manifest = { schemaVersion: 3, mode: 'native-gate', reason: 'compiler is the gate' };
+        const put = (file: string, content: string) => {
+            fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, file), content);
+        };
+        const admit = (planPath?: string) => admitRegistryPlan(
+            { plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true, ...(planPath ? { planPath } : {}) },
+            { listRegistries: () => [] },
+        );
+        afterEach(() => { repo.cleanup(); });
+
+        it('requires a protocol run or plan and the versioned manifest', async () => {
+            repo = makeNativeRepo();
+            put('.awm/sensors.json', JSON.stringify(manifest));
+            expect((await admit()).state).toBe('blocked');   // declared, but not versioned
+            repo.git('add', '-f', '.awm/sensors.json');
+            repo.git('commit', '-q', '-m', 'chore: declare');
+            expect(await admit()).toMatchObject({ state: 'admitted', sensors: 'not-certified', sensorEvidence: 'declared-limited' });
+
+            closeRun(repo.root, repo.runId);
+            put('docs/plans/new.md', '# New\n');
+            expect((await admit('docs/plans/new.md')).state).toBe('blocked');   // no run, no protocol
+            put('docs/plans/new.md', '# New\n\n<!-- AWM:PROTOCOL quality-evidence/v1 -->\n');
+            expect(await admit('docs/plans/new.md')).toMatchObject({ state: 'admitted', sensorEvidence: 'declared-limited' });
+        });
+    });
+
+    describe('after the seal', () => {
+        let repo: SealedRepo;
+        beforeEach(() => { repo = makeSealedRepo(); });
+        afterEach(() => { repo.cleanup(); });
+        const admit = async () => {
+            const runSensors = jest.fn();
+            const report = await admitRegistryPlan(
+                { plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true },
+                { listRegistries: () => [], runSensors },
+            );
+            return { report, spawned: runSensors.mock.calls.length };
+        };
+
+        it('admits from the verified seal without launching sensors', async () => {
+            expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'admitted', sensors: 'not-certified', sensorEvidence: 'declared-limited' } });
+        });
+
+        it('blocks a lost seal or a technical delta, still without launching sensors', async () => {
+            repo.put('src/app.ts', 'export const app = 2;\n');
+            expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked', diagnostics: [{ code: 'ADMISSION_SENSORS_BLOCKED' }] } });
+            fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
+            expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked' } });
+        });
     });
 });

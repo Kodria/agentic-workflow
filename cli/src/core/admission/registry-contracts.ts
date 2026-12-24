@@ -19,6 +19,14 @@ import { readJournal } from '../journal/store';
 import { bindingPlanPath } from '../journal/paths';
 import { activeGeneration } from '../../commands/watch/generations';
 import { refIsAlive } from '../journal/process';
+import { boundRunsAt } from '../audit/read';
+import { headSha, repoRoot } from '../changes/git';
+import { isRegularFileInside } from '../changes/fs-safe';
+import { declaredLimit } from '../evidence/approval';
+import { readApproval } from '../evidence/approval-record';
+import { verifyDelivery } from '../evidence/delivery';
+import { readPhaseState } from '../evidence/phase-state';
+import { markersIn } from '../evidence/plan-markers';
 
 const FRAMEWORK_CONTRACTS = ['using-awm', 'writing-plans', 'development-process', 'subagent-driven-development', 'executing-plans', 'post-implementation-qa', 'post-implementation-docs', 'harness-retro', 'finishing-a-development-branch'] as const;
 const MAX_CONTRACT_BYTES = 1024 * 1024;
@@ -208,6 +216,54 @@ function registryOptOutPolicy(sensors: RunOutput | undefined): AdmissionInput['s
     catch { return undefined; }
 }
 
+/** Protocol v1: a run bound to this checkout, or a plan that declares it. */
+function underProtocol(root: string, planPath: string | undefined): boolean {
+    if (boundRunsAt(root).length > 0) return true;
+    if (planPath === undefined || !isRegularFileInside(root, planPath)) return false;
+    return markersIn(fs.readFileSync(path.join(root, planPath), 'utf8')).protocol;
+}
+
+/** Only a versioned declaration of protocol v1 limits the sensor gate; mode, reason and digest are all verified. */
+function declaredLimitPolicy(input: AdmissionInput, sensors: RunOutput | undefined): AdmissionInput['sensorClosurePolicy'] {
+    if (sensors?.mode !== 'opt-out' && sensors?.mode !== 'native-gate') return undefined;
+    try {
+        const found = repoRoot(input.cwd);
+        const commit = found === null ? null : headSha(found);
+        if (found === null || commit === null || !sensors.projectRoot) return undefined;
+        const root = fs.realpathSync.native(found);
+        if (fs.realpathSync.native(sensors.projectRoot) !== root || !underProtocol(root, input.planPath)) return undefined;
+        const limit = declaredLimit(root, commit);
+        return limit !== null && limit !== 'unversioned' && limit.mode === sensors.mode ? 'declared-limited' : undefined;
+    } catch { return undefined; }
+}
+
+/**
+ * After the seal admission launches nothing (design 6.2): the verdict is the verified seal and what
+ * changed since it. `null` when no seal governs this checkout.
+ */
+function sealedSensors(input: AdmissionInput): { sensors: RunOutput; limited: boolean } | null {
+    const phase = fs.existsSync(input.cwd) ? readPhaseState(input.cwd) : { frozen: false as const };
+    if (!phase.frozen || phase.state === 'legacy-complete') return null;
+    const found = repoRoot(input.cwd);
+    const root = found === null ? input.cwd : fs.realpathSync.native(found);
+    const runId = boundRunsAt(root).map(run => run.runId).find(id => {
+        try { return readApproval(root, id) !== null; } catch { return true; }
+    });
+    // A closed cycle governs only its own plan: any other admission is new work.
+    if (phase.state === 'closed' && (runId === undefined || readApproval(root, runId)?.plan?.ref !== input.planPath)) return null;
+    const projectRoot = root;
+    const manifestPath = path.join(root, '.awm', 'sensors.json');
+    const delivery = runId === undefined ? null : verifyDelivery(root, runId);
+    if (delivery?.canDeliver !== true) {
+        const why = delivery === null ? phase.state : delivery.reasons.join(', ');
+        return { sensors: { sensors: [], overall: 'not_certified', reason: `quality-cycle-${why}`, remedy: 'return to execution with `awm cycle reopen --run <id>`', projectRoot, manifestPath }, limited: false };
+    }
+    const sealed = readApproval(root, runId!)!.sensors;
+    return sealed.level === 'certified'
+        ? { sensors: { sensors: [], overall: 'pass', reason: 'sealed-admission', projectRoot, manifestPath }, limited: false }
+        : { sensors: { sensors: [], overall: 'not_certified', mode: sealed.mode, reason: 'sealed-admission', projectRoot, manifestPath }, limited: true };
+}
+
 /** One admission authority for the public command AND actual watch dispatch.
  * No empirical execution occurs before provenance/currentness/CLI-floor gates. */
 export async function admitRegistryPlan(input: AdmissionInput, dependencies: RegistryAdmissionDependencies = {}): Promise<AdmissionReport> {
@@ -257,15 +313,17 @@ export async function admitRegistryPlan(input: AdmissionInput, dependencies: Reg
         const compatibilityGate = await compose({ currentness, compatibilityDiagnostics, verifySensors: true, sensors: undefined });
         if (compatibilityGate.currentness !== 'current') return compatibilityGate;
     }
-    generationBound = input.sensors === undefined && hasOwnedGenerationAdmission(input);
-    const sensors = input.verifySensors ? input.sensors ?? (generationBound
+    const sealed = input.verifySensors && input.sensors === undefined ? sealedSensors(input) : null;
+    generationBound = sealed === null && input.sensors === undefined && hasOwnedGenerationAdmission(input);
+    const sensors = input.verifySensors ? input.sensors ?? sealed?.sensors ?? (generationBound
         ? { sensors: [], overall: 'pass' as const, reason: 'generation-bound-admission' }
         : await (dependencies.runSensors ?? runSensors)({ cwd: input.cwd, all: true, readOnly: true, requestedBy: 'admission' })) : undefined;
     // Approving on the launched generation's evidence runs nothing; the run's record says so (CAC-05).
     if (input.verifySensors && generationBound) {
         checksRequested(input.cwd, 'admission', [{ name: 'sensor-gate', result: 'skipped', reason: 'deferred', detail: 'generation-bound', process: false }]);
     }
-    sensorClosurePolicy = registryOptOutPolicy(sensors);
+    if (sealed !== null) checksRequested(input.cwd, 'admission', [{ name: 'sensor-gate', result: 'skipped', reason: 'deferred', detail: 'frozen', process: false }]);
+    sensorClosurePolicy = registryOptOutPolicy(sensors) ?? (sealed === null ? declaredLimitPolicy(input, sensors) : sealed.limited ? 'declared-limited' : undefined);
     if (input.requireCurrent && input.verifySensors) {
         if (!refresh()) return compose({ currentness, sensors });
         const currentnessGate = await compose({ currentness, verifySensors: true, sensors: undefined });

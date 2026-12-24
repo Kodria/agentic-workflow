@@ -281,6 +281,9 @@ export function recoveryWhitelistBlocker(state: JournalState): string | undefine
     return undefined;
 }
 
+/** Authority to dispatch, which is not certification: a verified declared limitation also operates. */
+const operable = (admission: AdmissionReport): boolean => admission.sensors === 'pass' || admission.sensorEvidence === 'declared-limited';
+
 export class Supervisor {
     private backoff = new Backoff();
     private relaunchNotBefore = 0;
@@ -421,7 +424,7 @@ export class Supervisor {
                 return 'custody';
             }
             if (admission.state !== 'admitted' || admission.executionMode !== 'desatendido'
-                || admission.currentness !== 'current' || admission.sensors !== 'pass' || admission.journal !== 'current') {
+                || admission.currentness !== 'current' || !operable(admission) || admission.journal !== 'current') {
                 const kind = transientAdmission(admission);
                 if (kind) {
                     const plan = validatePlanFile(binding.path, this.repoRoot);
@@ -821,7 +824,7 @@ export class Supervisor {
             return 'custody';
         }
         if (replacementAdmission.state !== 'admitted' || replacementAdmission.executionMode !== 'desatendido'
-            || replacementAdmission.currentness !== 'current' || replacementAdmission.sensors !== 'pass'
+            || replacementAdmission.currentness !== 'current' || !operable(replacementAdmission)
             || replacementAdmission.journal !== 'current' || replacementAdmission.sensorEvidence === 'generation-bound') {
             enterCustody(this.repoRoot, this.branch, `admisión de reemplazo bloqueada antes de dispatch: ${replacementAdmission.diagnostics.map(d => `${d.code}: ${d.message}`).join('; ')}`);
             return 'custody';

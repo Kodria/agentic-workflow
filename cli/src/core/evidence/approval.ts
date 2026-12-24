@@ -131,20 +131,30 @@ function journalAuthority(root: string): { revision: number | null; planRef: str
     };
 }
 
+export type DeclaredLimit = { mode: 'native-gate' | 'opt-out'; reason: string; manifestDigest: string };
+
+/**
+ * La limitación que declara el manifiesto versionado en `commit` (diseño §6.1): modo, motivo y huella.
+ * `null` si el manifiesto no declara ninguna; `unversioned` si la declara solo el árbol de trabajo.
+ */
+export function declaredLimit(root: string, commit: string): DeclaredLimit | 'unversioned' | null {
+    const project = resolveSensorProject(root);
+    if (project.state !== 'configured' || fs.realpathSync.native(project.projectRoot) !== root) return null;
+    const manifest = project.manifest;
+    if (manifest.kind !== 'v3' || (manifest.pack.mode !== 'native-gate' && manifest.pack.mode !== 'opt-out')) return null;
+    const versioned = contentAt(root, commit, '.awm/sensors.json');
+    if (versioned === null || versioned !== toLf(fs.readFileSync(project.manifestPath)).toString('utf8')) return 'unversioned';
+    return { mode: manifest.pack.mode, reason: manifest.pack.reason, manifestDigest: `sha256:${sha256(versioned)}` };
+}
+
 /** El origen del modo es el manifiesto versionado del candidato; la certificación, el recibo completo de ese commit. */
 function sensorsFor(root: string, runId: string, commit: string): { sensors: SealedSensors | null; reasons: string[] } {
     const refused = (reason: string) => ({ sensors: null, reasons: [reason] });
     const project = resolveSensorProject(root);
     if (project.state !== 'configured' || fs.realpathSync.native(project.projectRoot) !== root) return refused('sensors-mode-invalid');
-    const manifest = project.manifest;
-    if (manifest.kind === 'v3' && (manifest.pack.mode === 'native-gate' || manifest.pack.mode === 'opt-out')) {
-        const versioned = contentAt(root, commit, '.awm/sensors.json');
-        if (versioned === null || versioned !== toLf(fs.readFileSync(project.manifestPath)).toString('utf8')) return refused('sensors-manifest-unversioned');
-        return {
-            sensors: { level: 'limited', overall: 'not_certified', receiptDigest: null, mode: manifest.pack.mode, reason: manifest.pack.reason, manifestDigest: `sha256:${sha256(versioned)}` },
-            reasons: [],
-        };
-    }
+    const limit = declaredLimit(root, commit);
+    if (limit === 'unversioned') return refused('sensors-manifest-unversioned');
+    if (limit !== null) return { sensors: { level: 'limited', overall: 'not_certified', receiptDigest: null, ...limit }, reasons: [] };
     const read = readReceipt(root, commit);
     if (!read.ok) return refused(read.code === 'receipt-missing' ? 'sensors-receipt-missing' : 'sensors-receipt-invalid');
     if (read.receipt.overall !== 'pass') return refused('sensors-receipt-failed');
