@@ -116,11 +116,11 @@ function approvedFrom(root: string, text: string): PolicyReading {
 
 /** La política versionada en `revision`: la única que autoriza escrituras. */
 export function policyAt(root: string, revision: string): PolicyReading {
-    const listed = runGit(root, ['ls-tree', '--full-tree', '-z', revision, '--', POLICY_PATH]);
+    const listed = runGit(root, ['--no-replace-objects', 'ls-tree', '--full-tree', '-z', revision, '--', POLICY_PATH]);
     if (listed === null) return { state: 'invalid', reason: 'unreadable' };
     if (listed === '') return { state: 'absent' };
     const [mode, type, object] = listed.split(/[\t ]+/);
-    const content = mode === '100644' && type === 'blob' ? runGitBytes(root, ['cat-file', 'blob', object]) : null;
+    const content = mode === '100644' && type === 'blob' ? runGitBytes(root, ['--no-replace-objects', 'cat-file', 'blob', object]) : null;
     if (content === null || content.length > MAX_POLICY_BYTES) return { state: 'invalid', reason: 'unreadable' };
     return approvedFrom(root, content.toString('utf8'));
 }

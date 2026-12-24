@@ -123,7 +123,7 @@ export interface SealedRepo extends NativeRepo {
  * A repository sealed through the real path: a bound plan, a declared sensor opt-out, one source file,
  * a user guide and, unless `policy` is false, an approved write policy that names that guide.
  */
-export function makeSealedRepo(options: { policy?: boolean } = {}): SealedRepo {
+export function makeSealedRepo(options: { policy?: boolean; files?: Record<string, string>; beforeSeal?: (repo: SealedRepo) => void } = {}): SealedRepo {
     const repo = makeNativeRepo();
     const write = (file: string, content: string): void => {
         fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
@@ -134,6 +134,7 @@ export function makeSealedRepo(options: { policy?: boolean } = {}): SealedRepo {
     write('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
     write('src/app.ts', 'export const app = 1;\n');
     write('docs/guide.md', '# Guide\n');
+    for (const [file, content] of Object.entries(options.files ?? {})) write(file, content);
     repo.git('add', '-f', '.awm/sensors.json');
     commit('feat: candidate');
     if (options.policy !== false) {
@@ -144,8 +145,10 @@ export function makeSealedRepo(options: { policy?: boolean } = {}): SealedRepo {
         acceptPolicy(repo.root, raw, proposePolicy(repo.root, raw).digest);
         if (repo.git('status', '--porcelain', '--', 'docs/awm/workflow.json') !== '') commit('chore: policy');
     }
+    const built = Object.assign(repo, { put: write, snapshot: commit });
+    options.beforeSeal?.(built);
     accreditReviews(repo.root, repo.runId);
     const sealed = sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN });
     if (sealed.status !== 'sealed') throw new Error(`fixture not sealed: ${sealed.reasons.join(', ')}`);
-    return Object.assign(repo, { put: write, snapshot: commit });
+    return built;
 }

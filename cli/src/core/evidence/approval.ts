@@ -12,7 +12,7 @@ import { assertCustody, checkoutAt, lockedRun } from '../audit/custody';
 import { boundRunsAt, ownAuditDelta, readRun } from '../audit/read';
 import { flowFromEvents } from '../audit/flow-events';
 import { operationOf } from '../audit/events';
-import { AuditError, sha256 } from '../audit/schema';
+import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, replaceFile, toLf, withLock } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { currentBranch, headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
@@ -25,13 +25,14 @@ import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
     APPROVAL_SCHEMA, SEAL_PROTOCOL, BINDING_SCHEMA, approvalDigest, cycleDir, publishApproval, readApproval, readPhaseName, readReceiptBinding,
-    rootDigest, writePhase, writeReceiptBinding, type Approval, type SealedPlan, type SealedSensors, type SealedVerdict,
+    rootDigest, writePhase, writeReceiptBinding, writeWorktree, type Approval, type SealedPlan, type SealedSensors, type SealedVerdict,
 } from './approval-record';
 import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
 import { consumeVerdict } from './dispatch-store';
 import { boundRun, listRecords, readDispatch, recordDir, type DispatchRecord } from './dispatch-record';
-import { QA_MARKER, markersIn } from './plan-markers';
+import { QA_MARKER, markerLine, markersIn } from './plan-markers';
+import { captureWorktree } from './worktree-manifest';
 import { policyAt } from './write-policy';
 
 export interface SealOptions { plan?: string; now?: () => Date; }
@@ -199,6 +200,8 @@ function planFor(root: string, base: string, requested: string | undefined, boun
     const marked = markersIn(content).qa;
     // Una marca que no venía de la base no la produjo ningún sello.
     if (marked && !markersIn(contentAt(root, base, ref) ?? '').qa) return refused('plan-marker-unsealed');
+    // Sin sitio para la marca (un bloque de código sin cerrar) la entrega no podría exigirla.
+    if (!marked && !markersIn(appendMarker(content, 'qa', '2000-01-01')).qa) return refused('plan-invalid');
     try {
         return { plan: { ref, executionDigest: executionPlanDigest(content), planDigest: fullPlanDigest(content), marked }, reasons: [] };
     } catch {
@@ -206,7 +209,7 @@ function planFor(root: string, base: string, requested: string | undefined, boun
     }
 }
 
-type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs'>;
+type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;
 
 function assess(root: string, runId: string, base: string, options: SealOptions): { reasons: string[] } | { reasons: []; draft: Draft; bound: string | null } {
     const own = ownAuditDelta(root);
@@ -249,7 +252,7 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
  * ignora esa línea, es la misma que antes de marcar.
  */
 export function appendMarker(current: string, phase: 'qa' | 'docs', date: string): string {
-    const marker = `<!-- awm-${phase}-complete: ${date} -->`;
+    const marker = markerLine(phase, date);
     return current.endsWith('\n') ? `${current}${marker}\n` : `${current}\n${marker}`;
 }
 
@@ -329,7 +332,8 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
             writePhase(root, runId, 'active');
             return { status: 'rejected', reasons: ['candidate-changed'] } as const;
         }
-        const body = { ...assessed.draft, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };
+        const worktreeDigest = writeWorktree(root, runId, captureWorktree(root, assessed.draft.commit, `${AUDIT_DIR}/${runId}.jsonl`));
+        const body = { ...assessed.draft, worktreeDigest, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };
         const approval: Approval = { ...body, digest: approvalDigest(body) };
         publishApproval(root, approval);
         return finish(root, approval, false);

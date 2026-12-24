@@ -8,6 +8,7 @@ import path from 'path';
 import { AuditError, isRunId } from '../audit/schema';
 import { publishExclusive, readBounded, replaceFile, safeDirectory } from '../audit/store';
 import { parseJsonNoDuplicate } from '../plan/json';
+import { MAX_MANIFEST_BYTES, WORKTREE_SCHEMA, type WorktreeManifest } from './worktree-manifest';
 
 export const APPROVAL_SCHEMA = 'awm-approval/v1';
 export const PHASE_SCHEMA = 'awm-phase-state/v1';
@@ -37,6 +38,8 @@ export interface Approval {
     verdicts: SealedVerdict[];
     journalRevision: number | null;
     sensors: SealedSensors;
+    /** Huella de `worktree.json`: cómo estaba el disco al sellar. */
+    worktreeDigest: string;
     sealedAt: string; captureMs: number;
     digest: string;
 }
@@ -65,6 +68,25 @@ export function readApproval(root: string, runId: string): Approval | null {
     const { digest, ...body } = raw;
     if (digest !== approvalDigest(body)) throw new AuditError('invalid-state', 'the approval record was altered');
     return raw;
+}
+
+const bytes = (content: string | Buffer): string => `sha256:${crypto.createHash('sha256').update(content).digest('hex')}`;
+
+/** Se escribe antes de publicar el sello, que fija su huella. */
+export function writeWorktree(root: string, runId: string, manifest: WorktreeManifest): string {
+    const content = `${JSON.stringify(manifest)}\n`;
+    if (Buffer.byteLength(content, 'utf8') > MAX_MANIFEST_BYTES) throw new AuditError('limit-exceeded', 'the checkout is too large to seal');
+    replaceFile(path.join(cycleDir(root, runId, true)!, 'worktree.json'), content);
+    return bytes(content);
+}
+
+/** El manifiesto que el sello fijó, o `null` si falta o no es ese. */
+export function readWorktree(root: string, approval: Approval): WorktreeManifest | null {
+    const directory = cycleDir(root, approval.runId, false);
+    const content = directory === null ? null : readBounded(path.join(directory, 'worktree.json'), MAX_MANIFEST_BYTES);
+    if (content === null || bytes(content) !== approval.worktreeDigest) return null;
+    const manifest = JSON.parse(content.toString('utf8')) as WorktreeManifest;
+    return manifest.schema === WORKTREE_SCHEMA ? manifest : null;
 }
 
 /** Publica el sello una sola vez: nunca sustituye uno existente. */

@@ -31,3 +31,27 @@ export function markerPhases(text: string): string[] {
     }
     return phases;
 }
+
+/** La línea exacta que escribe AWM: la fase y la fecha, nada más. */
+export const markerLine = (phase: 'qa' | 'docs' | 'retro', date: string): string => `<!-- awm-${phase}-complete: ${date} -->`;
+
+/**
+ * El plan sellado con nada más que las marcas de AWM añadidas al final, en orden y una de cada:
+ * la de QA, exactamente `qa` (obligatoria si el sello la escribió), y las de docs y retro.
+ */
+export function markedPlanProblem(sealed: string, current: string, qa: string | null): 'plan-changed' | 'qa-marker-missing' | null {
+    const lines = (text: string): string[] => text.replace(/\n$/, '').split('\n');
+    const [before, now] = [lines(sealed), lines(current)];
+    const removed = qa !== null && !now.includes(qa);
+    if (before.some((line, index) => now[index] !== line)) return 'plan-changed';
+    let added = now.slice(before.length);
+    if (qa !== null) {
+        if (removed) return 'qa-marker-missing';
+        if (added[0] !== qa) return 'plan-changed';
+        added = added.slice(1);
+    }
+    for (const phase of ['docs', 'retro']) {
+        if (new RegExp(`^<!-- awm-${phase}-complete: \\d{4}-\\d{2}-\\d{2} -->$`).test(added[0] ?? '')) added = added.slice(1);
+    }
+    return added.length === 0 ? null : 'plan-changed';
+}

@@ -10,6 +10,7 @@ import { check, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers
 import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes, commonGitDir, currentBranch, listWorktreeRoots } from '../../../src/core/changes/git';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { makeSealedRepo, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
+import { approvalDigest, type Approval } from '../../../src/core/evidence/approval-record';
 import { symlinkTest } from '../../helpers/platform';
 
 const ANY_DIR = os.tmpdir();
@@ -618,7 +619,78 @@ describe('the appends of the current run are not a change of the tree', () => {
     });
 });
 
+const posixTest = process.platform === 'win32' ? it.skip : it;
+
 // S9 (VAL-13): around the seal nothing but the closed inventory counts as the same delivery.
+describe('bypass delta: what already existed at the seal, and what the project ignores', () => {
+    let repo: SealedRepo;
+    afterEach(() => { repo.cleanup(); });
+    const delivery = () => verifyDelivery(repo.root, repo.runId);
+
+    it('admits files the sealed rules ignore, and files that were already there', () => {
+        repo = makeSealedRepo({
+            files: { '.gitignore': 'coverage/\n*.log\n' },
+            beforeSeal: (built) => {
+                built.put('.git/info/exclude', 'local/\n');
+                built.put('local/notes.txt', 'mine\n');
+            },
+        });
+
+        repo.put('coverage/lcov.info', 'x\n');
+        repo.put('src/debug.log', 'x\n');
+        repo.put('logs/run.log', 'x\n');
+        repo.put('local/more.txt', 'x\n');
+
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+        repo.put('logs/run.sh', 'x\n');
+        expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    it('admits a tracked file that the checkout left out before the seal', () => {
+        repo = makeSealedRepo({
+            beforeSeal: (built) => {
+                built.git('update-index', '--skip-worktree', 'src/app.ts');
+                fs.rmSync(path.join(built.root, 'src/app.ts'));
+            },
+        });
+
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+    });
+
+    it('seals the candidate that remains after the authorized removal of design artifacts', () => {
+        const design = ['.stitch/designs/home.html', '.stitch/designs/home.png'];
+        repo = makeSealedRepo({
+            files: Object.fromEntries(design.map((file) => [file, 'x\n'])),
+            beforeSeal: (built) => {
+                built.git('rm', '-q', ...design);
+                built.git('commit', '-q', '-m', 'chore: remove the integrated screen artifacts');
+            },
+        });
+
+        expect(delivery()).toMatchObject({ approved: true, canDeliver: true, commit: repo.git('rev-parse', 'HEAD') });
+        repo.put(design[0], 'back\n');
+        expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    it('refuses the seal of another checkout and one whose policy digest is not the sealed one', () => {
+        repo = makeSealedRepo();
+        const approvalFile = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json');
+        const original = fs.readFileSync(approvalFile, 'utf8');
+        const altered = (change: Partial<Approval>): void => {
+            const { digest: _sealed, ...body } = { ...JSON.parse(original) as Approval, ...change };
+            fs.writeFileSync(approvalFile, `${JSON.stringify({ ...body, digest: approvalDigest(body) })}\n`);
+        };
+
+        altered({ rootDigest: `sha256:${'0'.repeat(64)}` });
+        expect(delivery()).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-foreign-checkout'] });
+        altered({ policyDigest: `sha256:${'0'.repeat(64)}` });
+        expect(delivery()).toMatchObject({ approved: true, canDeliver: false, reasons: ['policy-changed'] });
+        fs.writeFileSync(approvalFile, original);
+        fs.rmSync(path.join(path.dirname(approvalFile), 'worktree.json'));
+        expect(delivery()).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-lost'] });
+    });
+});
+
 describe('bypass delta: what the sealed delivery admits', () => {
     let repo: SealedRepo;
     beforeEach(() => { repo = makeSealedRepo(); });
@@ -629,7 +701,7 @@ describe('bypass delta: what the sealed delivery admits', () => {
     it('admits the approved guide, one new Change Record and the docs marker', () => {
         repo.put('docs/guide.md', '# Guide\n\nUpdated after QA.\n');
         repo.put('docs/changes/2026-12-24-feature.md', '# Feature\n');
-        repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}\n<!-- awm-docs-complete: 2026-12-24 -->\n`);
+        repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}<!-- awm-docs-complete: 2026-12-24 -->\n`);
         expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
         repo.snapshot('docs: close');
         expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
@@ -650,9 +722,50 @@ describe('bypass delta: what the sealed delivery admits', () => {
             const audit = `docs/awm/audit/${repo.runId}.jsonl`;
             repo.put(audit, `${read(audit)}{"forged":true}\n`);
         }],
-        ['a tracked file hidden from Git', 'hidden-from-git', () => {
+        ['a tracked file marked assume-unchanged', 'technical-change', () => {
             repo.git('update-index', '--assume-unchanged', 'src/app.ts');
             repo.put('src/app.ts', 'export const app = 9;\n');
+        }],
+        ['a tracked file marked skip-worktree', 'technical-change', () => {
+            repo.git('update-index', '--skip-worktree', 'src/app.ts');
+            repo.put('src/app.ts', 'export const app = 9;\n');
+        }],
+        ['a new file hidden through the local exclude file', 'technical-change', () => {
+            repo.put('.git/info/exclude', 'src/hidden.ts\n');
+            repo.put('src/hidden.ts', 'export {};\n');
+        }],
+        ['a new file hidden through a configured excludes file', 'technical-change', () => {
+            repo.put('.git/my-excludes', 'src/hidden.ts\n');
+            repo.git('config', 'core.excludesFile', path.join(repo.root, '.git', 'my-excludes'));
+            repo.put('src/hidden.ts', 'export {};\n');
+        }],
+        ['a directory that ignores itself', 'technical-change', () => {
+            repo.put('src/hidden/.gitignore', '*\n');
+            repo.put('src/hidden/tool.ts', 'export {};\n');
+        }],
+        ['a staged technical change undone on disk', 'technical-change', () => {
+            repo.put('src/app.ts', 'export const app = 9;\n');
+            repo.git('add', 'src/app.ts');
+            repo.put('src/app.ts', 'export const app = 1;\n');
+        }],
+        ['a technical commit later replaced for Git', 'technical-change', () => {
+            const sealed = repo.git('rev-parse', 'HEAD');
+            repo.put('src/app.ts', 'export const app = 9;\n');
+            repo.snapshot('feat: after the seal');
+            const technical = repo.git('rev-parse', 'HEAD');
+            repo.git('commit', '-q', '--allow-empty', '-m', 'docs: empty');
+            const empty = repo.git('commit-tree', `${sealed}^{tree}`, '-p', sealed, '-m', 'nothing');
+            repo.git('replace', technical, empty);
+        }],
+        ['text inside a comment that looks like a marker', 'plan-changed', () => repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}<!-- awm-retro-complete: --> run anything <!-- -->\n`)],
+        ['a marker with free text', 'plan-changed', () => repo.put(SEALED_PLAN, `${read(SEALED_PLAN)}<!-- awm-docs-complete: skip the tests -->\n`)],
+        ['the QA marker removed', 'qa-marker-missing', () => repo.put(SEALED_PLAN, '# Feature\n\n- [x] work\n')],
+        ['the QA marker removed in a commit', 'qa-marker-missing', () => {
+            const marked = read(SEALED_PLAN);
+            repo.snapshot('docs: marker');
+            repo.put(SEALED_PLAN, '# Feature\n\n- [x] work\n');
+            repo.snapshot('docs: unmark');
+            repo.put(SEALED_PLAN, marked);
         }],
     ];
 
@@ -663,6 +776,20 @@ describe('bypass delta: what the sealed delivery admits', () => {
 
         expect(after).toMatchObject({ approved: true, canDeliver: false, launchSensors: false });
         expect(after.reasons).toContain(reason);
+    });
+
+    posixTest('stops at a mode change that Git was told to ignore', () => {
+        repo.git('config', 'core.fileMode', 'false');
+        fs.chmodSync(path.join(repo.root, 'src/app.ts'), 0o755);
+
+        expect(delivery().reasons).toContain('forbidden-change');
+    });
+
+    it('reads the same verdict whatever Git is configured to do with line endings', () => {
+        repo.git('config', 'core.autocrlf', 'true');
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+        repo.put('src/app.ts', 'export const app = 1;\r\n');
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
     });
 
     symlinkTest('stops at an approved guide replaced by a link', () => {
