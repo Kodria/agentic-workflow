@@ -316,4 +316,26 @@ describe('awm evidence requests keep their cause (CAC-02, CAC-05)', () => {
       expect(repo.status()).toBe(before);
     } finally { repo.cleanup(); }
   });
+
+  test('a mismatch and a run whose receipt cannot be written are still recorded', async () => {
+    const repo = makeRequestRepo();
+    try {
+      const argv = [process.execPath, '-e', 'process.exit(0)'];
+      const run = await runEvidenceRun({ root: repo.root, argv });
+      expect(runEvidenceVerify({ root: repo.root, receiptPath: run.receiptPath!, expectArgv: [process.execPath, '-v'] }).code).toBe(2);
+      expect(runEvidenceVerify({ root: repo.root, receiptPath: run.receiptPath! }).code).toBe(2);
+      fs.rmSync(path.join(repo.root, '.awm', 'evidence'), { recursive: true, force: true });
+      fs.writeFileSync(path.join(repo.root, '.awm', 'evidence'), 'not a directory');
+      expect((await runEvidenceRun({ root: repo.root, argv })).code).toBe(2);
+      expect((await runEvidenceRun({ root: repo.root, argv, declaredScope: ['nothing-matches-*'] })).code).toBe(2);
+
+      expect(repo.records().map((r) => [r.checkId, r.result, r.process])).toEqual([
+        ['evidence-run', 'pass', true],
+        ['evidence-verify', 'fail', false],
+        ['evidence-verify', 'fail', false],
+        ['evidence-run', 'error', true],
+        ['evidence-run', 'error', false],
+      ]);
+    } finally { repo.cleanup(); }
+  });
 });

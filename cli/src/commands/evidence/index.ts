@@ -308,10 +308,20 @@ export async function runEvidenceRun(input: {
   /** Bounded child timeout (default 120s, aligned with sensor fallback). */
   timeoutMs?: number;
 }): Promise<EvidenceRunResult> {
+  let root: string | undefined;
+  let child: { exitCode: number; started: boolean } | undefined;
+  let durationMs: number | undefined;
+  /** One record per request, whatever ended it: `error` when no receipt could be produced. */
+  const record = (sealed: boolean): void => {
+    if (root === undefined) return;
+    const result = sealed ? (child!.exitCode === 0 ? 'pass' : 'fail') : 'error';
+    checksRequested(root, 'evidence-run', [{ name: 'evidence-run', result, ...causeOf(decideReuse({ control: 'command' })), process: child?.started === true, durationMs }]);
+  };
   try {
     if (!input || typeof input.root !== 'string' || input.root.length === 0) throw new Error('root is required');
     if (!Array.isArray(input.argv) || input.argv.length === 0) throw new Error('argv is required');
     const rootReal = fs.realpathSync(input.root);
+    root = rootReal;
     const cwd = resolveRunCwd(rootReal, input.cwd);
     const declared = Array.isArray(input.declaredScope) ? input.declaredScope : [];
     // Resolve + validate scope BEFORE spawning (fail closed, no side effects).
@@ -338,8 +348,9 @@ export async function runEvidenceRun(input: {
     const headCommit = resolveHeadCommit(rootReal);
     const started = Date.now();
     const ranAt = new Date(started).toISOString();
-    const child = await captureChild(input.argv, cwd, input.timeoutMs ?? DEFAULT_EVIDENCE_TIMEOUT_MS);
-    const durationMs = Math.max(0, Date.now() - started);
+    const output = await captureChild(input.argv, cwd, input.timeoutMs ?? DEFAULT_EVIDENCE_TIMEOUT_MS);
+    child = output;
+    durationMs = Math.max(0, Date.now() - started);
     const sealed = sealMechanicalRunEvidence({
       ranAt,
       durationMs,
@@ -347,13 +358,14 @@ export async function runEvidenceRun(input: {
       argv: redactMechanicalArgv(input.argv),
       cwd,
       exitCode: child.exitCode,
-      resultSummary: boundResultSummary(child.stdout, child.stderr),
+      resultSummary: boundResultSummary(output.stdout, output.stderr),
       scope: { declared, resolved },
     });
     const receiptPath = writeMechanicalRunEvidence(rootReal, sealed);
-    checksRequested(rootReal, 'evidence-run', [{ name: 'evidence-run', result: child.exitCode === 0 ? 'pass' : 'fail', ...causeOf(decideReuse({ control: 'command' })), process: child.started, durationMs }]);
+    record(true);
     return { code: child.exitCode, stdout: `${receiptPath}\n`, stderr: '', receiptPath };
   } catch (error) {
+    record(false);
     return { code: 2, stdout: '', stderr: `awm evidence run: ${(error as Error).message}\n` };
   }
 }
@@ -378,6 +390,15 @@ export function runEvidenceVerify(input: {
   expectArgv?: string[];
   expectCwd?: string;
 }): EvidenceVerifyResult {
+  const result = verifyReceipt(input);
+  // `match` says the receipt corresponds; why it does not stand for a new run goes to the run's record (CAC-05).
+  if (typeof input?.root === 'string' && input.root.length > 0) {
+    checksRequested(input.root, 'evidence-verify', [{ name: 'evidence-verify', result: result.code === 0 ? 'skipped' : 'fail', ...causeOf(decideReuse({ control: 'command' })), process: false }]);
+  }
+  return result;
+}
+
+function verifyReceipt(input: Parameters<typeof runEvidenceVerify>[0]): EvidenceVerifyResult {
   const mismatch = (reason: string): EvidenceVerifyResult => ({
     code: 2,
     stdout: `${JSON.stringify({ status: 'mismatch', reason })}\n`,
@@ -436,10 +457,7 @@ export function runEvidenceVerify(input: {
     }
     const currentDigest = computeCandidateContentDigest(rootReal, scopePaths);
     if (currentDigest !== evidence.candidate.contentDigest) return mismatch('contentDigest');
-    const reuse = decideReuse({ control: 'command' });
-    // `match` says the receipt corresponds; why it does not stand for a new run goes to the run's record (CAC-05).
-    checksRequested(rootReal, 'evidence-verify', [{ name: 'evidence-verify', result: 'skipped', ...causeOf(reuse), process: false }]);
-    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '', reuse };
+    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '', reuse: decideReuse({ control: 'command' }) };
   } catch (error) {
     return mismatch(/integrity/i.test((error as Error).message) ? 'integrity' : 'absent');
   }
