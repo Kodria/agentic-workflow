@@ -34,7 +34,7 @@ export interface CapsuleState {
     obligations: Record<string, ObligationState>;
     /** Huella con la que el journal sellaría un dictamen → candidato entregado con ese árbol. */
     judged: Record<string, string>;
-    /** Base fijada de cada slice en su primera entrega. */
+    /** Base de cada slice que el controlador declaró antes del trabajo. */
     sliceBases: Record<string, string>;
     /** `alcance|huella del informe` → candidato para el que se entregó por primera vez. */
     reports: Record<string, string>;

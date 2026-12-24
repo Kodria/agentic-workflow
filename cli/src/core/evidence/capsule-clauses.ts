@@ -15,6 +15,7 @@ export interface Clause {
 
 const BLOCK_START = /^(?:[-*+]\s|\d+[.)]\s|#{1,6}(?:\s|$)|\||>|<a id=|<!--|```|~~~|(?:-{3,}|\*{3,}|_{3,})\s*$)/;
 const FENCE = /^\s*(```|~~~)/;
+const ORDERED = /^\s*(\d+)([.)])\s/;
 const indentOf = (line: string): number => line.length - line.trimStart().length;
 
 /** Qué líneas están dentro de un bloque de código: ahí no se declara nada. */
@@ -28,10 +29,16 @@ function fencedLines(lines: readonly string[]): boolean[] {
     });
 }
 
-/** La última línea de un elemento de lista: su sangría, sus párrafos y sus continuaciones perezosas. */
-function itemEnd(lines: readonly string[], start: number): number {
+/**
+ * La última línea de un elemento de lista: su sangría, sus párrafos y sus continuaciones
+ * perezosas. Una línea sin sangrar que empieza por un número puede ser otro elemento o el
+ * texto cortado de este: salvo que siga la numeración, se toma y se avisa (`open`).
+ */
+function itemEnd(lines: readonly string[], start: number): { end: number; open: boolean } {
     const indent = indentOf(lines[start]);
+    const own = ORDERED.exec(lines[start]);
     let end = start;
+    let open = false;
     for (let next = start + 1; next < lines.length; next++) {
         const line = lines[next];
         if (line.trim() === '') {
@@ -40,11 +47,16 @@ function itemEnd(lines: readonly string[], start: number): number {
             continue;
         }
         const nested = indentOf(line) > indent;
-        const lazy = lines[next - 1].trim() !== '' && !BLOCK_START.test(line.trimStart());
-        if (!nested && !lazy) break;
+        const follows = lines[next - 1].trim() !== '';
+        const numbered = ORDERED.exec(line);
+        const sibling = numbered !== null && own !== null && numbered[2] === own[2] && [0, 1].includes(Number(numbered[1]) - Number(own[1]));
+        const ambiguous = !nested && follows && numbered !== null && !sibling;
+        const lazy = follows && !BLOCK_START.test(line.trimStart());
+        if (!nested && !lazy && !ambiguous) break;
+        open = open || ambiguous;
         end = next;
     }
-    return end;
+    return { end, open };
 }
 
 function sectionEnd(lines: readonly string[], fenced: readonly boolean[], start: number, level: number): number {
@@ -63,7 +75,7 @@ function declarationEnd(lines: readonly string[], fenced: readonly boolean[], st
         while (open && end + 1 < lines.length && lines[end + 1].trim() !== '' && !lines[end + 1].trimStart().startsWith('|')) end++;
         return { end, open };
     }
-    if (new RegExp(`^\\s*(?:[-*+]|\\d+[.)])\\s+(?:\\*\\*|\`)?${name}${after}`).test(line)) return { end: itemEnd(lines, start), open: false };
+    if (new RegExp(`^\\s*(?:[-*+]|\\d+[.)])\\s+(?:\\*\\*|\`)?${name}${after}`).test(line)) return itemEnd(lines, start);
     const heading = new RegExp(`^(#{1,6})\\s+(?:\\*\\*|\`)?${name}${after}`).exec(line);
     return heading ? { end: sectionEnd(lines, fenced, start, heading[1].length), open: false } : null;
 }

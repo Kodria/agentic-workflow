@@ -12,7 +12,6 @@ import { AuditError, REVIEW_LENSES, REVIEW_ROLES, SESSION_PROVIDERS, isPhaseRef,
 import { bindSession } from '../audit/sessions';
 import { readBounded, sanitized, toLf } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
-import { execGit } from '../changes/git-env';
 import { reviewCandidateDigest } from './candidate';
 import {
     DISPATCH_SCHEMA, MAX_DISPATCHES, MAX_RECORD_BYTES, assertRunId, boundRun, listRecords, parentIdentity, readDispatch, readRecord, recordDir,
@@ -70,7 +69,6 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         const bound = boundRun(cwd, runId);
         const candidateDigest = review ? reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) : null;
         const planDigest = planDigestAt(bound.root, input.planRef);
-        const head = execGit(bound.root, ['rev-parse', 'HEAD'], { stderr: 'ignore' }).trim();
         const session = sessionRef(provider, input.sessionId);
         bindSession(cwd, runId, provider, input.sessionId);
 
@@ -91,7 +89,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
             });
             const created: DispatchRecord = {
                 schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
-                candidateDigest, planDigest, head, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
+                candidateDigest, planDigest, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
                 fingerprint: null, receiptDigest: null, result: null, findingIds: [], pending: null,
                 hostVersion: null, ends: 0, delivered: false, contextRequests: 0, reuseRefused: false,

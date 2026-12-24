@@ -210,6 +210,11 @@ function clausesOf(run: Bound, plan: VerifiedPlan, ids: readonly string[]): Clau
     return result;
 }
 
+/** Un plan, por ser el de la ejecución, por su nombre o por llevar un manifiesto de slices. */
+function isPlanFile(run: Bound, plan: VerifiedPlan, file: string): boolean {
+    return file === plan.path || file.endsWith('-plan.md') || /^<!-- AWM:COMPACT-SLICES:START v\d+ -->\s*$/m.test(readText(path.join(run.root, file)) ?? '');
+}
+
 const sourceLine = (source: PlanSource): string => `${source.id} | ${source.path} | ${source.locator}`;
 
 interface Resolved { entry: RetrievalEntry; line: string | null; requirement: string | null; }
@@ -282,27 +287,13 @@ function repairedReview(run: Bound, runId: string, request: CapsuleRequest, role
     return record;
 }
 
-/** Las reservas del run: peticiones de contexto observadas, dictámenes que ya no sirven y dónde empezó cada slice. */
+/** Las reservas del run: peticiones de contexto observadas y dictámenes que ya no sirven. */
 function reservationsOf(run: Bound, runId: string): DispatchRecord[] {
     const checkout = checkoutAt(run.root);
     return lockedRun(checkout, runId, () => {
         const directory = recordDir(checkout, runId, false);
         return directory === null ? [] : listRecords(directory, runId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     });
-}
-
-/**
- * Dónde empieza un slice sin `--base`: el `HEAD` de su primera reserva si fue de implementación,
- * o el de la entrega a un implementador antes de cualquier revisión. Si no se sabe, la base
- * del run: más amplia, nunca menos.
- */
-function sliceBase(run: Bound, request: CapsuleRequest, role: CapsuleRole, records: readonly DispatchRecord[]): string {
-    const own = records.filter((record) => record.scope === request.slice);
-    const first = own[0];
-    const reserved = first?.kind === 'implementation' ? first.head : undefined;
-    const delivering = role === 'implementer' && request.repairs === undefined && request.journal === undefined && !own.some((record) => record.kind === 'review');
-    const start = reserved ?? (delivering ? execGit(run.root, ['rev-parse', 'HEAD'], { stderr: 'ignore' }).trim() : run.base);
-    return isAncestor(run.root, start, 'HEAD') && isAncestor(run.root, run.base, start) ? start : run.base;
 }
 
 /** Las huellas con las que el journal sellaría ahora un dictamen de cada obligación: identifican el árbol juzgado. */
@@ -356,14 +347,23 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             .map((file) => [file, fileDigest(path.join(run.root, file))]);
         const records = reservationsOf(run, runId);
         const trees = journalTrees(run.root);
-        // Los planes y su carpeta solo llegan a quien el contrato se los permite, y de ellos solo los propios.
-        const planDocument = (file: string): boolean => file === plan.path || file.startsWith('docs/plans/');
+        // En `docs/plans` cada rol recibe lo suyo: el plan solo si el contrato se lo permite; las fuentes
+        // de diseño del alcance, además, calidad de código, que necesita sus restricciones. Otro plan, nunca.
         const declared = new Set(sources.map((source) => source.path));
-        const readable = (file: string): boolean => !planDocument(file) || (allow.plan && (file === plan.path || declared.has(file)));
-        const disclosed = (file: string): boolean => allow.plan || !planDocument(file);
+        const designSource = (file: string): boolean => declared.has(file) && !isPlanFile(run, plan, file);
+        const readable = (file: string): boolean => !file.startsWith('docs/plans/') && file !== plan.path
+            || (allow.plan ? file === plan.path || declared.has(file) : role === 'code-quality' && designSource(file));
+        const disclosed = (file: string): boolean => allow.plan || readable(file);
+        const head = execGit(run.root, ['rev-parse', 'HEAD'], { stderr: 'ignore' }).trim();
 
         const built = withCapsuleStore(run.root, runId, ({ state, manifest, save }): { delivered: Capsule; fact: CapsuleFact } => {
-            const base = request.base ?? (request.slice === undefined ? run.base : (state.sliceBases[scope] ??= sliceBase(run, request, role, records)));
+            // Un slice solo empieza más tarde que el run si el controlador lo declaró: un `HEAD` visto después
+            // del trabajo no se distingue del anterior. La declaración al implementador, antes de revisar, se recuerda.
+            if (request.slice !== undefined && request.base !== undefined && role === 'implementer' && request.repairs === undefined && request.journal === undefined
+                && !records.some((record) => record.scope === scope && record.kind === 'review')) state.sliceBases[scope] ??= request.base;
+            const remembered = request.slice === undefined ? undefined : state.sliceBases[scope];
+            const declaredBase = request.base ?? (remembered !== undefined && isAncestor(run.root, remembered, 'HEAD') ? remembered : undefined);
+            const base = declaredBase ?? run.base;
             const changes = candidateChanges(run.root, base);
             const changed = Object.keys(changes);
             const key = `sha256:${sha256(JSON.stringify([plan.executionDigest, plan.planDigest, scope, base, candidate, versions]))}`;
@@ -401,6 +401,11 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                 triggers.add(TRIGGERS.find((trigger) => slice.fallback.includes(trigger)) ?? 'uncertain-cross-cutting-impact');
             }
             if (changed.some((file) => ROOT_CONFIGURATION.test(file))) triggers.add('root-configuration');
+            if (role !== 'implementer') {
+                // Sin diff no hay nada que examinar; sin base declarada no se sabe qué parte es del slice.
+                if (!changed.some(disclosed)) triggers.add('malformed-or-missing-evidence');
+                if (request.slice !== undefined && declaredBase === undefined && head !== run.base) triggers.add('uncertain-cross-cutting-impact');
+            }
 
             // Corrección: causa, delta y consumidores; las firmas de antes no se transportan.
             const evidence: string[] = [];
@@ -467,8 +472,10 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
 
             evidence.unshift(`base: ${base}`, `candidate: ${candidate}`);
             if (role !== 'implementer') {
-                const paths = allow.plan ? '' : ` -- . ':(exclude)docs/plans'${plan.path.startsWith('docs/plans/') ? '' : ` ${shellQuoted(`:(exclude,literal)${plan.path}`)}`}`;
-                evidence.push(`diff: git diff ${base}${paths} and git diff --cached ${base}${paths}; new files are listed in surfaces`);
+                // Con archivos vedados el diff se pide por los visibles: excluirlos obligaría a nombrarlos.
+                const visible = changed.filter(disclosed);
+                const paths = visible.length === changed.length ? '' : ` -- ${visible.map((file) => shellQuoted(`:(literal)${file}`)).join(' ')}`;
+                if (visible.length > 0 || changed.length === 0) evidence.push(`diff: git diff ${base}${paths} and git diff --cached ${base}${paths}; new files are listed in surfaces`);
             }
             const commandIds = [...new Set(allow.scope === 'slice' ? slices.flatMap((slice) => [...slice.redCommands, ...slice.greenCommands]) : plan.manifest.closureCommands)];
             for (const id of commandIds) {

@@ -350,6 +350,7 @@ describe('role isolation (EJE-01)', () => {
     });
 
     it('widens, without truncating a clause, when the selection or the slice is not certain', () => {
+        repo.write('src/feature.ts', 'export const feature = 2;\n');
         expect(buildCapsule(repo.root, repo.runId, { plan: PLAN, role: 'specification', slice: 'S1', report: report() }).fallback).toBe('full-context: selection-uncertain');
         const contract = capsule({ role: 'code-quality', slice: 'S2' });
         expect(contract.fallback).toBe('full-context: public-contract');
@@ -385,6 +386,24 @@ describe('role isolation (EJE-01)', () => {
         expect(built.fallback).toBe('selective');
     });
 
+    it('keeps an unindented numbered continuation in its clause and widens', () => {
+        designWith(['- EJE-01: records are kept for', '2026) calendar years after closing,', 'and then erased.', '- VAL-03: a changed candidate', '1. rejects the old verdict.'].join('\n'));
+        const built = spec();
+        const requirements = field(built.capsule, 'requirements');
+        for (const part of ['records are kept for', '2026) calendar years after closing,', 'and then erased.', '1. rejects the old verdict.']) {
+            expect(requirements).toContain(part);
+        }
+        expect(built.fallback).toBe('full-context: malformed-or-missing-evidence');
+    });
+
+    it('takes the next item of a numbered list for a neighbour, not a continuation', () => {
+        designWith(['1. EJE-01: only authorised references.', '2. QA-99: clause of the other slice.', '', '3) VAL-03: old verdicts are rejected.', '4) QA-99: again the other slice.'].join('\n'));
+        const built = spec();
+        expect(field(built.capsule, 'requirements')).toContain('only authorised references');
+        expect(field(built.capsule, 'requirements')).not.toContain('other slice');
+        expect(built.fallback).toBe('selective');
+    });
+
     it('does not take a plan evidence row for a clause', () => {
         designWith('Only authorised references reach a role (EJE-01).\n\n| ID | Condition |\n|---|---|\n| VAL-03 | A changed candidate rejects the old verdict. |');
         repo.write(PLAN, planText().replace('Run CMD-1.', '| ID | Test |\n|---|---|\n| EJE-01 | role isolation row |'));
@@ -404,6 +423,7 @@ describe('role isolation (EJE-01)', () => {
     });
 
     it('widens a specification review that has no current implementer report', () => {
+        repo.write('src/consumer.ts', 'export const consumer = 2;\n');
         const without = capsule({ role: 'specification', slice: 'S1' });
         expect(without.fallback).toBe('full-context: malformed-or-missing-evidence');
         const file = report();
@@ -444,23 +464,47 @@ describe('role isolation (EJE-01)', () => {
         repo.write(PLAN, planText().replace(/docs\/design\.md/g, design));
         const history = (role: 'specification' | 'code-quality', ref: string, slice = 'S1') =>
             field(capsule({ role, slice, retrieve: [ref] }).capsule, 'retrieval history');
-        expect(history('specification', design)).toContain(`${design} | ${design} | needs-context | resolved`);
-        expect(history('specification', 'SRC-DESIGN')).toContain('resolved');
-        expect(history('code-quality', design)).toContain('denied');
-        expect(history('code-quality', 'SRC-DESIGN')).toContain('denied');
+        for (const role of ['specification', 'code-quality'] as const) {
+            expect(history(role, design)).toContain(`${design} | ${design} | needs-context | resolved`);
+            expect(history(role, 'SRC-DESIGN')).toContain(`SRC-DESIGN | ${design} | needs-context | resolved`);
+        }
+        // The plan itself stays out of code quality.
+        expect(history('code-quality', PLAN)).toContain('denied');
         // A plan document that is no source of the slice stays out, by either name.
-        expect(history('specification', design, 'S2')).toContain('denied');
-        expect(history('specification', 'SRC-DESIGN', 'S2')).toContain('denied');
+        for (const role of ['specification', 'code-quality'] as const) {
+            expect(history(role, design, 'S2')).toContain('denied');
+            expect(history(role, 'SRC-DESIGN', 'S2')).toContain('denied');
+        }
+    });
+
+    it('gives code quality the design sources of its slice on full context, never the plan', () => {
+        const design = 'docs/plans/capsule-design.md';
+        repo.write(design, fs.readFileSync(path.join(repo.root, 'docs/design.md'), 'utf8'));
+        repo.write(PLAN, planText().replace(/docs\/design\.md/g, design));
         const widened = capsule({ role: 'code-quality', slice: 'S1', context: [] });
         expect(widened.fallback).toMatch(/^full-context/);
-        // Its history still names what it asked for; no reference to a plan document is handed over.
-        expect(widened.sources.filter((row) => row.includes('docs/plans/'))).toEqual([]);
-        expect(field(widened.capsule, 'sources')).not.toContain('docs/plans/');
+        expect(field(widened.capsule, 'sources')).toContain(`SRC-DESIGN | ${design} | ## 1. Contract`);
+        expect(field(widened.capsule, 'surfaces')).toContain(design);
+        expect(widened.capsule).not.toContain(PLAN);
+        expect(widened.capsule).not.toContain('slice-s1');
+        // Track B still receives no requirement prose.
+        const lens = capsule({ role: 'quality-lens', branch: true, context: [] });
+        expect(lens.capsule).not.toContain('docs/plans/');
+    });
+
+    it('never hands code quality another plan that a slice names as a source', () => {
+        const other = 'docs/plans/other-plan.md';
+        repo.write(other, `${fs.readFileSync(path.join(repo.root, 'docs/design.md'), 'utf8')}\n${planText()}`);
+        repo.write(PLAN, planText().replace(/docs\/design\.md/g, other));
+        const built = capsule({ role: 'code-quality', slice: 'S1', context: [], retrieve: ['SRC-DESIGN'] });
+        expect(field(built.capsule, 'retrieval history')).toContain('denied');
+        expect(field(built.capsule, 'sources')).not.toContain(other);
     });
 
     it('a legacy project keeps full context', () => {
         const legacy = makeCapsuleRepo({ kernel: false });
         try {
+            legacy.write('src/feature.ts', 'export const feature = 2;\n');
             const built = buildCapsule(legacy.root, legacy.runId, { plan: PLAN, role: 'specification', slice: 'S1', report: report() });
             expect(built.fallback).toBe('full-context: legacy-metadata');
         } finally { legacy.cleanup(); }

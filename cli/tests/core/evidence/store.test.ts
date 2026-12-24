@@ -359,29 +359,54 @@ describe('stale verdict (VAL-03)', () => {
     expect(capsule(['--role', 'code-quality', '--dispatch', later.dispatchId]).fallback).toBe('selective');
   });
 
-  it('starts a slice diff where the slice was first handed to an implementer', () => {
-    repo.git('add', 'src/feature.ts');
-    repo.git('commit', '-q', '-m', 'earlier slice');
-    const start = repo.git('rev-parse', 'HEAD');
-    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+  const commitAll = (message: string): string => {
+    repo.git('add', 'src');
+    repo.git('commit', '-q', '-m', message);
+    return repo.git('rev-parse', 'HEAD');
+  };
+  const reserveImplementation = () => reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+
+  it.each([
+    ['an implementer capsule', () => { capsule(['--role', 'implementer']); }],
+    ['an implementation reservation', () => { reserveImplementation(); }],
+  ])('never narrows a slice to a HEAD that %s only saw after the work was committed', (_, firstDelivery) => {
+    commitAll('the slice work');
+    firstDelivery();
+    for (const role of ['code-quality', 'specification']) {
+      const built = capsule(['--role', role]);
+      expect(field(built.capsule, 'surfaces')).toContain('src/feature.ts');
+      expect(built.fallback).not.toBe('selective');
+    }
+  });
+
+  it('starts a slice diff at the base the controller declared before the work', () => {
+    const start = commitAll('earlier slice');
+    capsule(['--role', 'implementer', '--base', start]);
     repo.write('src/dep.ts', 'export const dep = 2;\n');
-    repo.git('add', 'src/dep.ts');
-    repo.git('commit', '-q', '-m', 'this slice');
-    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+    commitAll('this slice');
     const slice = capsule(['--role', 'code-quality']);
     expect(field(slice.capsule, 'evidence')).toContain(`base: ${start}`);
     expect(field(slice.capsule, 'surfaces')).toContain('src/dep.ts');
     expect(field(slice.capsule, 'surfaces')).not.toContain('src/feature.ts');
+    expect(slice.fallback).toBe('selective');
     // The branch scope still starts at the base of the run.
     expect(field(branchCapsule(['--role', 'quality-lens']).capsule, 'surfaces')).toContain('src/feature.ts');
   });
 
-  it('keeps the base of the run when the slice was reviewed before any implementer was dispatched', () => {
-    repo.git('add', 'src/feature.ts');
-    repo.git('commit', '-q', '-m', 'implemented by the controller');
+  it('does not record a base declared once the slice was already under review', () => {
+    const done = commitAll('implemented by the controller');
     review(['--scope', 'S1', '--role', 'code-quality']);
-    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+    capsule(['--role', 'implementer', '--base', done]);
     expect(field(capsule(['--role', 'code-quality']).capsule, 'surfaces')).toContain('src/feature.ts');
+  });
+
+  it('never calls an empty diff selective for a role that reviews it', () => {
+    const done = commitAll('the slice work');
+    const empty = capsule(['--role', 'code-quality', '--base', done]);
+    expect(field(empty.capsule, 'surfaces')).toBe('none');
+    expect(empty.fallback).toBe('full-context: malformed-or-missing-evidence');
+    // An implementer has no diff to review.
+    expect(capsule(['--role', 'implementer', '--base', done]).fallback).toBe('selective');
   });
 
   it('lets the quality lens repair a security review', () => {
