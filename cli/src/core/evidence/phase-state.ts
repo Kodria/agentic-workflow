@@ -9,23 +9,20 @@ import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
 import { readOwner, samePlace } from '../audit/owner';
 import { readRun } from '../audit/read';
 import { isRunId } from '../audit/schema';
-import { leafStat, readBounded, safeDirectory } from '../audit/store';
+import { safeDirectory } from '../audit/store';
 import { isRegularFileInside, type Listings } from '../changes/fs-safe';
 import { currentBranch, headSha, isAncestor, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
-import { readApproval } from './approval-record';
+import { phaseIn, readApproval, type PhaseName } from './approval-record';
 import { markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
-/** `unproven`: una marca sin ejecución, sello ni protocolo. Calla el hook, no una petición explícita. */
+/** `unproven`: una marca que nada de este checkout puede probar. Calla el hook, no una petición explícita. */
 export type PhaseReading = { frozen: false } | { frozen: true; state: FrozenState; unproven?: true };
 
-const SCHEMA = 'awm-phase-state/v1';
-const STATES = ['active', 'sealing', 'sealed', 'closed'] as const;
-type StoredState = (typeof STATES)[number];
+type StoredState = PhaseName;
 
 const CYCLES = ['.awm', 'evidence', 'cycles'];
 const PLANS = 'docs/plans';
-const MAX_STATE_BYTES = 4096;
 const MAX_PLAN_BYTES = 1024 * 1024;
 const frozen = (state: FrozenState): PhaseReading => ({ frozen: true, state });
 
@@ -40,20 +37,6 @@ function rootOf(cwd: string): string {
     }
 }
 
-/** El estado guardado de una ejecución; `null` si su directorio no declara ninguna fase. Lanza ante lo incoherente. */
-function storedState(directory: string, runId: string): StoredState | null {
-    const approved = leafStat(path.join(directory, 'approval.json')) !== null;
-    const content = readBounded(path.join(directory, 'state.json'), MAX_STATE_BYTES);
-    if (content === null) {
-        if (approved) throw new Error('approval without a phase state');
-        return null;
-    }
-    const raw = JSON.parse(content.toString('utf8')) as { schema?: unknown; runId?: unknown; state?: unknown } | null;
-    if (raw?.schema !== SCHEMA || raw.runId !== runId || !(STATES as readonly unknown[]).includes(raw.state)) throw new Error('invalid phase state');
-    if (raw.state === 'active' && approved) throw new Error('approved cycle still marked active');
-    return raw.state as StoredState;
-}
-
 /**
  * Un sello cuya rama ya no existe sigue siendo de este checkout si es la misma línea renombrada:
  * HEAD contiene el commit sellado y todavía no ha llegado a la base. Entregado (por merge o squash)
@@ -65,7 +48,7 @@ function renamedSeal(root: string, runId: string, branch: string): boolean {
     if (directory === null) return false;
     let commit: string | undefined;
     try {
-        const state = storedState(directory, runId);
+        const state = phaseIn(directory, runId);
         if (state !== 'sealing' && state !== 'sealed') return false;
         commit = readApproval(root, runId)?.commit;
     } catch {
@@ -107,7 +90,7 @@ function storedStates(root: string, others: ReadonlySet<string>): Map<string, St
     for (const name of fs.readdirSync(cycles)) {
         if (!isRunId(name) || others.has(name)) continue;
         const directory = safeDirectory(cycles, [name], false);
-        const state = directory === null ? null : storedState(directory, name);
+        const state = directory === null ? null : phaseIn(directory, name);
         if (state !== null) states.set(name, state);
     }
     return states;
@@ -240,16 +223,44 @@ function underRun(root: string, states: Map<string, StoredState>, run: OpenRun &
     return markedAt(root, run.base, run.plan) && sealedFor(root, states, run.plan) ? { frozen: false } : frozen('recovery');
 }
 
-/** Sin ejecución abierta gobiernan los planes que la rama marcó desde su base. */
-function withoutRun(root: string, states: Map<string, StoredState>): PhaseReading {
+/**
+ * Si este checkout guarda, o guardó, un ciclo al que pueda pertenecer el plan: un directorio de ciclo
+ * o una reserva suya que no sea de otra rama, o de cualquier rama si sella o nombra ese plan.
+ */
+function holdsCycle(root: string, others: ReadonlySet<string>, plan: string): boolean {
+    const names = (runId: string): boolean => sealedPlan(root, runId) === plan || namedPlan(root, runId) === plan;
+    const cycles = safeDirectory(root, CYCLES, false);
+    if (cycles !== null) {
+        const found = fs.readdirSync(cycles);
+        if (found.length === 0 || found.some((name) => !others.has(name) || names(name))) return true;
+    }
+    const checkout = checkoutAt(root);
+    const reservations = cyclesDir(checkout, false);
+    if (reservations === null) return false;
+    return fs.readdirSync(reservations).filter(isRunId).some((runId) => {
+        const owner = readOwner(runDir(checkout, runId), runId);
+        // Una reserva que no se lee cuenta como propia.
+        if (owner === null) return !others.has(runId);
+        return samePlace(owner.root, checkout.root) && (!others.has(runId) || names(runId));
+    });
+}
+
+/**
+ * Sin ejecución abierta gobiernan los planes que la rama marcó desde su base. Una marca de protocolo
+ * sin sello es `recovery` donde hubo un ciclo; donde nunca lo hubo (un clon, CI) no hay sello perdido
+ * que proteger: calla el hook y deniega la entrega, pero deja pedir la verificación.
+ */
+function withoutRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>): PhaseReading {
     let legacy = false;
     let unproven = false;
     const listings: Listings = new Map();
     for (const plan of repoRoot(root) === null ? [] : markedSince(root, branchBase(root), listings)) {
         if (sealedFor(root, states, plan)) continue;
         // El protocolo nuevo registra el sello antes de marcar, y una marca sin commit no acredita procedencia.
-        if (markersOf(root, plan, listings)?.protocol === true) return frozen('recovery');
-        if (markedAt(root, 'HEAD', plan)) legacy = true;
+        if (markersOf(root, plan, listings)?.protocol === true) {
+            if (holdsCycle(root, others, plan)) return frozen('recovery');
+            unproven = true;
+        } else if (markedAt(root, 'HEAD', plan)) legacy = true;
         else unproven = true;
     }
     if (unproven) return { frozen: true, state: 'recovery', unproven: true };
@@ -273,7 +284,7 @@ export function readPhaseState(cwd: string): PhaseReading {
         if (stored.has('sealing')) return frozen('sealing');
         if (stored.has('sealed')) return frozen('sealed');
         const run = currentRun(root, states, others);
-        return run === null ? withoutRun(root, states) : underRun(root, states, run);
+        return run === null ? withoutRun(root, states, others) : underRun(root, states, run);
     } catch {
         return frozen('recovery');
     }

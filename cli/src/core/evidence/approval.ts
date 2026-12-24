@@ -385,7 +385,9 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
     const started = Date.now();
     const { root, base } = custodyRoot(cwd, runId);
     return sealLocked(root, runId, (): SealOutcome => {
-        const phase = readPhaseName(root, runId);
+        let phase: PhaseName | null;
+        // Un estado que no se lee o contradice al sello no se interpreta: se sale con `reopen`.
+        try { phase = readPhaseName(root, runId); } catch { return rejected(runId, ['seal-incoherent']); }
         if (phase === 'closed') throw new AuditError('closed', 'the cycle is already closed');
         const existing = readApproval(root, runId);
         if (existing !== null) {

@@ -6,7 +6,7 @@
 import crypto from 'crypto';
 import path from 'path';
 import { AuditError, isRunId } from '../audit/schema';
-import { publishExclusive, readBounded, replaceFile, safeDirectory } from '../audit/store';
+import { publishExclusive, leafStat, readBounded, replaceFile, safeDirectory } from '../audit/store';
 import { parseJsonNoDuplicate } from '../plan/json';
 import { MAX_MANIFEST_BYTES, WORKTREE_SCHEMA, type WorktreeManifest } from './worktree-manifest';
 
@@ -102,16 +102,30 @@ export function writePhase(root: string, runId: string, state: PhaseName): void 
     replaceFile(path.join(directory, 'state.json'), `${JSON.stringify({ schema: PHASE_SCHEMA, runId, state })}\n`);
 }
 
-/** La fase guardada, `null` sin ninguna. Lanza si el archivo no es el de esta ejecución. */
-export function readPhaseName(root: string, runId: string): PhaseName | null {
-    const directory = cycleDir(root, runId, false);
-    const content = directory === null ? null : readBounded(path.join(directory, 'state.json'), 4096);
-    if (content === null) return null;
+const PHASES: readonly PhaseName[] = ['active', 'sealing', 'sealed', 'closed'];
+
+/**
+ * La fase que guarda el directorio de un ciclo, `null` sin ninguna. Lanza si el archivo no es el de
+ * esta ejecución o contradice al sello publicado. Es el único lector de `state.json`.
+ */
+export function phaseIn(directory: string, runId: string): PhaseName | null {
+    const approved = leafStat(path.join(directory, 'approval.json')) !== null;
+    const content = readBounded(path.join(directory, 'state.json'), 4096);
+    if (content === null) {
+        if (approved) throw new AuditError('invalid-state', 'approval without a phase state');
+        return null;
+    }
     const raw = JSON.parse(content.toString('utf8')) as { schema?: unknown; runId?: unknown; state?: unknown } | null;
-    if (raw?.schema !== PHASE_SCHEMA || raw.runId !== runId || !['active', 'sealing', 'sealed', 'closed'].includes(raw.state as string)) {
+    if (raw?.schema !== PHASE_SCHEMA || raw.runId !== runId || !PHASES.includes(raw.state as PhaseName)) {
         throw new AuditError('invalid-state', 'invalid phase state');
     }
+    if (raw.state === 'active' && approved) throw new AuditError('invalid-state', 'approved cycle still marked active');
     return raw.state as PhaseName;
+}
+
+export function readPhaseName(root: string, runId: string): PhaseName | null {
+    const directory = cycleDir(root, runId, false);
+    return directory === null ? null : phaseIn(directory, runId);
 }
 
 export interface ReceiptBinding { schema: typeof BINDING_SCHEMA; runId: string; phase: 'qa'; commit: string; receiptDigest: string; }

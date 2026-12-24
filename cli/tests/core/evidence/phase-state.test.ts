@@ -105,10 +105,27 @@ describe('cycle freeze reader (design 6.2)', () => {
             expect(phase()).toEqual(UNPROVEN);
         });
 
-        it('that declares the new protocol has lost its seal', () => {
+        // A fresh clone or a CI checkout of a sealed branch: nothing here can tell whether the seal was lost.
+        it('that declares the new protocol, where no cycle was ever held, leaves explicit verification possible', () => {
+            mark(NEW, PROTOCOL, QA);
+            commitAll('docs: qa');
+            expect(phase()).toEqual(UNPROVEN);
+            expect(launchBlock(repo.root)).toBeNull();
+        });
+
+        it.each([
+            ['an emptied cycle directory', () => fs.mkdirSync(path.join(repo.root, '.awm', 'evidence', 'cycles'), { recursive: true })],
+            ['a cycle directory that lost its records', () => fs.mkdirSync(directory(), { recursive: true })],
+            ['only the reservation of a closed run', () => {
+                closeRun(repo.root, execute());
+                fs.rmSync(path.join(repo.root, '.awm', 'evidence'), { recursive: true, force: true });
+            }],
+        ])('that declares the new protocol has lost its seal where %s remains', (_name, leave) => {
+            leave();
             mark(NEW, PROTOCOL, QA);
             commitAll('docs: qa');
             expect(phase()).toEqual(RECOVERY);
+            expect(launchBlock(repo.root)).toBe('recovery');
         });
 
         it('only quoting the marker inside a fence is not complete', () => {
@@ -270,8 +287,6 @@ describe('cycle freeze reader (design 6.2)', () => {
         mark(NEW, 'work', QA);
         expect(phase()).toEqual(UNPROVEN);
         expect(launchBlock(repo.root)).toBeNull();
-        mark(NEW, 'work', PROTOCOL, QA);
-        expect(launchBlock(repo.root)).toBe('recovery');
     });
 
     describe('the branch of a sealed run', () => {
@@ -290,6 +305,20 @@ describe('cycle freeze reader (design 6.2)', () => {
             expect(phase()).toEqual({ frozen: true, state: 'sealed' });
             expect(launchBlock(repo.root)).toBe('sealed');
         });
+
+        it.each([['its local seal', false], ['only its reservation', true]])(
+            'still blocks a branch stacked on it that carries the plan it sealed, known by %s', (_name, lost) => {
+                repo.git('checkout', '-q', '-b', 'feat/sealed');
+                mark(NEW, PROTOCOL, QA);
+                commitAll('docs: qa');
+                const runId = execute();
+                writeApproval(repo.root, runId, repo.git('rev-parse', 'HEAD'), NEW);
+                state('sealed', runId);
+                appendRunEvents(repo.root, runId, 'cli', [{ type: 'plan.bound', producer: 'cli', operationId: 'plan', data: { planRef: NEW } }]);
+                if (lost) fs.rmSync(path.join(repo.root, '.awm', 'evidence'), { recursive: true, force: true });
+                repo.git('checkout', '-q', '-b', 'feat/stacked');
+                expect(launchBlock(repo.root)).toBe('recovery');
+            });
 
         it('does not freeze new work on a branch cut from it', () => {
             sealedRun();

@@ -563,6 +563,18 @@ describe('native seal', () => {
     expect(read(PLAN_FILE)).toContain('awm-qa-complete');
   });
 
+  test('a published seal whose state says active is incoherent, and says how to get out', () => {
+    bothReviews();
+    seal();
+    writePhase(repo.root, repo.runId, 'active');
+
+    expect(seal({})).toMatchObject({
+      status: 'rejected', reasons: ['seal-incoherent'],
+      details: [{ reason: 'seal-incoherent', next: expect.stringContaining('awm cycle reopen') }],
+    });
+    expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: false, reasons: ['seal-lost'] });
+  });
+
   test('a held seal lock is named by its own path', () => {
     bothReviews();
     fs.mkdirSync(path.dirname(cycleFile('seal.lock')), { recursive: true });
