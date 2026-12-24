@@ -1,13 +1,13 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { approvePolicy } from '../../../src/core/model-policy/store';
 import { canonicalPolicyDigest } from '../../../src/core/model-policy/canonical';
 import { ensureMachineKey } from '../../../src/core/model-policy/machine-key';
 import { readStoredEventReceipt } from '../../../src/core/model-policy/event-store';
 import { auditLines } from '../../helpers/audit-fixture';
-import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, tempConfig, verdictOf, writtenState, type NativeRepo } from '../../helpers/native-fixture';
+import { block, CLI, cliEnv, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, tempConfig, verdictOf, writtenState, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('Claude hook to event receipt integration', () => {
     it('captures a real-format hook pair and assistant trace without paid inference', () => {
@@ -141,6 +141,32 @@ describe('Claude native verdict capture (no journal)', () => {
         const prompt = userLine(agent, `${reserved.header}\nReview slice S5.`);
         return { reserved, agent, prompt, seen: () => verdictOf(repo.root, repo.runId, reserved.dispatchId) };
     }
+
+    it('loses no verdict or event when the hooks of many children run at once', async () => {
+        const runs = Array.from({ length: 8 }, () => {
+            const run = review();
+            transcript(run.agent, [run.prompt]);
+            return run;
+        });
+        const launch = (value: unknown) => new Promise<{ status: number | null; stderr: string }>((resolve) => {
+            const child = spawn(process.execPath, [CLI, 'model-policy', 'hook-event', '--event', 'stop', '--cwd', repo.root],
+                { cwd: repo.root, env: cliEnv({ CLAUDE_CONFIG_DIR: configDir }) });
+            let stderr = '';
+            child.stderr.on('data', (chunk) => { stderr += chunk; });
+            child.on('close', (status) => resolve({ status, stderr }));
+            child.stdin.end(JSON.stringify(value));
+        });
+        // Every stop twice: a host may deliver the same event again.
+        const stops = runs.flatMap((run) => {
+            const value = payload('SubagentStop', run.agent, { agent_transcript_path: childPath(run.agent), stop_hook_active: false, last_assistant_message: block(run.reserved.dispatchId) });
+            return [launch(value), launch(value)];
+        });
+        for (const outcome of await Promise.all(stops)) expect(outcome).toEqual({ status: 0, stderr: '' });
+        expect(receiptsAt(repo.root, repo.runId)).toHaveLength(8);
+        const events = auditLines(repo.bound, repo.runId);
+        expect(events.filter((event) => event.type === 'review.end')).toHaveLength(8);
+        for (const run of runs) expect(run.seen().acceptedAsVerdict).toBe(true);
+    });
 
     it('accredits only the reserved child whose terminal block matches the dispatch', () => {
         const implementation = reserve(repo.root, repo.runId, 'claude-code', SESSION, implementationArgs);
