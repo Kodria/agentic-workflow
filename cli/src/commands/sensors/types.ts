@@ -215,13 +215,12 @@ export type SensorCheck = {
 };
 
 /**
- * Non-blocking status notes. `uncacheable-inputs` is RF-3.4; `test-baseline-refresh`
- * is RF-3.1. Neither feeds `overall`.
+ * Non-blocking status notes: `test-baseline-refresh` is RF-3.1. It does not feed `overall`.
  */
 export type SensorStatusWarning = {
     sensor: string;
     detail: string;
-    kind?: 'uncacheable-inputs' | 'test-baseline-refresh';
+    kind?: 'test-baseline-refresh';
 };
 
 export type SensorAuthority = {
@@ -257,8 +256,7 @@ export type SensorStatusResult = {
      */
     uninitialized?: Record<string, { state: string; reason: string }>;
     /**
-     * Enabled configured sensors that lack effective `inputs` and therefore are not
-     * cacheable (RF-3.4). Present only when non-empty. Does not feed `overall`.
+     * Advisories that need operator attention. Present only when non-empty. Does not feed `overall`.
      */
     warnings?: SensorStatusWarning[];
 } & Partial<SensorAuthority>;

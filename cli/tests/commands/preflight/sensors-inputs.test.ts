@@ -6,12 +6,12 @@ import { exitCodeFor, formatReport } from '../../../src/commands/preflight';
 import { computeSensorStatus } from '../../../src/commands/sensors/status';
 
 /**
- * RF-3.4 — preflight surfaces a non-blocking (advisory) warning when configured
- * enabled sensors lack effective `inputs`. Opt-out / native-gate must stay quiet.
- * RF-3.1 `test-baseline-refresh` warnings share the status channel but must not
- * become sensors-inputs (kind filter kill).
+ * No result is reused (CAC-01), so preflight has nothing to ask a project about sensor `inputs`.
+ * RF-3.1 `test-baseline-refresh` warnings share the status channel and are unaffected.
  */
-describe('preflight sensors-inputs warning (RF-3.4)', () => {
+describe('preflight asks for no sensor inputs', () => {
+    const PROMISE_OF_REUSE = /sensors-inputs|cacheable|reuse|effective inputs|declare inputs/i;
+
     const dirs: string[] = [];
     const homes: string[] = [];
     let previousHome: string | undefined;
@@ -78,46 +78,26 @@ describe('preflight sensors-inputs warning (RF-3.4)', () => {
         };
     }
 
-    it('emits an advisory sensors-inputs warning when an enabled sensor lacks inputs', async () => {
-        const dir = project({ manifest: onlyProjectSensor() });
+    it.each([
+        ['without patterns', {}],
+        ['with patterns', { inputs: ['**/*.ts'] }],
+        ['that is disabled', { enabled: false }],
+    ])('adds no check or remedy for a sensor %s', async (_name, extra) => {
+        const dir = project({ manifest: onlyProjectSensor(extra) });
 
         const report = await preflight(dir);
 
         expect(report.status).toBe('ready');
         expect(exitCodeFor(report)).toBe(0);
-        expect(check(report, 'sensors-inputs')).toMatchObject({
-            ok: false,
-            advisory: true,
-            detail: expect.stringMatching(/custom/i),
-            remedy: expect.stringMatching(/inputs|cache/i),
-        });
-        expect(check(report, 'sensors-inputs')!.detail).toMatch(/not cacheable|no effective inputs|lacks inputs/i);
-        expect(formatReport(report)).toMatch(/⚠.*sensors-inputs/s);
-    });
-
-    it('omits sensors-inputs when every enabled sensor has effective inputs', async () => {
-        const dir = project({ manifest: onlyProjectSensor({ inputs: ['**/*.ts'] }) });
-
-        const report = await preflight(dir);
-
-        expect(report.status).toBe('ready');
         expect(check(report, 'sensors-inputs')).toBeUndefined();
-    });
-
-    it('does not warn for disabled sensors that lack inputs', async () => {
-        const dir = project({
-            manifest: onlyProjectSensor({ enabled: false }),
-        });
-
-        const report = await preflight(dir);
-
-        expect(check(report, 'sensors-inputs')).toBeUndefined();
+        expect(JSON.stringify(report.checks)).not.toMatch(PROMISE_OF_REUSE);
+        expect(formatReport(report)).not.toMatch(PROMISE_OF_REUSE);
     });
 
     it.each([
         ['native-gate', 'CI is authoritative.', 'native_gate'],
         ['opt-out', 'No local gate.', 'ungated'],
-    ] as const)('emits no sensors-inputs warning for v3 %s', async (mode, reason, status) => {
+    ] as const)('adds no check for v3 %s', async (mode, reason, status) => {
         const dir = project({
             manifest: { schemaVersion: 3, mode, reason },
         });
@@ -128,9 +108,7 @@ describe('preflight sensors-inputs warning (RF-3.4)', () => {
         expect(check(report, 'sensors-inputs')).toBeUndefined();
     });
 
-    it('omits sensors-inputs when status warnings are only RF-3.1 test-baseline-refresh (kind filter kill)', async () => {
-        // test has effective inputs → no RF-3.4 uncacheable warning; empty baseline → RF-3.1 only.
-        // Removing checkSensorsInputs' kind filter would mis-fire sensors-inputs on this fixture.
+    it('keeps the RF-3.1 test-baseline-refresh warning on status, without turning it into a preflight check', async () => {
         const dir = project({
             bins: ['jest'],
             manifest: {
@@ -142,24 +120,19 @@ describe('preflight sensors-inputs warning (RF-3.4)', () => {
                         enabled: true,
                         command: { executable: 'jest', resolution: 'node-modules-bin', args: ['--json'] },
                         formatter: 'test',
-                        inputs: ['**/*.test.ts'],
                     },
                 },
             },
         });
 
         const status = await computeSensorStatus(dir);
-        expect(status.warnings?.length).toBeGreaterThan(0);
-        expect(status.warnings!.every(entry => entry.kind === 'test-baseline-refresh')).toBe(true);
-        expect(status.warnings).toEqual(expect.arrayContaining([
-            expect.objectContaining({ sensor: 'test', kind: 'test-baseline-refresh' }),
-        ]));
+        expect(status.warnings).toEqual([expect.objectContaining({ sensor: 'test', kind: 'test-baseline-refresh' })]);
 
         const report = await preflight(dir);
 
         expect(report.status).toBe('ready');
         expect(exitCodeFor(report)).toBe(0);
         expect(check(report, 'sensors-inputs')).toBeUndefined();
-        expect(formatReport(report)).not.toMatch(/sensors-inputs/);
+        expect(formatReport(report)).not.toMatch(PROMISE_OF_REUSE);
     });
 });
