@@ -5,7 +5,7 @@
 // que la entrega sigue intacta. Nada aquí borra, mueve ni ejecuta.
 import path from 'path';
 import { checkoutAt } from '../audit/custody';
-import { readBounded, replaceFile, toLf } from '../audit/store';
+import { readBounded, replaceFile } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { appendMarker } from './approval';
 import { readApproval } from './approval-record';
@@ -48,7 +48,7 @@ export function finishPhase(cwd: string, runId: string, phase: 'docs', now: () =
     if (ref === undefined) return { status: 'rejected', reasons: ['no-bound-plan'] };
     if (!isRegularFileInside(root, ref)) return { status: 'rejected', reasons: ['plan-changed'] };
     const file = path.join(root, ...ref.split('/'));
-    const current = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
+    const current = readBounded(file, MAX_PLAN_BYTES)!.toString('utf8');
     if (!markersIn(current).qa) return { status: 'rejected', reasons: ['qa-marker-missing'] };
     if (markerPhases(current).includes(phase)) return { status: 'applied', path: ref };
     const marked = appendMarker(current, phase, now().toISOString().slice(0, 10));

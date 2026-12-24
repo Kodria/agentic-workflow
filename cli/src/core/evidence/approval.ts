@@ -32,7 +32,7 @@ import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
 import { consumeVerdict } from './dispatch-store';
 import { boundRun, listRecords, readDispatch, recordDir, type DispatchRecord } from './dispatch-record';
-import { QA_MARKER, markerLine, markersIn } from './plan-markers';
+import { markerLine, markersIn, withoutQaMarkers } from './plan-markers';
 import { captureWorktree } from './worktree-manifest';
 import { policyAt } from './write-policy';
 
@@ -265,7 +265,8 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
  */
 export function appendMarker(current: string, phase: 'qa' | 'docs', date: string): string {
     const marker = markerLine(phase, date);
-    return current.endsWith('\n') ? `${current}${marker}\n` : `${current}\n${marker}`;
+    const end = current.includes('\r\n') ? '\r\n' : '\n';
+    return current.endsWith('\n') ? `${current}${marker}${end}` : `${current}${end}${marker}`;
 }
 
 /** Añade el marcador de QA al plan sellado, una sola vez y solo sobre el contenido que se selló. */
@@ -274,9 +275,11 @@ function markPlan(root: string, approval: Approval): string | null {
     if (plan === null || plan.marked) return null;
     if (!isRegularFileInside(root, plan.ref)) return 'the bound plan is no longer a regular file: the QA marker was not written';
     const file = path.join(root, ...plan.ref.split('/'));
-    const current = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
+    // Se escribe sobre los bytes del disco, con sus finales de línea; se compara sin ellos.
+    const bytes = readBounded(file, MAX_PLAN_BYTES)!;
+    const current = bytes.toString('utf8');
     if (markersIn(current).qa) return null;
-    if (current !== contentAt(root, approval.commit, plan.ref)) return 'the bound plan changed after the seal: the QA marker was not written';
+    if (toLf(bytes).toString('utf8') !== contentAt(root, approval.commit, plan.ref)) return 'the bound plan changed after the seal: the QA marker was not written';
     const marked = appendMarker(current, 'qa', approval.sealedAt.slice(0, 10));
     if (!markersIn(marked).qa) return 'the plan ends inside a code fence: the QA marker was not written';
     replaceFile(file, marked, 0o644);
@@ -412,9 +415,8 @@ export function reopenCycle(cwd: string, runId: string): { state: 'active'; mark
         let markerRemoved = false;
         if (plan !== undefined && isRegularFileInside(root, plan) && !markersIn(contentAt(root, base, plan) ?? '').qa) {
             const file = path.join(root, ...plan.split('/'));
-            const text = toLf(readBounded(file, MAX_PLAN_BYTES)!).toString('utf8');
-            const kept = text.split('\n').filter((line) => !QA_MARKER.test(line)).join('\n');
-            if (markersIn(text).qa) { replaceFile(file, kept, 0o644); markerRemoved = true; }
+            const text = readBounded(file, MAX_PLAN_BYTES)!.toString('utf8');
+            if (markersIn(text).qa) { replaceFile(file, withoutQaMarkers(text), 0o644); markerRemoved = true; }
         }
         writePhase(root, runId, 'active');
         return { state: 'active', markerRemoved } as const;

@@ -20,6 +20,16 @@ export function markersIn(text: string): { qa: boolean; protocol: boolean } {
     return found;
 }
 
+/** El texto sin sus líneas de marca de QA. Las citadas en un bloque de código y los finales de línea quedan como están. */
+export function withoutQaMarkers(text: string): string {
+    let fenced = false;
+    return text.split(/(?<=\n)/).filter((line) => {
+        const body = line.replace(/\r?\n$/, '');
+        if (/^\s*(?:```|~~~)/.test(body)) { fenced = !fenced; return true; }
+        return fenced || !QA_MARKER.test(body);
+    }).join('');
+}
+
 /** Las fases marcadas, una por línea de marca fuera de los bloques de código. */
 export function markerPhases(text: string): string[] {
     let fenced = false;

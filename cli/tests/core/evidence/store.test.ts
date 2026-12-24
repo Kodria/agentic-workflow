@@ -10,6 +10,7 @@ import { closeRun } from '../../../src/core/audit/binding';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
 import { readPhaseName, writePhase } from '../../../src/core/evidence/approval-record';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { finishPhase } from '../../../src/core/evidence/post-qa';
 import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
 import { executionPlanDigest } from '../../../src/core/plan/identity';
 import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
@@ -569,6 +570,22 @@ describe('native seal', () => {
 
     expect(() => seal()).toThrow(`.awm/evidence/cycles/${repo.runId}/seal.lock`);
   }, 30_000);
+
+  test('marks and reopens a CRLF plan without rewriting its lines or its quoted examples', () => {
+    const original = ['# Feature', '', '```markdown', '<!-- awm-qa-complete: 2000-01-01 -->', '```', '', '- [x] work', ''].join('\r\n');
+    write(PLAN_FILE, original);
+    commit('docs: plan');
+    bothReviews();
+    const mark = (phase: string): string => `<!-- awm-${phase}-complete: ${new Date().toISOString().slice(0, 10)} -->\r\n`;
+
+    expect(seal()).toMatchObject({ status: 'sealed' });
+    expect(read(PLAN_FILE)).toBe(`${original}${mark('qa')}`);
+    expect(finishPhase(repo.root, repo.runId, 'docs')).toMatchObject({ status: 'applied' });
+    expect(read(PLAN_FILE)).toBe(`${original}${mark('qa')}${mark('docs')}`);
+
+    expect(reopenCycle(repo.root, repo.runId)).toEqual({ state: 'active', markerRemoved: true });
+    expect(read(PLAN_FILE)).toBe(`${original}${mark('docs')}`);
+  });
 
   test('without any accredited return there is no seal, and nothing freezes', () => {
     expect(seal()).toEqual(rejected('verdicts-missing'));
