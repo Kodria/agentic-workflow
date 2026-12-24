@@ -647,6 +647,20 @@ describe('native seal', () => {
     expect(phaseIs()).toEqual({ frozen: false });
   });
 
+  test('an existing seal is resumed only for the history it sealed, and reports whether it still delivers', () => {
+    bothReviews();
+    expect(seal().status).toBe('sealed');
+
+    write('src/app.ts', 'export const app = 9;\n');
+    const changed = runCli(['cycle', 'seal', '--run', repo.runId], repo.root);
+    expect(changed.status).toBe(1);
+    expect(JSON.parse(changed.stdout)).toMatchObject({ status: 'sealed', recovered: true, delivery: { canDeliver: false, reasons: ['technical-change'] } });
+
+    repo.git('checkout', '-q', '--', 'src/app.ts');
+    repo.git('commit', '-q', '--amend', '--allow-empty', '-m', 'rewritten');
+    expect(seal({})).toEqual({ status: 'rejected', reasons: ['history-rewritten'] });
+  });
+
   test('without a plan no marker is written, and the CLI reports a rejection with a non-zero exit', () => {
     const rejectedRun = runCli(['cycle', 'seal', '--run', repo.runId], repo.root);
     expect(rejectedRun.status).toBe(1);

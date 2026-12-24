@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import { AuditError, isRunId } from '../../core/audit/schema';
 import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/approval';
 import { readPhaseState } from '../../core/evidence/phase-state';
+import { verifyDelivery } from '../../core/evidence/delivery';
 import { applyPatch, finishPhase, type PostQaOutcome } from '../../core/evidence/post-qa';
 import { MAX_POLICY_BYTES, MAX_WRITE_BYTES, acceptPolicy, proposePolicy } from '../../core/evidence/write-policy';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
@@ -94,7 +95,11 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
                 return;
             }
             for (const warning of outcome.warnings) process.stderr.write(`awm cycle seal: warning: ${warning}\n`);
-            emit(sealReport(outcome));
+            if (!outcome.recovered) return emit(sealReport(outcome));
+            // Un sello que ya existía no dice nada de lo ocurrido después: se comprueba y se informa.
+            const { canDeliver, reasons } = verifyDelivery(process.cwd(), run(options.run));
+            emit({ ...sealReport(outcome), delivery: { canDeliver, reasons } });
+            if (!canDeliver) process.exitCode = 1;
         }));
 
     const outcome = (result: PostQaOutcome): void => {

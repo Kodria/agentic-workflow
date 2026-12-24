@@ -14,7 +14,7 @@ import { operationOf } from '../audit/events';
 import { AuditError, sha256 } from '../audit/schema';
 import { readBounded, replaceFile, toLf, withLock } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
-import { currentBranch, headSha, runGit, runGitBytes } from '../changes/git';
+import { currentBranch, headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
@@ -284,6 +284,10 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
         const existing = readApproval(root, runId);
         if (existing !== null) {
             if (phase !== 'sealing' && phase !== 'sealed') return { status: 'rejected', reasons: ['seal-incoherent'] } as const;
+            // Se retoma la transacción, sin juzgar de nuevo: basta que siga siendo este checkout y esta historia.
+            if (existing.rootDigest !== rootDigest(root)) return { status: 'rejected', reasons: ['seal-foreign-checkout'] } as const;
+            const head = headSha(root);
+            if (head === null || !isAncestor(root, existing.commit, head)) return { status: 'rejected', reasons: ['history-rewritten'] } as const;
             return finish(root, existing, true);
         }
         if (phase === 'sealed') return { status: 'rejected', reasons: ['seal-lost'] } as const;
