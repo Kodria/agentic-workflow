@@ -107,8 +107,14 @@ function line(value: string, flag: string): string {
     }
     return value;
 }
-/** Un nombre de archivo de git es entrada no confiable: con controles se escribe escapado. */
-const printable = (file: string): string => (/[\u0000-\u001f\u007f\u2028\u2029]/.test(file) ? JSON.stringify(file) : file);
+/**
+ * Nombres, rutas, refs y texto de documentos son entrada no confiable. Todo lo que parte una
+ * línea o no se ve se escribe escapado, para que nada pueda pasar por un campo de la cápsula.
+ */
+const printable = (text: string): string => text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+/** Un nombre así no se pone en una orden: escapado ya no nombraría su archivo. */
+const UNNAMEABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const shellQuoted = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 const indented = (text: string): string[] => text.split('\n').filter((row) => row.trim() !== '').map((row) => `  ${row}`);
 
@@ -401,7 +407,12 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                 triggers.add(TRIGGERS.find((trigger) => slice.fallback.includes(trigger)) ?? 'uncertain-cross-cutting-impact');
             }
             if (changed.some((file) => ROOT_CONFIGURATION.test(file))) triggers.add('root-configuration');
+            // Con archivos vedados el diff se pide por los visibles: excluirlos obligaría a nombrarlos.
+            const visible = changed.filter(disclosed);
+            const byName = visible.length !== changed.length;
+            const unnameable = byName && visible.some((file) => UNNAMEABLE.test(file));
             if (role !== 'implementer') {
+                if (unnameable) triggers.add('malformed-or-missing-evidence');
                 // Sin diff no hay nada que examinar; sin base declarada no se sabe qué parte es del slice.
                 if (!changed.some(disclosed)) triggers.add('malformed-or-missing-evidence');
                 if (request.slice !== undefined && declaredBase === undefined && head !== run.base) triggers.add('uncertain-cross-cutting-impact');
@@ -420,8 +431,8 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                     scope, slices: plan.manifest.slices, sources: plan.manifest.sources,
                 });
                 if (repair.widen || request.journal?.beyondTask) triggers.add('uncertain-cross-cutting-impact');
-                evidence.push(`cause: ${cause}`, ...repair.delta.filter(disclosed).map((file) => `delta: ${printable(file)}`),
-                    ...repair.consumers.filter(disclosed).map((file) => `consumer: ${printable(file)}`));
+                evidence.push(`cause: ${cause}`, ...repair.delta.filter(disclosed).map((file) => `delta: ${file}`),
+                    ...repair.consumers.filter(disclosed).map((file) => `consumer: ${file}`));
             }
 
             const extra = retrieved.map((item) => item.requirement).filter((id): id is string => id !== null && !requirements.includes(id));
@@ -468,19 +479,17 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                     surfaces.push(...indented(subsection(sectionOf(plan, slice), 'Surfaces')));
                     surfaces.push(`  depends on: ${slice.dependsOn.length === 0 ? 'none' : slice.dependsOn.join(', ')}`);
                 }
-            } else surfaces.push(...changed.filter(disclosed).map((file) => `  ${printable(file)}`));
+            } else surfaces.push(...visible.map((file) => `  ${file}`));
 
             evidence.unshift(`base: ${base}`, `candidate: ${candidate}`);
-            if (role !== 'implementer') {
-                // Con archivos vedados el diff se pide por los visibles: excluirlos obligaría a nombrarlos.
-                const visible = changed.filter(disclosed);
-                const paths = visible.length === changed.length ? '' : ` -- ${visible.map((file) => shellQuoted(`:(literal)${file}`)).join(' ')}`;
-                if (visible.length > 0 || changed.length === 0) evidence.push(`diff: git diff ${base}${paths} and git diff --cached ${base}${paths}; new files are listed in surfaces`);
+            if (role !== 'implementer' && !unnameable && (visible.length > 0 || changed.length === 0)) {
+                const paths = byName ? ` -- ${visible.map((file) => shellQuoted(`:(literal)${file}`)).join(' ')}` : '';
+                evidence.push(`diff: git diff ${base}${paths} and git diff --cached ${base}${paths}; new files are listed in surfaces`);
             }
             const commandIds = [...new Set(allow.scope === 'slice' ? slices.flatMap((slice) => [...slice.redCommands, ...slice.greenCommands]) : plan.manifest.closureCommands)];
             for (const id of commandIds) {
                 const command = plan.manifest.commands.find((item) => item.id === id)!;
-                evidence.push(`verification: ${id} | ${printable([command.program, ...command.args].join(' '))}`);
+                evidence.push(`verification: ${id} | ${[command.program, ...command.args].join(' ')}`);
             }
             if (role === 'code-quality') {
                 evidence.push(`sensors: ${isRegularFileInside(run.root, '.awm/sensors.json') ? `awm sensors run --slice --base ${base}` : 'not configured'}`);
@@ -490,11 +499,11 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             for (const artifact of request.design ?? []) evidence.push(`design | ${artifact} | ${fileDigest(path.resolve(run.root, artifact))}`);
 
             const field = (name: string, lines: readonly string[], empty: string): string =>
-                (lines.length === 0 ? `${name}: ${empty}` : `${name}:\n${lines.join('\n')}`);
+                (lines.length === 0 ? `${name}: ${empty}` : `${name}:\n${lines.map(printable).join('\n')}`);
             const text = [
                 '## Evidence Capsule v1',
                 `role: ${role}`,
-                `scope: ${scope}`,
+                `scope: ${printable(scope)}`,
                 field('requirements', requirementLines.lines, 'n/a'),
                 field('surfaces', surfaces, 'none'),
                 field('sources', [...initialLines, ...(retrievedLines.length === 0 ? [] : ['retrieved:', ...retrievedLines])], 'none'),
