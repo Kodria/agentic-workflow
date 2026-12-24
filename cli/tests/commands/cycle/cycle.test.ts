@@ -96,7 +96,7 @@ test('a filesystem failure is reported by its code, never by its path', async ()
     expect(result.err).not.toContain(repo.root);
 });
 
-test('the real program registers the four verbs of the S4 interface', () => {
+test('the real program registers the S4 verbs and the dispatch verbs of native capture', () => {
     const cycleCommand = realProgram.commands.find((command) => command.name() === 'cycle')!;
-    expect(cycleCommand.commands.map((command) => command.name()).sort()).toEqual(['bind', 'observe', 'open', 'resume']);
+    expect(cycleCommand.commands.map((command) => command.name()).sort()).toEqual(['bind', 'observe', 'open', 'reserve', 'resume', 'verdict']);
 });
