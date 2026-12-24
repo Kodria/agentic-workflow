@@ -16,6 +16,7 @@ import { registerPlanCommand } from '../../../src/commands/plan';
 import { validatePlanFile } from '../../../src/core/plan/validate';
 import { claudeEntryEvent } from '../../../src/commands/hooks/claude';
 import { issueEntryReceipt } from '../../../src/core/currentness/entry';
+import { makeRequestRepo } from '../../helpers/request-fixture';
 
 // Only `execSync` (used by `resolveOnPath` to check for `gh`/`glab`) is mocked — `git
 // remote get-url origin` runs for real via `execFileSync` against real tmpdir git repos,
@@ -378,7 +379,7 @@ describe('preflight', () => {
 
         const report = await preflight(dir, { verifySensors: true, requireCurrent: true });
 
-        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true });
+        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true, requestedBy: 'preflight' });
         expect(mockCheckCurrentness).toHaveBeenCalledWith(dir);
         expect(report.checks).toEqual(expect.arrayContaining([
             expect.objectContaining({ id: 'sensors-execution', ok: true }),
@@ -405,7 +406,7 @@ describe('preflight', () => {
 
         const report = await preflight(dir, { verifySensors: true });
 
-        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true });
+        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true, requestedBy: 'preflight' });
         expect(report.status).toBe('degraded');
         expect(check(report, 'sensors-execution')).toMatchObject({
             ok: false,
@@ -1212,5 +1213,24 @@ describe('entry currentness in preflight and admission (VAL-01)', () => {
         expect(report.entry).toMatchObject({ accepted: false, state: 'unverified', reason: 'current-state-unobservable' });
         f.edit();
         expect((await preflight(path.join(f.base, 'missing'))).entry).toMatchObject({ reloadRequired: true });
+    });
+});
+
+describe('preflight sensor verification keeps the cause of each request (CAC-05)', () => {
+    it('records requester, cause and process for each verification without touching the tree', async () => {
+        const repo = makeRequestRepo();
+        try {
+            mockRunSensors.mockImplementation(jest.requireActual('../../../src/commands/sensors/run').runSensors);
+
+            await preflight(repo.root, { verifySensors: true });
+            await preflight(repo.root, { verifySensors: true });
+
+            const expected = { checkId: 'unit', command: 'preflight', result: 'pass', reason: 'unknown-inputs', detail: 'no-input-contract', process: true, scope: 'full' };
+            expect(repo.records()).toMatchObject([expected, expected]);
+            expect(repo.status()).toBe('');
+        } finally {
+            mockRunSensors.mockReset();
+            repo.cleanup();
+        }
     });
 });

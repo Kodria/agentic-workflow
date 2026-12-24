@@ -16,6 +16,7 @@ import {
   writeMechanicalRunEvidence,
 } from '../../core/evidence/mechanical-run';
 import { decideReuse, type ReuseDecision } from '../../core/evidence/eligibility';
+import { checksRequested } from '../../core/audit/events';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch, listEntries } from '../../core/ledger/store';
 import type { JournalState } from '../../core/journal/types';
@@ -215,7 +216,7 @@ function captureChild(
   argv: string[],
   cwd: string,
   timeoutMs: number = DEFAULT_EVIDENCE_TIMEOUT_MS,
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+): Promise<{ exitCode: number; stdout: string; stderr: string; started: boolean }> {
   if (!Array.isArray(argv) || argv.length === 0) throw new Error('command argv is required');
   if (argv.some((a) => typeof a !== 'string' || a.includes('\0'))) throw new Error('argv is invalid');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error('timeoutMs must be a positive safe integer');
@@ -234,7 +235,7 @@ function captureChild(
         detached: !isWindowsNative(),
       });
     } catch {
-      resolve({ exitCode: 127, stdout: '', stderr: '' });
+      resolve({ exitCode: 127, stdout: '', stderr: '', started: false });
       return;
     }
     const stdoutChunks: Buffer[] = [];
@@ -243,6 +244,8 @@ function captureChild(
     let stderrBytes = 0;
     let settled = false;
     let timedOut = false;
+    let started = false;
+    child.on('spawn', () => { started = true; });
     const take = (chunks: Buffer[], seen: { n: number }, chunk: Buffer): void => {
       if (seen.n >= MAX_CAPTURE_BYTES) return;
       const piece = chunk.subarray(0, MAX_CAPTURE_BYTES - seen.n);
@@ -263,6 +266,7 @@ function captureChild(
         exitCode: timedOut ? 124 : exitCode,
         stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8'),
         stderr: Buffer.concat(stderrChunks, stderrBytes).toString('utf8'),
+        started,
       });
     };
     let killTimer: ReturnType<typeof setTimeout> = setTimeout(() => {}, 0);
@@ -347,11 +351,14 @@ export async function runEvidenceRun(input: {
       scope: { declared, resolved },
     });
     const receiptPath = writeMechanicalRunEvidence(rootReal, sealed);
+    checksRequested(rootReal, 'evidence-run', [{ name: 'evidence-run', result: child.exitCode === 0 ? 'pass' : 'fail', ...causeOf(decideReuse({ control: 'command' })), process: child.started, durationMs }]);
     return { code: child.exitCode, stdout: `${receiptPath}\n`, stderr: '', receiptPath };
   } catch (error) {
     return { code: 2, stdout: '', stderr: `awm evidence run: ${(error as Error).message}\n` };
   }
 }
+
+const causeOf = (decision: ReuseDecision) => ({ reason: decision.reason, ...('detail' in decision ? { detail: decision.detail } : {}) });
 
 export type EvidenceVerifyResult = {
   code: 0 | 2;
@@ -429,7 +436,10 @@ export function runEvidenceVerify(input: {
     }
     const currentDigest = computeCandidateContentDigest(rootReal, scopePaths);
     if (currentDigest !== evidence.candidate.contentDigest) return mismatch('contentDigest');
-    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '', reuse: decideReuse({ control: 'command' }) };
+    const reuse = decideReuse({ control: 'command' });
+    // `match` says the receipt corresponds; why it does not stand for a new run goes to the run's record (CAC-05).
+    checksRequested(rootReal, 'evidence-verify', [{ name: 'evidence-verify', result: 'skipped', ...causeOf(reuse), process: false }]);
+    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '', reuse };
   } catch (error) {
     return mismatch(/integrity/i.test((error as Error).message) ? 'integrity' : 'absent');
   }

@@ -1,4 +1,6 @@
 import { admitPlan, sanitizeAdmissionReport } from '../../../src/core/admission';
+import { admitRegistryPlan } from '../../../src/core/admission/registry-contracts';
+import { makeRequestRepo } from '../../helpers/request-fixture';
 import type { PlanValidationReport } from '../../../src/core/plan/types';
 import { emptyState } from '../../../src/core/journal/types';
 import type { ApprovedPolicy, CapabilityReceipt, RuntimeKey } from '../../../src/core/model-policy/types';
@@ -444,5 +446,22 @@ describe('admitPlan: el CLI atrasado avisa, los contratos consumidos bloquean', 
             verifySensors: true, sensors: { overall: 'fail', sensors: [] } as any,
         });
         expect(report).toMatchObject({ state: 'blocked', sensors: 'fail', cliCurrentness: 'stale' });
+    });
+});
+
+describe('registry admission keeps the cause of its sensor request (CAC-05)', () => {
+    const plan: PlanValidationReport = {
+        state: 'valid', schema: 'compact-slices/v1', planDigest: 'a'.repeat(64),
+        manifest: { schema: 'compact-slices/v1', planId: 'cause', requirements: [], sources: [], commands: [], closureCommands: [], slices: [] },
+    };
+
+    it('runs read-only as its own request and leaves the observed tree untouched', async () => {
+        const repo = makeRequestRepo();
+        try {
+            await admitRegistryPlan({ plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true }, { listRegistries: () => [] });
+
+            expect(repo.records()).toMatchObject([{ checkId: 'unit', command: 'admission', result: 'pass', reason: 'unknown-inputs', process: true }]);
+            expect(repo.status()).toBe('');
+        } finally { repo.cleanup(); }
     });
 });

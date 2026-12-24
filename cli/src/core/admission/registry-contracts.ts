@@ -11,6 +11,7 @@ import { cliVersion } from '../cli-version';
 import { compareSemver } from '../versioning';
 import { checkCurrentness } from '../currentness/check';
 import { runSensors } from '../../commands/sensors/run';
+import { checksRequested } from '../audit/events';
 import type { RunOutput } from '../../commands/sensors/types';
 import { admitPlan, type AdmissionInput, type AdmissionReport } from './index';
 import { inodeIdentityFragment, isObservableInode } from '../fs-identity';
@@ -259,7 +260,11 @@ export async function admitRegistryPlan(input: AdmissionInput, dependencies: Reg
     generationBound = input.sensors === undefined && hasOwnedGenerationAdmission(input);
     const sensors = input.verifySensors ? input.sensors ?? (generationBound
         ? { sensors: [], overall: 'pass' as const, reason: 'generation-bound-admission' }
-        : await (dependencies.runSensors ?? runSensors)({ cwd: input.cwd, all: true, readOnly: true })) : undefined;
+        : await (dependencies.runSensors ?? runSensors)({ cwd: input.cwd, all: true, readOnly: true, requestedBy: 'admission' })) : undefined;
+    // Approving on the launched generation's evidence runs nothing; the run's record says so (CAC-05).
+    if (input.verifySensors && generationBound) {
+        checksRequested(input.cwd, 'admission', [{ name: 'sensor-gate', result: 'skipped', reason: 'deferred', detail: 'generation-bound', process: false }]);
+    }
     sensorClosurePolicy = registryOptOutPolicy(sensors);
     if (input.requireCurrent && input.verifySensors) {
         if (!refresh()) return compose({ currentness, sensors });

@@ -164,7 +164,7 @@ export function registerSensorsCommand(program: Command): void {
         .description('snapshot current findings as accepted — sensors then fail only on NEW ones')
         .action(async () => {
             const manifestDir = findManifestDir(process.cwd());
-            const output = await runSensors({ all: true, ignoreBaseline: true });
+            const output = await runSensors({ all: true, ignoreBaseline: true, requestedBy: 'baseline' });
             const baseline = buildBaseline(output.sensors.map(s => ({ name: s.name, errors: s.errors })));
             const writeDir = manifestDir ?? process.cwd();
             writeBaseline(writeDir, baseline);

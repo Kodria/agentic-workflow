@@ -4,6 +4,7 @@ import path from 'path';
 import http from 'http';
 import { execFileSync } from 'child_process';
 import { runEvidenceRun, runEvidenceVerify } from '../../../src/commands/evidence';
+import { makeRequestRepo } from '../../helpers/request-fixture';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], {
@@ -295,5 +296,24 @@ describe('awm evidence verify (RF-3.9 / P7, RF-E.1)', () => {
         'argv', 'candidate', 'cwd', 'durationMs', 'exitCode', 'id', 'integrityDigest', 'ranAt', 'resultSummary', 'schema', 'scope',
       ]);
     });
+  });
+});
+
+describe('awm evidence requests keep their cause (CAC-02, CAC-05)', () => {
+  test('a run and a verification are each recorded; match keeps its output and the tree stays clean', async () => {
+    const repo = makeRequestRepo();
+    try {
+      const argv = [process.execPath, '-e', 'process.exit(3)'];
+      const run = await runEvidenceRun({ root: repo.root, argv });
+      const before = repo.status();
+      const verified = runEvidenceVerify({ root: repo.root, receiptPath: run.receiptPath!, expectArgv: argv });
+
+      expect(JSON.parse(verified.stdout)).toEqual({ status: 'match' });
+      expect(repo.records()).toMatchObject([
+        { checkId: 'evidence-run', command: 'evidence-run', result: 'fail', reason: 'unknown-inputs', detail: 'arbitrary-command', process: true },
+        { checkId: 'evidence-verify', command: 'evidence-verify', result: 'skipped', reason: 'unknown-inputs', detail: 'arbitrary-command', process: false },
+      ]);
+      expect(repo.status()).toBe(before);
+    } finally { repo.cleanup(); }
   });
 });

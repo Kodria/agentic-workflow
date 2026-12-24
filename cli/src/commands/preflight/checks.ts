@@ -444,7 +444,7 @@ function executionRemedy(output: Awaited<ReturnType<typeof runSensors>>): string
 /** Run the full read-only sensor gate and reject every verdict except `pass`. */
 export async function checkSensorExecution(cwd: string): Promise<PreflightCheck> {
     try {
-        const output = await runSensors({ cwd, all: true });
+        const output = await runSensors({ cwd, all: true, requestedBy: 'preflight' });
         if (output.overall === 'pass') {
             const invalid = output.invalidEntries ?? [];
             if (invalid.length > 0) {
