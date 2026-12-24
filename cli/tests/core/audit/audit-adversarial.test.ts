@@ -9,7 +9,7 @@ import { appendSessionEvents, bindSession, resolveSession } from '../../../src/c
 import { attributableAuditFiles, readRun } from '../../../src/core/audit/read';
 import * as custody from '../../../src/core/audit/custody';
 import { makeNativeRepo } from '../../helpers/native-fixture';
-import { looksSecret, sanitizeBranch } from '../../../src/core/audit/schema';
+import { MAX_EVENTS, looksSecret, sanitizeBranch } from '../../../src/core/audit/schema';
 import { withLock } from '../../../src/core/audit/store';
 import { projectFlow } from '../../../src/core/process/flow-selection';
 import type { FlowDefinition } from '../../../src/core/process/flow-index';
@@ -581,4 +581,47 @@ describe('the audit files a fingerprint may discount (design 9)', () => {
         expect(files).toHaveLength(256);
         expect(files).toContain(current());
     });
+});
+
+describe('held records stay inside the log cap', () => {
+    const facts = (batch: number) => Array.from({ length: 64 }, (_, index) => check(`held-${batch}-${index}`));
+    const heldPath = (runId: string): string => path.join(commonCycleDir(repo.root, runId), 'held.jsonl');
+    const count = (file: string): number => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
+
+    test('recording is refused before the pending facts can fill the log', () => {
+        const runId = bound();
+        let refused: unknown;
+        for (let batch = 0; batch < 157 && refused === undefined; batch++) {
+            try { appendRunEvents(repo.root, runId, 'cli', facts(batch), { held: true }); } catch (error) { refused = error; }
+        }
+        expect(refused).toMatchObject({ code: 'limit-exceeded' });
+        const held = count(heldPath(runId));
+
+        resumeRun(repo.root, runId);
+        observeEvent(repo.root, runId, check('ordinary'));
+
+        expect(fs.existsSync(heldPath(runId))).toBe(false);
+        expect(count(auditFile(repo.root, runId))).toBeGreaterThan(held);
+        expect(count(auditFile(repo.root, runId))).toBeLessThan(MAX_EVENTS);
+    }, 120_000);
+
+    test('a pending file already over the cap drains what fits and never fails an ordinary event', () => {
+        const runId = bound();
+        appendRunEvents(repo.root, runId, 'cli', [check('seed')], { held: true });
+        const line = fs.readFileSync(heldPath(runId), 'utf8');
+        fs.writeFileSync(heldPath(runId), Array.from({ length: MAX_EVENTS + 48 }, (_, index) => line.replace('seed', `seed-${index}`)).join(''));
+
+        resumeRun(repo.root, runId);
+        const first = count(auditFile(repo.root, runId));
+        observeEvent(repo.root, runId, check('ordinary-1'));
+        resumeRun(repo.root, runId);
+        closeRun(repo.root, runId);
+
+        expect(first).toBeLessThan(MAX_EVENTS);
+        expect(count(auditFile(repo.root, runId))).toBe(first + 2);
+        // What did not fit is not lost: it stays pending and visible.
+        const pending = count(heldPath(runId));
+        expect(pending).toBeGreaterThan(48);
+        expect(readRun(repo.root, runId).events).toHaveLength(first + 2 + pending);
+    }, 120_000);
 });

@@ -8,7 +8,9 @@ import { isRegularFileInside } from '../changes/fs-safe';
 import { commonGitDir, currentBranch, headSha, repoRoot } from '../changes/git';
 import { isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place } from './owner';
 import type { AuditCursor } from './cursor';
-import { AUDIT_DIR, AuditError, buildEvent, isRunId, sanitizeBranch, type AuditEvent, type AuditOrigin } from './schema';
+import {
+    AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, MAX_EVENTS, buildEvent, isRunId, sanitizeBranch, serializeEvent, type AuditEvent, type AuditOrigin,
+} from './schema';
 import { appendToLog, directoryIdentity, readBounded, realDirectory, replaceFile, safeDirectory, syncLog, withLock, type AppendResult } from './store';
 
 export const MAX_BATCH = 64;
@@ -115,6 +117,9 @@ function assertReferences(root: string, event: AuditEvent): AuditEvent {
 
 const HELD_FILE = 'held.jsonl';
 const MAX_HELD_BYTES = 4 * 1024 * 1024;
+// Lo retenido nunca ocupa el log entero: queda sitio para los eventos corrientes.
+const MAX_HELD_SEQ = MAX_EVENTS - 1000;
+const MAX_HELD_LOG_BYTES = MAX_AUDIT_BYTES - 4 * 1024 * 1024;
 
 type Environment = ReturnType<typeof environment>;
 
@@ -124,17 +129,20 @@ function heldText(directory: string): string {
     try { return readBounded(heldFile(directory), MAX_HELD_BYTES)?.toString('utf8') ?? ''; } catch { return ''; }
 }
 
+interface Held { line: string; build: (seq: number) => AuditEvent; }
+
 /** Los retenidos que aún faltan en el log. Una línea dañada o ya anexada se salta: nunca bloquea la custodia. */
-function heldBuilders(directory: string, runId: string, cursor: AuditCursor): Array<(seq: number) => AuditEvent> {
+function heldRecords(directory: string, runId: string, cursor: AuditCursor): Held[] {
     const seen = new Set<string>();
     return heldText(directory).split('\n').flatMap((line) => {
         try {
             const { origin, env, input } = JSON.parse(line) as { origin: AuditOrigin; env: Environment; input: unknown };
             const build = (seq: number) => buildEvent(runId, origin, input, { ...env, seq });
-            const { eventId } = build(1);
-            if (seen.has(eventId) || cursor.keys[eventId] !== undefined) return [];
-            seen.add(eventId);
-            return [build];
+            const event = build(1);
+            serializeEvent(event);
+            if (seen.has(event.eventId) || cursor.keys[event.eventId] !== undefined) return [];
+            seen.add(event.eventId);
+            return [{ line, build }];
         } catch {
             return [];
         }
@@ -143,7 +151,30 @@ function heldBuilders(directory: string, runId: string, cursor: AuditCursor): Ar
 
 /** Lo retenido como eventos legibles, numerado a continuación de lo ya escrito. */
 export function heldEvents(directory: string, owner: Owner): AuditEvent[] {
-    return heldBuilders(directory, owner.runId, owner.cursor).map((build, index) => build(owner.cursor.seq + index + 1));
+    return heldRecords(directory, owner.runId, owner.cursor).map(({ build }, index) => build(owner.cursor.seq + index + 1));
+}
+
+/** Cuántos retenidos, en orden, caben todavía dejando libre el margen y los `ordinary` que van detrás. */
+function fitting(held: readonly Held[], cursor: AuditCursor, ordinary: number): number {
+    let bytes = cursor.bytes;
+    let count = 0;
+    for (const { build } of held) {
+        const seq = cursor.seq + count + 1;
+        if (seq + ordinary > MAX_HELD_SEQ) break;
+        bytes += Buffer.byteLength(serializeEvent(build(seq)));
+        if (bytes > MAX_HELD_LOG_BYTES) break;
+        count++;
+    }
+    return count;
+}
+
+/** Retira lo ya anexado; lo que no cupo sigue pendiente. Fallar aquí no tumba el anexado: el cursor deduplica. */
+function keepHeld(directory: string, rest: readonly Held[]): void {
+    if (heldText(directory) === '') return;
+    try {
+        if (rest.length === 0) fs.rmSync(heldFile(directory), { force: true });
+        else replaceFile(heldFile(directory), rest.map(({ line }) => `${line}\n`).join(''));
+    } catch { /* se reintenta en el siguiente anexado */ }
 }
 
 /** Anota sin tocar el árbol. Antes del traspaso la cola ya es privada y se escribe en ella directamente. */
@@ -153,7 +184,8 @@ export function hold(directory: string, owner: Owner, origin: AuditOrigin, input
     const events = inputs.map((input) => buildEvent(owner.runId, origin, input, { ...env, seq: 1 }));
     const prior = readBounded(heldFile(directory), MAX_HELD_BYTES)?.toString('utf8') ?? '';
     const next = prior + inputs.map((input) => `${JSON.stringify({ origin, env, input })}\n`).join('');
-    if (Buffer.byteLength(next) > MAX_HELD_BYTES) throw new AuditError('limit-exceeded', 'too many pending records for this run');
+    const waiting = next.split('\n').length - 1;
+    if (Buffer.byteLength(next) > MAX_HELD_BYTES || owner.cursor.seq + waiting > MAX_HELD_SEQ) throw new AuditError('limit-exceeded', 'too many pending records for this run');
     assertHeld();
     replaceFile(heldFile(directory), next);
     return events.map((event) => ({ eventId: event.eventId, duplicate: false }));
@@ -165,13 +197,14 @@ export function write(directory: string, owner: Owner, origin: AuditOrigin, inpu
     const synced = syncLog(log, owner.cursor, owner.runId, directory);
     const env = environment(owner.root.path);
     const builders = inputs.map((input) => (seq: number) => assertReferences(owner.root.path, buildEvent(owner.runId, origin, input, { ...env, seq })));
-    const held = owner.state === 'bound' ? heldBuilders(directory, owner.runId, synced.cursor) : [];
-    const appended = appendToLog(log, synced, [...held, ...builders], assertHeld);
+    const held = owner.state === 'bound' ? heldRecords(directory, owner.runId, synced.cursor) : [];
+    const drained = fitting(held, synced.cursor, builders.length);
+    const appended = appendToLog(log, synced, [...held.slice(0, drained).map(({ build }) => build), ...builders], assertHeld);
     owner.cursor = appended.cursor;
     saveOwner(directory, owner);
     // Retirarlos después de guardar el cursor: una interrupción los reintenta y el cursor los deduplica.
-    if (held.length > 0) fs.rmSync(heldFile(directory), { force: true });
-    return appended.results.slice(held.length);
+    if (owner.state === 'bound') keepHeld(directory, held.slice(drained));
+    return appended.results.slice(drained);
 }
 
 export const hasHeld = (directory: string): boolean => heldText(directory) !== '';
