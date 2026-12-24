@@ -4,7 +4,9 @@ import path from 'path';
 import { collectCodexVerdict } from '../../../src/core/evidence/codex-verdict';
 import { readRun } from '../../../src/core/audit/read';
 import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, verdictOf, writtenState, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
-import { normalizeCodexChildThreadObservation, normalizeCodexModelCatalog, normalizeCodexRolloutSelection, queryCodexChildThreadObservation, queryCodexModelCatalog } from '../../../src/core/model-policy/native-codex';
+import { normalizeCodexChildThreadObservation, normalizeCodexModelCatalog, normalizeCodexRolloutSelection, queryCodexChildThreadObservation, queryCodexDispatchReturn, queryCodexModelCatalog, type ProcessHost } from '../../../src/core/model-policy/native-codex';
+import { EventEmitter } from 'events';
+import { posixOnly } from '../../helpers/platform';
 
 describe('Codex native model discovery', () => {
     const response = () => ({
@@ -200,6 +202,23 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         })]);
     });
 
+    it('follows a NEEDS_CONTEXT turn to the answer given once the context is resent', async () => {
+        const attempt = async (child: string, followUp: (reserved: Reserved) => string) => {
+            const reserved = review();
+            const needs = turn('t1', [userItem(`${reserved.header}\nReview.`), agentItem('status: NEEDS_CONTEXT\nmissing-source: SRC-S5\nreason: absent')]);
+            const parent = parentWith(spawned(reserved.header, [child]));
+            const answered = (status = 'completed') => thread(child, PARENT,
+                [needs, turn('t2', [userItem(followUp(reserved)), agentItem(block(reserved.dispatchId))], status)]);
+            expect(await collect(reserved, parent, thread(child, PARENT, [needs]))).toMatchObject({ status: 'pending', reason: 'needs-context' });
+            expect(await collect(reserved, parent, answered('inProgress'))).toMatchObject({ status: 'pending' });
+            return collect(reserved, parent, answered());
+        };
+        expect(await attempt('child-a', (reserved) => `${reserved.header}\nHere is SRC-S5.`)).toMatchObject({ status: 'accredited', result: 'clean' });
+        expect(await attempt('child-b', () => 'Here is SRC-S5.')).toMatchObject({ status: 'accredited', result: 'clean' });
+        // A follow-up addressed to another dispatch is not this one's answer.
+        expect(await attempt('child-c', () => 'AWM-DISPATCH/1 0b8f6f55-6a43-4f7a-9f55-1c6a0f9a2a11\nSomething else.')).toMatchObject({ status: 'pending', acceptedAsVerdict: false });
+    });
+
     it('takes only the reserved turn of a child with two turns and different results', async () => {
         const reserved = review();
         const child = thread('child-1', PARENT, [
@@ -305,5 +324,54 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
             expect(verdictOf(repo.root, repo.runId, reserved.dispatchId, ['--parent-thread', 'thread-other'], env)).toMatchObject({ acceptedAsVerdict: false });
             expect(verdictOf(repo.root, repo.runId, reserved.dispatchId, ['--parent-thread', PARENT], env)).toMatchObject({ status: 'accredited', acceptedAsVerdict: true });
         } finally { fs.rmSync(bin, { recursive: true, force: true }); }
+    });
+});
+
+describe('launching the Codex app-server', () => {
+    const base = { parentThreadId: 'parent-1', dispatchId: 'dispatch-1', timeoutMs: 50 };
+    /** A child that never answers. */
+    const silent = () => Object.assign(new EventEmitter(), {
+        pid: 4242, kill: jest.fn(), stdin: Object.assign(new EventEmitter(), { write: jest.fn() }),
+        stdout: Object.assign(new EventEmitter(), { setEncoding: jest.fn() }),
+    });
+    const host = (platform: NodeJS.Platform) => ({ platform, spawn: jest.fn(() => silent()), execFileSync: jest.fn() });
+
+    it('goes through the shell on Windows to reach the npm shim, and ends its whole tree', async () => {
+        const windows = host('win32');
+        await expect(queryCodexDispatchReturn({ ...base, command: 'codex', args: ['app-server', '--stdio'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
+        expect(windows.spawn).toHaveBeenCalledWith('codex app-server --stdio', [], expect.objectContaining({ shell: true }));
+        expect(windows.execFileSync).toHaveBeenCalledWith('taskkill', ['/pid', '4242', '/T', '/F'], expect.anything());
+    });
+
+    it('never hands the shell anything it would interpret', () => {
+        const windows = host('win32');
+        for (const args of [['app-server', '& calc'], ['%PATH%'], ['a|b'], ['"quoted"']]) {
+            expect(() => queryCodexDispatchReturn({ ...base, command: 'codex', args, host: windows as unknown as ProcessHost })).toThrow(/invalid/);
+        }
+        expect(windows.spawn).not.toHaveBeenCalled();
+    });
+
+    it('spawns an executable given by path without a shell', async () => {
+        const windows = host('win32');
+        await expect(queryCodexDispatchReturn({ ...base, command: process.execPath, args: ['-e', '1'], host: windows as unknown as ProcessHost })).rejects.toThrow(/timed out/);
+        expect(windows.spawn).toHaveBeenCalledWith(process.execPath, ['-e', '1'], expect.objectContaining({ shell: false }));
+    });
+
+    posixOnly('leaves no grandchild behind when it times out', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-codex-tree-'));
+        const file = path.join(directory, 'pid');
+        const script = `const child = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+require('fs').writeFileSync(${JSON.stringify(file)}, String(child.pid)); setInterval(() => {}, 1000);`;
+        const alive = (pid: number) => { try { process.kill(pid, 0); return fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1][0] !== 'Z'; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' && process.platform !== 'linux'; } };
+        let pid = 0;
+        try {
+            await expect(queryCodexDispatchReturn({ ...base, timeoutMs: 1500, command: process.execPath, args: ['-e', script] })).rejects.toThrow(/timed out/);
+            pid = Number(fs.readFileSync(file, 'utf8'));
+            for (let tries = 0; tries < 40 && alive(pid); tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+            expect(alive(pid)).toBe(false);
+        } finally {
+            if (pid > 0 && alive(pid)) process.kill(pid, 'SIGKILL');
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
     });
 });

@@ -1,8 +1,9 @@
 import type { Selection } from './types';
-import { spawn } from 'child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import os from 'os';
 import { readCodexRolloutSelection } from './native-codex-rollout';
 import type { ObservedContext } from '../audit/events';
-import { dispatchIdOf, observedContext } from '../evidence/native-verdict';
+import { assessReturn, dispatchIdOf, observedContext } from '../evidence/native-verdict';
 export { normalizeCodexRolloutSelection } from './native-codex-rollout';
 
 export type CodexCatalogDiscovery = {
@@ -176,7 +177,10 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
 /** A controller thread carries its whole history; a child turn does not. */
 const MAX_THREAD_RESPONSE = 32 * 1024 * 1024;
 
-export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string };
+/** How processes are started and ended; injected to exercise another platform. */
+export interface ProcessHost { platform: NodeJS.Platform; spawn: typeof spawn; execFileSync: typeof execFileSync; }
+
+export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string; host?: ProcessHost };
 
 export type CodexDispatchReturn =
     /** No single parent-child-turn relation can be established for the dispatch. */
@@ -230,26 +234,76 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
         const first = Array.isArray(content) ? content.find((part: Row) => part?.type === 'text') as Row | undefined : undefined;
         return dispatchIdOf(first?.text);
     };
+    /** The closing answer of a completed turn, when it can be told apart. */
+    const answer = (turn: { items: Row[] }): string | null => {
+        const items = turn.items.filter((item) => item.type !== 'reasoning');
+        const last = items.filter((item) => item.type === 'agentMessage').pop();
+        // Without a declared phase only the closing item of the turn can be its answer.
+        const final = last && (last.phase === 'final_answer' || ((last.phase === null || last.phase === undefined) && items[items.length - 1] === last));
+        return final && typeof last.text === 'string' ? last.text : null;
+    };
+    const asksForContext = (turn: Row & { items: Row[] }): boolean => {
+        const text = turn.status === 'completed' ? answer(turn) : null;
+        return text !== null && assessReturn(text).issue === 'needs-context';
+    };
     let matching = turns.filter((turn) => header(turn) === input.dispatchId);
     // A spawned child whose only turn exposes no prompt is still the turn the parent opened.
     if (matching.length === 0 && input.spawned && turns.length === 1 && !prompt(turns[0])) matching = turns;
-    if (matching.length > 1) return { status: 'ambiguous' };
-    const observed = (status: 'pending' | 'interrupted' | 'final', turn: (Row & { id: string; items: Row[] }) | null, text: string | null): CodexDispatchReturn => {
-        const content = turn ? prompt(turn)?.content : undefined;
+    const observed = (status: 'pending' | 'interrupted' | 'final', origin: (Row & { id: string; items: Row[] }) | null, text: string | null,
+        ran: Row | null): CodexDispatchReturn => {
+        const content = origin ? prompt(origin)?.content : undefined;
         const briefing = Array.isArray(content) ? content.filter((part: Row) => part?.type === 'text' && typeof part.text === 'string').map((part: Row) => part.text as string).join('') : '';
-        const durationMs = turn && Number.isSafeInteger(turn.durationMs) && (turn.durationMs as number) >= 0 ? turn.durationMs as number : null;
-        return { status, childThreadId: input.childThreadId, turnId: turn?.id ?? null, text, context: briefing === '' ? null : observedContext(briefing), durationMs };
+        const durationMs = ran && Number.isSafeInteger(ran.durationMs) && (ran.durationMs as number) >= 0 ? ran.durationMs as number : null;
+        return { status, childThreadId: input.childThreadId, turnId: origin?.id ?? null, text, context: briefing === '' ? null : observedContext(briefing), durationMs };
     };
-    if (matching.length === 0) return turns.length === 0 ? observed('pending', null, null) : { status: 'unlinked' };
-    const [turn] = matching;
-    if (turn.itemsView !== undefined && turn.itemsView !== 'full') return { status: 'unlinked' };
-    if (turn.status === 'interrupted' || turn.status === 'failed') return observed('interrupted', turn, null);
-    if (turn.status !== 'completed') return observed('pending', turn, null);
-    const items = turn.items.filter((item) => item.type !== 'reasoning');
-    const last = items.filter((item) => item.type === 'agentMessage').pop();
-    // Without a declared phase only the closing item of the turn can be its answer.
-    const final = last && (last.phase === 'final_answer' || ((last.phase === null || last.phase === undefined) && items[items.length - 1] === last));
-    return observed('final', turn, final && typeof last.text === 'string' ? last.text : null);
+    if (matching.length === 0) return turns.length === 0 ? observed('pending', null, null, null) : { status: 'unlinked' };
+    // A request for context is not a final: the answer comes in a later turn of the same child.
+    const chain = [matching[0]];
+    for (const next of turns.slice(turns.indexOf(matching[0]) + 1)) {
+        const addressed = header(next);
+        if (!asksForContext(chain[chain.length - 1]) || (addressed !== null && addressed !== input.dispatchId)) break;
+        chain.push(next);
+    }
+    if (matching.some((turn) => !chain.includes(turn))) return { status: 'ambiguous' };
+    if (chain.some((turn) => turn.itemsView !== undefined && turn.itemsView !== 'full')) return { status: 'unlinked' };
+    // The turn that received the dispatch identifies it; the last one of the exchange answers it.
+    const origin = chain[0];
+    const turn = chain[chain.length - 1];
+    // One turn's duration is not that of the whole exchange.
+    const ran = chain.length === 1 ? turn : null;
+    if (turn.status === 'interrupted' || turn.status === 'failed') return observed('interrupted', origin, null, ran);
+    if (turn.status !== 'completed') return observed('pending', origin, null, ran);
+    return observed('final', origin, answer(turn), ran);
+}
+
+/** What `cmd.exe` passes through as written. */
+const SHELL_WORD = /^[A-Za-z0-9._=-]+$/;
+
+/**
+ * Starts the app-server and knows how to end everything it started. On Windows a
+ * command looked up on PATH may be the npm `.cmd` shim, which only a shell can run:
+ * it then gets nothing but plain words.
+ */
+function launcher(command: string, args: string[], host: ProcessHost): () => { child: ChildProcessWithoutNullStreams; end: () => void } {
+    const windows = host.platform === 'win32';
+    const shell = windows && !/[\\/]/.test(command);
+    if (shell && ![command, ...args].every((word) => SHELL_WORD.test(word))) throw new Error('Codex dispatch query is invalid');
+    return () => {
+        // Its own process group on POSIX, so that ending it reaches its descendants.
+        const child = (shell
+            ? host.spawn([command, ...args].join(' '), [], { stdio: ['pipe', 'pipe', 'ignore'], shell: true, windowsHide: true })
+            : host.spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false, windowsHide: true, detached: !windows })) as unknown as ChildProcessWithoutNullStreams;
+        const end = (): void => {
+            try {
+                if (child.pid !== undefined) {
+                    if (windows) host.execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+                    else process.kill(-child.pid, 'SIGKILL');
+                }
+            } catch { /* already gone */ }
+            child.kill();
+        };
+        return { child, end };
+    };
 }
 
 /** Read-only: initialize, read the parent, then the one child it names. Never starts a thread or turn. */
@@ -259,8 +313,9 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
         || !Number.isInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30000) throw new Error('Codex dispatch query is invalid');
     const parentThreadId = boundedText(input.parentThreadId, 'parent thread id');
     const dispatchId = boundedText(input.dispatchId, 'dispatch id');
+    const launch = launcher(input.command, input.args, input.host ?? { platform: os.platform(), spawn, execFileSync });
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+        const { child, end } = launch();
         let settled = false;
         let chunks: string[] = [];
         let size = 0;
@@ -270,7 +325,7 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            child.kill();
+            end();
             if (error) reject(error);
             else resolve(result!);
         };
