@@ -283,7 +283,7 @@ describe('stale verdict (VAL-03)', () => {
     repo.git('commit', '-q', '-m', 'feat: candidate');
 
     // Claude: the stop event carries the final message before the transcript has it.
-    const claude = reviewOf('specification');
+    const claude = reviewOf('fidelity');
     const agent = nextAgent();
     fs.mkdirSync(path.dirname(childFile(agent)), { recursive: true });
     hook('start', agent);
@@ -295,7 +295,7 @@ describe('stale verdict (VAL-03)', () => {
 
     // Cursor IDE: the summary is abbreviated and the literal end reaches the transcript after the stop.
     const CONVERSATION = '5f0c2a7e-1b7d-4a53-9d0c-2f4b8e6a1c90';
-    const quality = reserve(repo.root, repo.runId, 'cursor', CONVERSATION, ['--kind', 'review', '--scope', 'S1', '--phase', 'build', '--role', 'code-quality', '--implementer', 'parent']);
+    const quality = reserve(repo.root, repo.runId, 'cursor', CONVERSATION, ['--kind', 'review', '--scope', 'branch', '--phase', 'qa', '--role', 'quality-lens', '--implementer', 'parent']);
     const project = path.join(repo.home, '.cursor', 'projects', 'repo', 'agent-transcripts', CONVERSATION);
     fs.mkdirSync(path.join(project, 'subagents'), { recursive: true });
     fs.writeFileSync(path.join(project, `${CONVERSATION}.jsonl`), '');
@@ -525,22 +525,22 @@ describe('native seal', () => {
     deliver(dispatchId, over);
     return dispatchId;
   };
-  const bothReviews = (): string[] => [review('specification'), review('code-quality')];
+  const bothReviews = (): string[] => [review('fidelity'), review('quality-lens')];
   const seal = (options: { plan?: string } = { plan: PLAN_FILE }) => sealCycle(repo.root, repo.runId, options);
   const rejected = (...reasons: string[]) => ({ status: 'rejected', reasons: expect.arrayContaining(reasons) });
   const phaseIs = () => readPhaseState(repo.root);
 
   test('without any accredited return there is no seal, and nothing freezes', () => {
     expect(seal()).toEqual(rejected('verdicts-missing'));
-    reserve('specification');
+    reserve('fidelity');
     expect(seal()).toEqual(rejected('verdict-pending'));
     expect(phaseIs()).toEqual({ frozen: false });
     expect(read(PLAN_FILE)).not.toContain('awm-qa-complete');
   });
 
   test('a claimed receipt, or presence without a verdict, does not accredit', () => {
-    review('specification');
-    const claimed = reserve('code-quality');
+    review('fidelity');
+    const claimed = reserve('quality-lens');
     const forged = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts', `${claimed}.json`);
     fs.mkdirSync(path.dirname(forged), { recursive: true });
     fs.writeFileSync(forged, JSON.stringify({ schema: 'awm-verdict-receipt/v1', runId: repo.runId, dispatchId: claimed, result: 'clean' }));
@@ -556,23 +556,58 @@ describe('native seal', () => {
       provider: 'codex', sessionId: 'controller', dispatchId: own, identity: implementer, physical: null,
       source: 'codex-thread-read', returned: assessReturn('status: DONE'), fingerprint: messageDigest('status: DONE'), conflict: false, interrupted: false,
     });
-    review('specification');
-    const second = reserve('code-quality');
+    review('fidelity');
+    const second = reserve('quality-lens');
     deliver(second, { identity: implementer });
     expect(seal().status).toBe('rejected');
 
     const shared = childIdentity('codex', 'one-reviewer');
-    review('specification', { identity: shared }, 2);
-    review('code-quality', { identity: shared }, 2);
+    review('fidelity', { identity: shared }, 2);
+    review('quality-lens', { identity: shared }, 2);
     expect(seal().status).toBe('rejected');
   });
 
   test('an open blocker prevents the seal until a later round of the same obligation is clean', () => {
-    review('specification');
-    review('code-quality', { result: 'changes-requested' });
+    review('fidelity');
+    review('quality-lens', { result: 'changes-requested' });
     expect(seal()).toEqual(rejected('verdict-blocker'));
-    review('code-quality', {}, 2);
+    review('quality-lens', {}, 2);
     expect(seal().status).toBe('sealed');
+  });
+
+  test('slice reviews of the build phase are not the QA verdicts a seal needs', () => {
+    for (const [role, scope] of [['specification', 'S1'], ['code-quality', 'S7']]) {
+      deliver(reserveDispatch(repo.root, repo.runId, {
+        kind: 'review', provider: 'codex', sessionId: 'controller', scope, phase: 'build', role, implementers: ['parent'], round: 1,
+      }).dispatchId);
+    }
+    expect(seal()).toEqual(rejected('verdicts-missing'));
+    review('fidelity');
+    expect(seal()).toEqual(rejected('verdicts-missing'));
+  });
+
+  test('every QA obligation must judge the current candidate, whatever else is current', () => {
+    review('security');
+    write('src/app.ts', 'export const app = 2;\n');
+    commit('fix: after security review');
+    review('fidelity');
+    review('quality-lens');
+    expect(seal()).toEqual(rejected('verdict-stale'));
+    review('security', {}, 2);
+    expect(seal().status).toBe('sealed');
+  });
+
+  test('a slice whose quality review was asked before its specification review is out of order', () => {
+    const slice = (role: string): string => reserveDispatch(repo.root, repo.runId, {
+      kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'S2', phase: 'build', role, implementers: ['parent'], round: 1,
+    }).dispatchId;
+    const quality = slice('code-quality');
+    const until = Date.now() + 5;
+    while (Date.now() < until) { /* two reservations need two instants */ }
+    deliver(slice('specification'));
+    deliver(quality);
+    bothReviews();
+    expect(seal()).toEqual(rejected('verdict-order'));
   });
 
   test('a conflict observed after accreditation and before the seal denies it', () => {
@@ -595,8 +630,8 @@ describe('native seal', () => {
     write('src/app.ts', 'export const app = 1;\n');
     write(PLAN_FILE, `${read(PLAN_FILE)}\n<!-- awm-qa-complete: 2026-12-24 -->\n`);
     commit('docs: self marked');
-    review('specification', {}, 2);
-    review('code-quality', {}, 2);
+    review('fidelity', {}, 2);
+    review('quality-lens', {}, 2);
     expect(seal()).toEqual(rejected('plan-marker-unsealed'));
   });
 
@@ -610,7 +645,7 @@ describe('native seal', () => {
     expect(limited.receiptDigest).toBeNull();
     expect(limited).toMatchObject({ level: 'limited', mode: 'opt-out', reason: 'documentation only' });
     expect(outcome.approval).toMatchObject({ commit: commitBefore, plan: { ref: PLAN_FILE, marked: false }, runId: repo.runId });
-    expect(outcome.approval.verdicts.map((verdict) => verdict.role).sort()).toEqual(['code-quality', 'specification']);
+    expect(outcome.approval.verdicts.map((verdict) => verdict.role).sort()).toEqual(['fidelity', 'quality-lens']);
     expect(outcome.warnings.join(' ')).toMatch(/not certified/);
     expect(phaseIs()).toEqual({ frozen: true, state: 'sealed' });
     expect(read(PLAN_FILE).match(/awm-qa-complete/g)).toHaveLength(1);

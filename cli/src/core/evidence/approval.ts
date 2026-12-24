@@ -42,8 +42,9 @@ export type SealOutcome =
 
 const PLAN_REF = /^docs\/plans\/[A-Za-z0-9._/-]{1,200}\.md$/;
 const MAX_PLAN_BYTES = 1024 * 1024;
-const CONFORMANCE = ['specification', 'fidelity'];
-const QUALITY = ['code-quality', 'quality-lens', 'security'];
+/** Las dos pistas de QA (diseño §6.1): fidelidad al plan y perspectivas de calidad. */
+const FIDELITY = ['fidelity'];
+const QUALITY_TRACK = ['quality-lens', 'security'];
 
 export const LIMITED_WARNING = 'sensors are not certified for this change: the seal is limited by the declared sensor policy';
 
@@ -80,12 +81,30 @@ function latestByObligation(records: readonly DispatchRecord[]): DispatchRecord[
     return [...latest.values()];
 }
 
-/** Sin journal rigen los recibos nativos (diseño §3.2): dos familias de revisión, identidades distintas y ningún bloqueo. */
+/** Lo que QA juzga; una revisión de slice anterior a QA es historia en cuanto el candidato avanza. */
+const isQaObligation = (record: DispatchRecord): boolean => record.phase === 'qa' || FIDELITY.includes(record.role) || QUALITY_TRACK.includes(record.role);
+
+/** En un slice la especificación y la calidad las firman identidades distintas y en ese orden. */
+function sliceOrder(current: readonly DispatchRecord[]): string | null {
+    for (const scope of new Set(current.map((record) => record.scope))) {
+        const of = (role: string): DispatchRecord[] => current.filter((record) => record.scope === scope && record.role === role);
+        const [specification, quality] = [of('specification'), of('code-quality')];
+        if (specification.length === 0 || quality.length === 0) continue;
+        const distinct = specification.flatMap((first) => quality.filter((second) => second.identity !== first.identity).map((second) => ({ first, second })));
+        if (distinct.length === 0) return 'identity-not-distinct';
+        if (!distinct.some(({ first, second }) => first.createdAt <= second.createdAt)) return 'verdict-order';
+    }
+    return null;
+}
+
+/**
+ * Sin journal rigen los recibos nativos (diseño §3.2): las dos pistas de QA sobre el candidato
+ * actual, ninguna obligación de QA vencida, identidades distintas y ningún bloqueo.
+ */
 function nativeVerdicts(root: string, runId: string): { reasons: string[]; verdicts: SealedVerdict[] } {
     const records = reviewsOf(root, runId);
     const reasons = new Set<string>();
     const current: DispatchRecord[] = [];
-    let stale = false;
     for (const reserved of latestByObligation(records)) {
         // El final de Cursor puede llegar al transcript después del cierre: se relee antes de juzgar.
         let record = reserved;
@@ -97,22 +116,18 @@ function nativeVerdicts(root: string, runId: string): { reasons: string[]; verdi
         if (record.result !== 'clean') { reasons.add('verdict-blocker'); continue; }
         const status = consumeVerdict(root, runId, record.dispatchId).status;
         if (status === 'accredited') current.push(record);
-        else if (status === 'stale-candidate') stale = true;
-        else reasons.add('verdict-pending');
+        else if (status !== 'stale-candidate') reasons.add('verdict-pending');
+        else if (isQaObligation(record)) reasons.add('verdict-stale');
     }
     const implementers = new Set(records.flatMap((record) => record.implementers));
-    const conformance = current.filter((record) => CONFORMANCE.includes(record.role));
-    const quality = current.filter((record) => QUALITY.includes(record.role));
     if (current.some((record) => record.identity === null || implementers.has(record.identity))) reasons.add('identity-not-distinct');
-    if (conformance.length === 0 || quality.length === 0) reasons.add(stale ? 'verdict-stale' : 'verdicts-missing');
-    else {
-        const distinct = conformance.flatMap((first) => quality.filter((second) => second.identity !== first.identity).map((second) => ({ first, second })));
-        if (distinct.length === 0) reasons.add('identity-not-distinct');
-        // En un slice la especificación se revisa antes que la calidad; las pistas de QA pueden ir en paralelo.
-        else if (!distinct.some(({ first, second }) => first.role !== 'specification' || second.role !== 'code-quality' || first.createdAt <= second.createdAt)) {
-            reasons.add('verdict-order');
-        }
-    }
+    const fidelity = current.filter((record) => FIDELITY.includes(record.role));
+    const quality = current.filter((record) => QUALITY_TRACK.includes(record.role));
+    if (fidelity.length === 0 || quality.length === 0) {
+        if (!reasons.has('verdict-stale')) reasons.add('verdicts-missing');
+    } else if (!fidelity.some((first) => quality.some((second) => second.identity !== first.identity))) reasons.add('identity-not-distinct');
+    const order = sliceOrder(current);
+    if (order !== null) reasons.add(order);
     const verdicts = current.map((record): SealedVerdict => ({
         dispatchId: record.dispatchId, role: record.role, lens: record.lens, scope: record.scope, round: record.round,
         identity: record.identity!, receiptDigest: record.receiptDigest!, candidateDigest: record.candidateDigest!,

@@ -99,9 +99,9 @@ export function tempConfig(prefix: string): string {
     return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-/** Both reviews of the current candidate, accredited through the real reservation and settlement path. */
+/** Both QA tracks over the current candidate, accredited through the real reservation and settlement path. */
 export function accreditReviews(root: string, runId: string, round = 1): void {
-    for (const role of ['specification', 'code-quality']) {
+    for (const role of ['fidelity', 'quality-lens']) {
         const dispatchId = reserveDispatch(root, runId, {
             kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'qa', phase: 'qa', role, implementers: ['parent'], round,
         }).dispatchId;
