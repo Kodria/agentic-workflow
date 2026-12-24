@@ -106,6 +106,14 @@ Para planes nuevos, extender el validador con un contrato de autoría optativo i
 
 Una corrección agrupa hallazgos solo si comparten causa y límite de prueba. Revisar el delta, sus consumidores y efectos. Si cambió el candidato, no transportar firmas antiguas ni exponer conclusiones de otros revisores como premisa. La revisión final recorre interacciones y rendimiento pertinente, incluida cualquier regresión en la ruta crítica. QA preserva los dictámenes independientes y los controles completos, incluido el caso de detectar un defecto que el mismo plan prescribía.
 
+**Límites observados al implementar S1 (enmienda, 24-12-2026).** Estas reglas precisan los párrafos anteriores y prevalecen sobre ellos.
+
+- **Claude Code** es el único proveedor que puede acreditar `current`. Se rechaza el recibo cuando la sesión ya tiene turnos del modelo.
+- **Codex** recibe el evento `SessionStart` con el primer turno, después de haber leído las instrucciones. Ese canal no demuestra qué versión se entregó. Sirve para detectar obsolescencia (`reload-required`), pero nunca produce `current`. Se usa el hook en lugar de `thread/started`, porque no hay un lanzador controlado.
+- **Cursor** no expone la identidad de la conversación a los comandos. Queda `unverified`.
+- **Límite local.** Un proceso de la misma cuenta que fabrique el estado del host no se puede distinguir mediante comprobaciones locales. El recibo protege frente a la autoacreditación accidental o trivial, no frente a una falsificación deliberada.
+- R1 solo puede exigir `entry.accepted` en Claude Code. En los demás conserva el borrador sin acreditar recarga.
+
 ### 3.2 Dictamen nativo sin journal · B3
 
 **Reserva.** Al preparar la cápsula de revisión, S5 reserva una sola obligación con `runId, scope, role, lens, round, candidateDigest, dispatchId, implementerId, provider, sessionId` y `planDigest` cuando exista. El candidato cubre base, árbol, índice y cambios sin commit. El controlador genera un UUID v4 por despacho e incluye `AWM-DISPATCH/1 <dispatchId>` al inicio del encargo. Vincula esa entrada al hijo identificado por el host, sin asignar por orden de llegada. El ID devuelto en la respuesta solo confirma una asociación verificable por separado. Antes de reservar la revisión, el controlador debe conocer la identidad del implementador. Para un implementador delegado, asignar previamente un dispatchId de implementación con la misma cabecera. El fin de ese despacho registra identidad, sin crear obligación de dictamen ni recibo de revisor.

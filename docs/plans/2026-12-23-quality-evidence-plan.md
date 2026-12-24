@@ -214,6 +214,8 @@ expect(freshHostSession.accepted).toBe(true)
 
 `full-context` · El JSON de preflight lo consumen los orquestadores y adaptadores de proveedores. Revisar también el consumidor R1 al cambiar campos. Aplicar el protocolo común de enmienda y revisión.
 
+**Enmienda de implementación S1 (24-12-2026).** Rige «Límites observados al implementar S1» del diseño §3.1. Solo Claude Code puede obtener `current`. Codex detecta obsolescencia y nunca acredita. Cursor queda `unverified`. El adaptador de Codex es su hook `SessionStart`, no `thread/started`.
+
 <a id="slice-s2"></a>
 ### Slice S2: Política de autoría de planes compactos
 
