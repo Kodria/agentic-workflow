@@ -14,7 +14,8 @@ import type { ObservedRole } from '../audit/events';
 import { isCliVersion, sha256 } from '../audit/schema';
 import { readGuardedBytes } from '../guarded-read';
 import { isObservableInode } from '../fs-identity';
-import { childIdentity, readDispatch, settleReturn, type PendingTranscript, type ReturnObservation, type VerdictView } from './dispatch-store';
+import { childIdentity, readDispatch, type PendingTranscript, type VerdictView } from './dispatch-record';
+import { settleReturn, type ReturnObservation } from './settlement';
 import { resolveRun } from './host-run';
 import { VERDICT_TAG, assessReturn, dispatchIdOf, messageDigest, observedContext, parseNativeReturn, sameVerdict, type Verdict } from './native-verdict';
 

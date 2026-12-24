@@ -461,7 +461,8 @@ describe('Cursor IDE subagentStop verdict capture', () => {
         const open = fs.openSync;
         let pending = true;
         return jest.spyOn(fs, 'openSync').mockImplementation(((target: fs.PathLike, ...rest: [any, any?]) => {
-            if (pending && String(target) === file) { pending = false; once(); }
+            // By name: the adapter opens the canonical path, which on macOS is spelled differently.
+            if (pending && path.basename(String(target)) === path.basename(file)) { pending = false; once(); }
             return open(target, ...rest);
         }) as typeof fs.openSync);
     };

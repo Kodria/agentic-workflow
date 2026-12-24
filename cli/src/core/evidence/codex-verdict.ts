@@ -6,7 +6,9 @@
 // de modelos y no inicia hilos ni turnos.
 import { AuditError, sha256 } from '../audit/schema';
 import { queryCodexDispatchReturn, type CodexCatalogQuery, type CodexDispatchReturn } from '../model-policy/native-codex';
-import { childIdentity, consumeVerdict, readDispatch, reservedIn, settleReturn, type DispatchRecord, type VerdictView } from './dispatch-store';
+import { childIdentity, readDispatch, reservedIn, type DispatchRecord, type VerdictView } from './dispatch-record';
+import { consumeVerdict } from './dispatch-store';
+import { settleReturn } from './settlement';
 import { assessReturn, messageDigest } from './native-verdict';
 
 export const CODEX_APP_SERVER: CodexCatalogQuery = { command: 'codex', args: ['app-server', '--stdio'], timeoutMs: 30000 };

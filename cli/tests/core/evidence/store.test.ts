@@ -5,7 +5,9 @@ import { cycleEvidenceFixture } from '../../helpers/evidence-fixtures';
 import { writeCycleEvidence } from '../../../src/core/evidence/store';
 import { posixOnly } from '../../helpers/platform';
 import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
-import { childIdentity, consumeVerdict, reserveDispatch, settleReturn, type ReturnObservation } from '../../../src/core/evidence/dispatch-store';
+import { childIdentity } from '../../../src/core/evidence/dispatch-record';
+import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
+import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
 import * as auditStore from '../../../src/core/audit/store';
 import { block as verdictBlock, makeNativeRepo, receiptsAt, type NativeRepo } from '../../helpers/native-fixture';
 
@@ -149,6 +151,11 @@ describe('receipt publication (design 3.2)', () => {
     expect(settleReturn(repo.root, repo.runId, observation(own))).toMatchObject({ status: 'accredited', acceptedAsVerdict: true });
     expect(fs.readFileSync(receipt(own), 'utf8')).toBe(published);
     expect(consumeVerdict(repo.root, repo.runId, own).acceptedAsVerdict).toBe(true);
+
+    const undated = reserve();
+    publishThenFailToSave(undated);
+    fs.writeFileSync(receipt(undated), fs.readFileSync(receipt(undated), 'utf8').replace(/"receivedAt":"[^"]*"/, '"receivedAt":"whenever"'));
+    expect(settleReturn(repo.root, repo.runId, observation(undated))).toMatchObject({ status: 'invalidated', reason: 'conflicting-receipt' });
 
     const forged = reserve();
     publishThenFailToSave(forged);

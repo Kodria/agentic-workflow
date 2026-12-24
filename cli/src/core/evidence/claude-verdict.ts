@@ -8,7 +8,9 @@ import { readClaudeDispatchTranscript, type ClaudeDispatchTranscript } from '../
 import { monotonicNow, type Instant, type ObservedRole } from '../audit/events';
 import { sha256 } from '../audit/schema';
 import { resolveRun } from './host-run';
-import { childIdentity, settleReturn, updateChildState, readChildState, type ReturnSource, type VerdictView } from './dispatch-store';
+import { readChildState, updateChildState } from './child-state';
+import { childIdentity, type ReturnSource, type VerdictView } from './dispatch-record';
+import { settleReturn } from './settlement';
 import { assessReturn, messageDigest, sameVerdict, type ReturnSummary } from './native-verdict';
 
 /** Lo que se recuerda de un hijo entre eventos: campos validados y huellas, nunca texto. */
