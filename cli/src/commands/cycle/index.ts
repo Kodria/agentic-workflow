@@ -1,6 +1,6 @@
 // cli/src/commands/cycle/index.ts
 //
-// `awm cycle open|bind|resume|observe`. La custodia la decide el checkout desde el
+// `awm cycle open|bind|resume|observe|reserve|verdict`. La custodia la decide el checkout desde el
 // que se invoca (no hay `--cwd`) y los diagnósticos nunca repiten entrada ni rutas.
 import { Command } from 'commander';
 import type { Readable } from 'stream';
@@ -10,7 +10,8 @@ import { openFlowSelection } from '../../core/process/flow-selection';
 import { isFlowId, type FlowIndex } from '../../core/process/flow-index';
 import { bindRun, observeEvent, openRun, resumeRun, type RunHandle } from '../../core/audit/binding';
 import { bindSession } from '../../core/audit/sessions';
-import { AuditError, MAX_EVENT_BYTES, isRunId, sha256 } from '../../core/audit/schema';
+import { AuditError, MAX_EVENT_BYTES, isRunId, sha256, type SessionProvider } from '../../core/audit/schema';
+import { consumeVerdict, reserveDispatch, type DispatchKind } from '../../core/evidence/dispatch-store';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
@@ -33,6 +34,25 @@ function runId(value: string | undefined): string {
     const id = required(value, '--run');
     if (!isRunId(id)) throw new AuditError('invalid-run', '--run must be a lowercase UUID v4');
     return id;
+}
+
+function optional(value: string | undefined, flag: string): string | undefined {
+    return value === undefined ? undefined : required(value, flag);
+}
+
+/** Las reglas de `required` para un flag repetible. */
+const collect = (value: string, previous: string[]): string[] => [...previous, value];
+
+interface ReserveOptions {
+    run?: string; kind?: string; provider?: string; session?: string; scope?: string; role?: string; lens?: string; round?: string;
+    implementer: string[]; plan?: string; requestedModel?: string;
+}
+
+/** La sesión que hará el despacho: la declarada o la que Claude Code expone a sus comandos. */
+function reservationSession(options: ReserveOptions): { provider: SessionProvider; sessionId: string } {
+    const provider = optional(options.provider, '--provider') ?? 'claude-code';
+    const fromHost = provider === 'claude-code' ? process.env.CLAUDE_CODE_SESSION_ID : undefined;
+    return { provider: provider as SessionProvider, sessionId: required(options.session ?? fromHost, '--session') };
 }
 
 async function readObservation(stdin: Readable): Promise<unknown> {
@@ -114,5 +134,40 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .action((options: { run?: string }) => guarded('observe', async () => {
             const id = runId(options.run);
             emit(observeEvent(process.cwd(), id, await readObservation(stdin())));
+        }));
+
+    cycle
+        .command('reserve')
+        .description('reserve one delegated dispatch (implementation or review) and print its prompt header')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--scope <id>', 'slice or task the dispatch is about')
+        .option('--kind <kind>', 'implementation | review', 'review')
+        .option('--provider <provider>', 'claude-code | codex | cursor (default claude-code)')
+        .option('--session <id>', 'host session, thread or conversation that will dispatch (default: CLAUDE_CODE_SESSION_ID)')
+        .option('--role <role>', 'reviewer role (reviews only)')
+        .option('--lens <lens>', 'review lens')
+        .option('--round <n>', 'review round', '1')
+        .option('--implementer <ref>', 'parent, or the dispatch id of an observed implementation (repeatable)', collect, [] as string[])
+        .option('--plan <path>', 'plan the review is bound to')
+        .option('--requested-model <id>', 'model asked for in the dispatch')
+        .action((options: ReserveOptions) => guarded('reserve', () => {
+            const round = required(options.round, '--round');
+            if (!/^[0-9]{1,4}$/.test(round)) throw new AuditError('invalid-event', '--round must be an integer between 0 and 1000');
+            const { provider, sessionId } = reservationSession(options);
+            emit(reserveDispatch(process.cwd(), runId(options.run), {
+                kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
+                role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
+                implementers: options.implementer.map((value) => required(value, '--implementer')), planRef: optional(options.plan, '--plan'),
+                requestedModel: optional(options.requestedModel, '--requested-model'),
+            }));
+        }));
+
+    cycle
+        .command('verdict')
+        .description('read what the controller accredited for one dispatch')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--dispatch <id>', 'dispatch id returned by reserve')
+        .action((options: { run?: string; dispatch?: string }) => guarded('verdict', () => {
+            emit(consumeVerdict(process.cwd(), runId(options.run), required(options.dispatch, '--dispatch')));
         }));
 }

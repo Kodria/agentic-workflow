@@ -1,6 +1,9 @@
 import { createHash } from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { dispatchIdOf } from '../evidence/native-verdict';
+import { readGuardedFile } from '../guarded-read';
 import { secureFs } from '../secure-fs/native-bridge';
 
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -58,4 +61,106 @@ export function readClaudeSubagentTranscript(input: { configDir: string; file: s
         evidenceDigest: createHash('sha256').update(bytes).digest('hex'), tokenUsage: 'unknown' };
     observedTranscripts.set(result, JSON.stringify(result));
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// Transcript del hijo de un encargo de AWM (diseño §3.2): encargo inicial y final.
+
+export interface ClaudeDispatchTranscript {
+    /** ID del encabezado del encargo inicial; `null` si no empieza por él. */
+    dispatchId: string | null;
+    /** Texto del final identificable; `null` si todavía no está escrito. Nunca se persiste. */
+    final: string | null;
+    model: string | null;
+    usage: { inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null; calls: number | null } | null;
+}
+
+const USAGE_FIELDS = [
+    ['inputTokens', 'input_tokens'], ['outputTokens', 'output_tokens'],
+    ['cacheReadTokens', 'cache_read_input_tokens'], ['cacheWriteTokens', 'cache_creation_input_tokens'],
+] as const;
+
+const expandHome = (file: string): string => (file === '~' || file.startsWith('~/') || file.startsWith('~\\') ? path.join(os.homedir(), file.slice(1)) : file);
+
+/** El texto de una entrada; bloques `system-reminder` completos, que inyecta el host, no cuentan. */
+function textOf(content: unknown): string | null {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return null;
+    const texts = content.filter((block) => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text as string).filter((text) => !/^<system-reminder>[\s\S]*<\/system-reminder>\s*$/.test(text));
+    return texts.length === 0 ? null : texts.join('');
+}
+
+/**
+ * La ruta del hijo tiene que ser exactamente la de ese agente en esa sesión, junto
+ * al transcript principal, dentro de `<config>/projects`, sin enlaces.
+ */
+function childFile(input: { configDir: string; transcriptPath: string; childPath: string; sessionId: string; agentId: string }): string {
+    const parent = path.resolve(expandHome(input.transcriptPath));
+    const child = path.resolve(expandHome(input.childPath));
+    const project = path.dirname(parent);
+    if (!/^[A-Za-z0-9._-]{1,256}$/.test(input.sessionId) || input.sessionId.startsWith('.') || path.basename(parent) !== `${input.sessionId}.jsonl`
+        || child !== path.join(project, input.sessionId, 'subagents', `agent-${input.agentId}.jsonl`)) throw new Error('Claude child transcript does not belong to this session and agent');
+    const config = path.resolve(input.configDir);
+    const relative = path.relative(path.join(config, 'projects'), child);
+    if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Claude child transcript is outside the native projects tree');
+    // La raíz de configuración puede ser un enlace legítimo (o `/var` en macOS); nada por debajo lo es.
+    return path.join(fs.realpathSync.native(config), 'projects', relative);
+}
+
+export function readClaudeDispatchTranscript(input: { configDir: string; transcriptPath: string; childPath: string; sessionId: string; agentId: string }): ClaudeDispatchTranscript {
+    const bytes = readGuardedFile(childFile(input), (descriptor, size) => {
+        const content = Buffer.alloc(Number(size));
+        for (let offset = 0; offset < content.length;) {
+            const read = fs.readSync(descriptor, content, offset, content.length - offset, offset);
+            if (read === 0) throw new Error('Claude child transcript changed while being read');
+            offset += read;
+        }
+        return content;
+    }, MAX_BYTES);
+    if (bytes === null) throw new Error('Claude child transcript is absent');
+    const lines = bytes.toString('utf8').split('\n');
+    // Lo que sigue al último salto es una línea a medio escribir: no es un final.
+    lines.pop();
+    let prompt: string | null | undefined;
+    let turn: Array<{ id: unknown; text: string | null; tool: boolean; stop: unknown }> = [];
+    let model: string | null | undefined;
+    const usage = new Map<unknown, Record<string, unknown>>();
+    for (const line of lines) {
+        if (line === '') continue;
+        const entry = JSON.parse(line) as Record<string, unknown> | null;
+        if (!entry || typeof entry !== 'object') throw new Error('Claude child transcript line is invalid');
+        if ((entry.agentId !== undefined && entry.agentId !== input.agentId) || (entry.sessionId !== undefined && entry.sessionId !== input.sessionId)) {
+            throw new Error('Claude child transcript belongs to another agent');
+        }
+        const message = entry.message as Record<string, unknown> | undefined;
+        if (entry.type === 'user' && entry.isMeta !== true && message) {
+            if (prompt === undefined) prompt = textOf(message.content);
+            turn = [];
+        } else if (entry.type === 'assistant' && message) {
+            const blocks = Array.isArray(message.content) ? message.content : [];
+            turn.push({ id: message.id, text: textOf(message.content), tool: blocks.some((block) => block && block.type === 'tool_use'), stop: message.stop_reason });
+            if (typeof message.model === 'string' && message.model !== '<synthetic>') model = model === undefined || model === message.model ? message.model : null;
+            if (message.usage && typeof message.usage === 'object') usage.set(message.id ?? entry.uuid, message.usage as Record<string, unknown>);
+        }
+    }
+    const last = turn[turn.length - 1];
+    let final: string | null = null;
+    if (last) {
+        const group = turn.filter((part) => part === last || (last.id !== undefined && part.id === last.id));
+        const text = group.map((part) => part.text ?? '').join('');
+        const ended = group.some((part) => part.stop === 'end_turn' || part.stop === 'stop_sequence') || /(^|\n)AWM-VERDICT\/1 .*\}\s*$/.test(text);
+        if (text !== '' && ended && !group.some((part) => part.tool)) final = text;
+    }
+    const total = (field: string): number | null => {
+        const values = [...usage.values()].map((value) => value[field]);
+        return values.length > 0 && values.every((value) => Number.isSafeInteger(value) && (value as number) >= 0)
+            ? (values as number[]).reduce((sum, value) => sum + value, 0) : null;
+    };
+    return {
+        dispatchId: dispatchIdOf(prompt), final, model: model ?? null,
+        // Los contadores solo son del rol completo cuando el final ya está escrito.
+        usage: final === null || usage.size === 0 ? null
+            : { ...Object.fromEntries(USAGE_FIELDS.map(([key, field]) => [key, total(field)])), calls: usage.size } as ClaudeDispatchTranscript['usage'],
+    };
 }

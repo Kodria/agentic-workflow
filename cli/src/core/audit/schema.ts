@@ -158,7 +158,7 @@ export function sanitizeBranch(branch: string | null): string | null {
 // Validadores: devuelven el valor normalizado o `undefined` (rechazo).
 
 type Check = (value: unknown) => unknown;
-interface Field { check: Check; required: boolean; }
+interface Field { check: Check; required: boolean; omit?: boolean; }
 type Shape = Record<string, Field>;
 
 const when = (predicate: (value: unknown) => boolean): Check => (value) => (predicate(value) ? value : undefined);
@@ -190,6 +190,11 @@ const list = (item: Check, max = MAX_LIST): Check => (value) => {
 const req = (check: Check): Field => ({ check, required: true });
 /** Dato que puede desconocerse: la ausencia queda explícita como `null`. */
 const opt = (check: Check): Field => ({ check, required: false });
+/**
+ * Atributo añadido a v1: ausente, no se escribe. Así una línea persistida antes de
+ * que existiera se vuelve a construir byte a byte y su reintento sigue siendo el mismo.
+ */
+const added = (check: Check): Field => ({ check, required: false, omit: true });
 
 const isPlain = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -205,7 +210,7 @@ function record(value: unknown, shape: Shape, at: string): Record<string, unknow
         const raw = Object.prototype.hasOwnProperty.call(value, key) ? value[key] : undefined;
         if (raw === undefined || raw === null) {
             if (field.required) throw new AuditError('invalid-event', `${at}.${key} is required`);
-            out[key] = null;
+            if (!field.omit) out[key] = null;
             continue;
         }
         const parsed = field.check(raw);
@@ -254,6 +259,9 @@ const reasonCode = oneOf(
     'not-applicable', 'cached', 'timeout', 'missing-tool', 'not-configured', 'user-skip', 'policy', 'dependency-failed', 'interrupted', 'error', 'unknown',
 );
 const signalName = oneOf('SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGABRT', 'SIGKILL', 'SIGSEGV', 'SIGPIPE', 'SIGTERM', 'other');
+/** Identificador de modelo de forma conocida; lo demás se desconoce, no se persiste. */
+export const isModelId = (value: unknown): value is string => typeof value === 'string' && value.length <= MAX_ID && MODEL_ID.test(value) && !looksSecret(value);
+const model = when(isModelId);
 const guarantee = oneOf('certified', 'not-certified', 'provider-bound', 'local-bound', 'presence-only', 'unverified', 'unknown');
 const checkScope = oneOf('task', 'slice', 'branch', 'changed', 'full', 'unknown');
 const checkProducer = oneOf('cli', 'provider', 'agent', 'controller', 'hook', 'unknown');
@@ -286,14 +294,26 @@ const SHAPES = {
         checkId: req(id), result: req(oneOf('pass', 'fail', 'error', 'skipped', 'interrupted', 'unknown')), exitCode: opt(int(-(2 ** 31), 2 ** 32)),
         signal: opt(signalName), durationMs: opt(count), reason: opt(reasonCode), receiptRef: opt(digest), attempt: opt(int(1, 1000)),
     },
-    'review.start': { reviewId: req(id), role: req(reviewRole), lens: opt(reviewLens), round: req(int(0, 1000)), candidateDigest: opt(digest) },
-    'review.end': { reviewId: req(id), outcome: req(oneOf('clean', 'changes-requested', 'interrupted', 'no-response', 'unknown')) },
+    'review.start': {
+        reviewId: req(id), role: req(reviewRole), lens: opt(reviewLens), round: req(int(0, 1000)), candidateDigest: opt(digest),
+        scope: added(id), requestedModel: added(model),
+    },
+    'review.end': {
+        reviewId: req(id), outcome: req(oneOf('clean', 'changes-requested', 'interrupted', 'no-response', 'unknown')),
+        findingCount: added(count), findingIds: added(list(findingId, 32)), observedModel: added(model), captureMs: added(count),
+    },
     finding: { reviewId: req(id), findingId: req(findingId), severity: req(severity), defectClass: opt(defectClass), evidenceRef: opt(digest) },
     resolution: { findingId: req(findingId), how: req(oneOf('fixed', 'accepted', 'unresolved')), causeRef: opt(digest) },
-    context: { sourceIds: opt(list(sourceId)), retrievedIds: opt(list(sourceId)), bytes: opt(count), expansions: opt(count), policy: opt(contextPolicy), model: opt(matching(MODEL_ID)) },
+    context: {
+        sourceIds: opt(list(sourceId)), retrievedIds: opt(list(sourceId)), bytes: opt(count), expansions: opt(count), policy: opt(contextPolicy), model: opt(matching(MODEL_ID)),
+        reused: added(bool), reason: added(reasonCode), captureMs: added(count),
+    },
     usage: {
         calls: opt(count), inputTokens: opt(count), outputTokens: opt(count), cacheReadTokens: opt(count), cacheWriteTokens: opt(count),
         currency: opt(matching(/^[A-Z]{3}$/)), cost: opt(amount), durationMs: opt(count), source: req(usageSource), level: opt(usageLevel),
+        // Jerarquía y tiempo de una llamada: sin ellos no se sabe si un agregado ya la contiene ni si corrió en paralelo.
+        callId: added(id), parentId: added(id), requestedModel: added(model), observedModel: added(model),
+        startedMs: added(count), endedMs: added(count), clock: added(id), captureMs: added(count),
     },
     // La identidad técnica puede ser un árbol de git o una huella del candidato.
     'qa.approved': { identity: req(when((value) => isDigest(value) || (typeof value === 'string' && COMMIT.test(value)))), result: req(oneOf('certified', 'limited', 'rejected')) },

@@ -89,3 +89,34 @@ export function readClaudeHookPair(stopValue: unknown, now: Date): { lifecycle: 
     const lifecycle = normalizeClaudeSubagentLifecycle(start, stop);
     return { lifecycle, transcriptPath: stop.agent_transcript_path as string };
 }
+
+// ---------------------------------------------------------------------------
+// Ciclo de AWM: emparejamiento por sesión e hijo, sin clave de routing. Solo valida
+// la forma de la entrada del host; la autoridad es la reserva del ciclo.
+
+export type ClaudeCycleEvent =
+    | { kind: 'start'; sessionId: string; agentId: string }
+    | { kind: 'stop'; sessionId: string; agentId: string; transcriptPath: string; childTranscriptPath: string; message: string | null }
+    | { kind: 'handback'; sessionId: string; agentId: string; toolUseId: string; message: string };
+
+const bounded = (value: unknown, max: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes('\0');
+
+/** `null` cuando la entrada no es el evento pedido de un subagente (Claude Code, hooks reference). */
+export function parseClaudeCyclePayload(value: unknown, kind: 'start' | 'stop' | 'handback'): ClaudeCycleEvent | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const row = value as Record<string, unknown>;
+    if (!bounded(row.session_id, 256) || typeof row.agent_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(row.agent_id)) return null;
+    const sessionId = row.session_id as string;
+    const agentId = row.agent_id;
+    if (kind === 'start') return row.hook_event_name === 'SubagentStart' ? { kind, sessionId, agentId } : null;
+    if (kind === 'stop') {
+        if (row.hook_event_name !== 'SubagentStop' || !bounded(row.transcript_path, 4096) || !bounded(row.agent_transcript_path, 4096)) return null;
+        const message = row.last_assistant_message;
+        if (message !== undefined && message !== null && typeof message !== 'string') return null;
+        return { kind, sessionId, agentId, transcriptPath: row.transcript_path, childTranscriptPath: row.agent_transcript_path, message: message ? message : null };
+    }
+    const input = row.tool_input as Record<string, unknown> | null | undefined;
+    if (row.hook_event_name !== 'PostToolUse' || row.tool_name !== 'SubagentHandback' || !bounded(row.tool_use_id, 256)
+        || !input || typeof input !== 'object' || typeof input.message !== 'string') return null;
+    return { kind, sessionId, agentId, toolUseId: row.tool_use_id as string, message: input.message };
+}

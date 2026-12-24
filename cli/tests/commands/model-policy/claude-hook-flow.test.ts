@@ -6,6 +6,8 @@ import { approvePolicy } from '../../../src/core/model-policy/store';
 import { canonicalPolicyDigest } from '../../../src/core/model-policy/canonical';
 import { ensureMachineKey } from '../../../src/core/model-policy/machine-key';
 import { readStoredEventReceipt } from '../../../src/core/model-policy/event-store';
+import { auditLines } from '../../helpers/audit-fixture';
+import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, tempConfig, verdictOf, writtenState, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('Claude hook to event receipt integration', () => {
     it('captures a real-format hook pair and assistant trace without paid inference', () => {
@@ -72,5 +74,256 @@ describe('Claude hook to event receipt integration', () => {
             if (previous.config === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous.config;
             fs.rmSync(root, { recursive: true, force: true });
         }
+    });
+});
+
+describe('Claude native verdict capture (no journal)', () => {
+    const SESSION = 'b1946ac9-2492-4d7e-8f5a-7c9d0e1f2a3b';
+    let repo: NativeRepo;
+    let configDir: string;
+    let counter = 0;
+    let previousConfig: string | undefined;
+
+    beforeEach(() => {
+        repo = makeNativeRepo();
+        configDir = tempConfig('awm-claude-config-');
+        previousConfig = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = configDir;
+    });
+    afterEach(() => {
+        if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfig;
+        fs.rmSync(configDir, { recursive: true, force: true });
+        repo.cleanup();
+    });
+
+    const project = () => path.join(configDir, 'projects', 'p');
+    const childPath = (agent: string, session = SESSION) => path.join(project(), session, 'subagents', `agent-${agent}.jsonl`);
+    const nextAgent = () => `a${(counter++).toString(16).padStart(8, '0')}`;
+    const at = () => new Date().toISOString();
+
+    const userLine = (agent: string, content: string) =>
+        JSON.stringify({ type: 'user', isSidechain: true, agentId: agent, sessionId: SESSION, timestamp: at(), message: { role: 'user', content } });
+    const assistantLine = (agent: string, content: unknown[], stopReason: string | null, id = 'msg_1') =>
+        JSON.stringify({ type: 'assistant', isSidechain: true, agentId: agent, sessionId: SESSION, timestamp: at(),
+            message: { id, role: 'assistant', model: 'claude-sonnet-4-6', content, stop_reason: stopReason,
+                usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 0 } } });
+    const finalLine = (agent: string, text: string) => assistantLine(agent, [{ type: 'text', text }], 'end_turn');
+
+    function transcript(agent: string, lines: string[], session = SESSION): string {
+        const file = childPath(agent, session);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, lines.map((line) => `${line}\n`).join(''));
+        return file;
+    }
+
+    const payload = (event: string, agent: string, extra: Record<string, unknown> = {}) => ({
+        session_id: SESSION, agent_id: agent, agent_type: 'general-purpose', hook_event_name: event, cwd: repo.root,
+        transcript_path: path.join(project(), `${SESSION}.jsonl`), ...extra,
+    });
+
+    function hook(event: 'start' | 'stop' | 'handback', value: unknown, cwd = repo.root, args: string[] = ['--cwd', cwd]) {
+        const result = runCli(['model-policy', 'hook-event', '--event', event, ...args], cwd, JSON.stringify(value), { CLAUDE_CONFIG_DIR: configDir });
+        expect(result.status).toBe(0);
+        expect(result.stdout).toBe('');
+        return result;
+    }
+    const start = (agent: string) => hook('start', payload('SubagentStart', agent));
+    const stop = (agent: string, message: string | undefined, file = childPath(agent)) =>
+        hook('stop', payload('SubagentStop', agent, { agent_transcript_path: file, stop_hook_active: false, ...(message === undefined ? {} : { last_assistant_message: message }) }));
+    const handback = (agent: string, message: string, toolUseId = 'toolu_01') =>
+        hook('handback', payload('PostToolUse', agent, { tool_name: 'SubagentHandback', tool_use_id: toolUseId, tool_input: { message }, tool_response: {} }));
+
+    /** A fresh review reservation and a started child whose transcript carries its prompt. */
+    function review(implementer = 'parent') {
+        const reserved = reserve(repo.root, repo.runId, 'claude-code', SESSION, reviewArgs(implementer));
+        const agent = nextAgent();
+        start(agent);
+        const prompt = userLine(agent, `${reserved.header}\nReview slice S5.`);
+        return { reserved, agent, prompt, seen: () => verdictOf(repo.root, repo.runId, reserved.dispatchId) };
+    }
+
+    it('accredits only the reserved child whose terminal block matches the dispatch', () => {
+        const implementation = reserve(repo.root, repo.runId, 'claude-code', SESSION, implementationArgs);
+        expect(implementation.header).toBe(`AWM-DISPATCH/1 ${implementation.dispatchId}`);
+        const implementer = nextAgent();
+        start(implementer);
+        transcript(implementer, [userLine(implementer, `${implementation.header}\nImplement S5.`), finalLine(implementer, 'status: DONE')]);
+        stop(implementer, 'status: DONE');
+        expect(verdictOf(repo.root, repo.runId, implementation.dispatchId)).toMatchObject({ status: 'implementer-registered', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.bound, repo.runId)).toEqual([]);
+
+        const withVerdict = review(implementation.dispatchId);
+        const report = `verdict: approved\ntotals: 0 critical / 0 important / 0 minor\n${block(withVerdict.reserved.dispatchId)}`;
+        transcript(withVerdict.agent, [withVerdict.prompt, finalLine(withVerdict.agent, report)]);
+        stop(withVerdict.agent, report);
+        const claudeStopWithVerdict = withVerdict.seen();
+
+        const silent = review(implementation.dispatchId);
+        transcript(silent.agent, [silent.prompt, finalLine(silent.agent, 'Looks fine to me.')]);
+        stop(silent.agent, 'Looks fine to me.');
+        const claudeStopWithoutVerdictOrHandback = silent.seen();
+
+        const foreign = review(implementation.dispatchId);
+        const elsewhere = block(withVerdict.reserved.dispatchId);
+        transcript(foreign.agent, [foreign.prompt, finalLine(foreign.agent, elsewhere)]);
+        stop(foreign.agent, elsewhere);
+        const claudeStopOtherDispatch = foreign.seen();
+
+        // The implementer's identity presents a valid review prompt and block.
+        const self = reserve(repo.root, repo.runId, 'claude-code', SESSION, reviewArgs(implementation.dispatchId));
+        transcript(implementer, [userLine(implementer, `${self.header}\nReview.`), finalLine(implementer, block(self.dispatchId))]);
+        stop(implementer, block(self.dispatchId));
+        const claudeStopImplementer = verdictOf(repo.root, repo.runId, self.dispatchId);
+
+        expect(claudeStopWithVerdict.acceptedAsVerdict).toBe(true);
+        expect(claudeStopWithVerdict).toMatchObject({ status: 'accredited', result: 'clean', findingCount: 0, assurance: 'local-bound' });
+        expect(claudeStopWithoutVerdictOrHandback.acceptedAsVerdict).toBe(false);
+        expect(claudeStopWithoutVerdictOrHandback.status).toBe('presence-only');
+        expect(claudeStopOtherDispatch.acceptedAsVerdict).toBe(false);
+        expect(claudeStopImplementer.acceptedAsVerdict).toBe(false);
+        expect(receiptsAt(repo.bound, repo.runId)).toEqual([`${withVerdict.reserved.dispatchId}.json`]);
+
+        const events = auditLines(repo.bound, repo.runId);
+        expect(events.filter((event) => event.type === 'review.end' && (event.data as Record<string, unknown>).reviewId === withVerdict.reserved.reviewId))
+            .toEqual([expect.objectContaining({ origin: 'provider', data: expect.objectContaining({ outcome: 'clean', findingCount: 0, observedModel: 'claude-sonnet-4-6' }) })]);
+        expect(events.filter((event) => event.type === 'usage')).toEqual([
+            expect.objectContaining({ origin: 'provider', data: expect.objectContaining({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, source: 'provider', level: 'role' }) }),
+        ]);
+    });
+
+    it('is idempotent for an identical stop and invalidates a later different final', () => {
+        const run = review();
+        const report = `verdict: approved\n${block(run.reserved.dispatchId)}`;
+        transcript(run.agent, [run.prompt, finalLine(run.agent, report)]);
+        stop(run.agent, report);
+        stop(run.agent, report);
+        expect(run.seen().acceptedAsVerdict).toBe(true);
+        expect(receiptsAt(repo.bound, repo.runId)).toHaveLength(1);
+        const other = block(run.reserved.dispatchId, 'changes-requested', ['F1']);
+        transcript(run.agent, [run.prompt, finalLine(run.agent, other)]);
+        stop(run.agent, other);
+        expect(run.seen()).toMatchObject({ status: 'invalidated', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.bound, repo.runId)).toEqual([]);
+        stop(run.agent, report);
+        expect(run.seen().acceptedAsVerdict).toBe(false);
+    });
+
+    it('accredits with a delayed transcript but not against a visible conflict or a foreign prompt', () => {
+        const attempt = (lines: (run: ReturnType<typeof review>) => string[], file?: (agent: string) => string) => {
+            const run = review();
+            const report = `verdict: approved\n${block(run.reserved.dispatchId)}`;
+            const written = transcript(run.agent, lines(run));
+            stop(run.agent, report, file ? file(run.agent) : written);
+            return run.seen();
+        };
+        const claudeDelayedTranscript = attempt((run) => [run.prompt]);
+        const claudePendingTool = attempt((run) => [run.prompt, assistantLine(run.agent, [{ type: 'text', text: 'Reading the diff.' }], null),
+            assistantLine(run.agent, [{ type: 'tool_use', id: 'toolu_9', name: 'Read', input: {} }], 'tool_use')]);
+        const claudeConflictingFinal = attempt((run) => [run.prompt, finalLine(run.agent, block(run.reserved.dispatchId, 'changes-requested', ['F1']))]);
+        const differentWithoutBlock = attempt((run) => [run.prompt, finalLine(run.agent, 'Actually I found a problem.')]);
+        const noPrompt = attempt((run) => [userLine(run.agent, 'Review slice S5.')]);
+        const foreignFile = attempt((run) => [run.prompt], () => {
+            const other = nextAgent();
+            return transcript(other, [userLine(other, 'something else')]);
+        });
+        const partialLine = review();
+        const partialReport = block(partialLine.reserved.dispatchId);
+        const file = transcript(partialLine.agent, [partialLine.prompt]);
+        fs.appendFileSync(file, finalLine(partialLine.agent, block(partialLine.reserved.dispatchId, 'changes-requested', ['F1'])).slice(0, 40));
+        stop(partialLine.agent, partialReport);
+
+        expect(claudeDelayedTranscript.acceptedAsVerdict).toBe(true);
+        expect(claudePendingTool.acceptedAsVerdict).toBe(true);
+        expect(partialLine.seen().acceptedAsVerdict).toBe(true);
+        expect(claudeConflictingFinal.acceptedAsVerdict).toBe(false);
+        expect(differentWithoutBlock.acceptedAsVerdict).toBe(false);
+        expect(noPrompt.acceptedAsVerdict).toBe(false);
+        expect(foreignFile.acceptedAsVerdict).toBe(false);
+    });
+
+    it('accredits before the routing name filter, with an approved policy and a generic agent type', () => {
+        const selected = { selector: { kind: 'model' as const, id: 'claude-sonnet-4-6' }, effort: { kind: 'runtime-default' as const } };
+        const content = { schema: 'model-policy/v1' as const, mappings: [{ target: 'claude-code' as const, runtimeKind: 'native',
+            profiles: { mechanical: selected, integration: selected, judgment: selected }, fullCapability: selected,
+            degradation: { allowMissingModelOverride: false, allowMissingEffortOverride: false, allowMissingObservedIdentity: false } }],
+            implementationBudget: { maxAttempts: 3 as const, escalation: ['mechanical', 'integration', 'judgment'] as ['mechanical', 'integration', 'judgment'], judgmentEfforts: ['medium', 'high'] as ['medium', 'high'] } };
+        fs.writeFileSync(path.join(repo.root, 'candidate.json'), JSON.stringify(content));
+        approvePolicy({ file: 'candidate.json', scope: 'project', cwd: repo.root, expectedDigest: canonicalPolicyDigest(content) });
+        const run = review();
+        const report = block(run.reserved.dispatchId);
+        transcript(run.agent, [run.prompt]);
+        stop(run.agent, report);
+        expect(run.seen().acceptedAsVerdict).toBe(true);
+    });
+
+    it('accredits a Handback report only once its stop confirms it', () => {
+        const run = review();
+        const report = `verdict: approved\n${block(run.reserved.dispatchId)}`;
+        transcript(run.agent, [run.prompt]);
+        handback(run.agent, report);
+        expect(run.seen().acceptedAsVerdict).toBe(false);
+        expect(receiptsAt(repo.bound, repo.runId)).toEqual([]);
+        stop(run.agent, 'I delivered my report to the caller.');
+        expect(run.seen()).toMatchObject({ acceptedAsVerdict: true, result: 'clean' });
+        expect(receiptsAt(repo.bound, repo.runId)).toEqual([`${run.reserved.dispatchId}.json`]);
+
+        const silent = review();
+        transcript(silent.agent, [silent.prompt]);
+        handback(silent.agent, `verdict: approved\n${block(silent.reserved.dispatchId)}`);
+        stop(silent.agent, undefined);
+        expect(silent.seen().acceptedAsVerdict).toBe(true);
+
+        const clash = review();
+        transcript(clash.agent, [clash.prompt]);
+        handback(clash.agent, block(clash.reserved.dispatchId));
+        stop(clash.agent, block(clash.reserved.dispatchId, 'changes-requested', ['F1']));
+        expect(clash.seen().acceptedAsVerdict).toBe(false);
+
+        const twice = review();
+        transcript(twice.agent, [twice.prompt]);
+        handback(twice.agent, block(twice.reserved.dispatchId, 'changes-requested', ['F1']), 'toolu_01');
+        handback(twice.agent, block(twice.reserved.dispatchId), 'toolu_02');
+        stop(twice.agent, 'done');
+        expect(twice.seen().acceptedAsVerdict).toBe(false);
+    });
+
+    it('keeps NEEDS_CONTEXT pending and never stores the report text or the prompt', () => {
+        const run = review();
+        const secret = 'zebra-private-sentence';
+        transcript(run.agent, [userLine(run.agent, `${run.reserved.header}\n${secret}`)]);
+        stop(run.agent, `status: NEEDS_CONTEXT\nmissing-source: ${secret}\nreason: ${secret}`);
+        expect(run.seen()).toMatchObject({ status: 'pending', reason: 'needs-context', acceptedAsVerdict: false });
+        const report = `${secret}\nverdict: approved\n${block(run.reserved.dispatchId)}`;
+        const result = stop(run.agent, report);
+        expect(run.seen().acceptedAsVerdict).toBe(true);
+        expect(writtenState(repo.root, repo.bound)).not.toContain(secret);
+        expect(result.stderr).not.toContain(secret);
+    });
+
+    it('writes the receipt only at the bound worktree, from the origin checkout without --cwd', () => {
+        const linked = makeNativeRepo({ linked: true });
+        try {
+            fs.writeFileSync(path.join(linked.bound, 'change.txt'), 'candidate only in the worktree');
+            const reserved = reserve(linked.bound, linked.runId, 'claude-code', SESSION, reviewArgs());
+            const agent = nextAgent();
+            const value = (event: string, extra: Record<string, unknown> = {}) => ({ ...payload(event, agent, extra), cwd: linked.root });
+            const file = transcript(agent, [userLine(agent, `${reserved.header}\nReview.`)]);
+            hook('start', value('SubagentStart'), linked.root, []);
+            const report = block(reserved.dispatchId);
+            const stopValue = value('SubagentStop', { agent_transcript_path: file, last_assistant_message: report });
+            const clone = path.join(tempConfig('awm-clone-'), 'clone');
+            linked.git('clone', '-q', linked.root, clone);
+            hook('stop', stopValue, clone, []);
+            expect(receiptsAt(linked.bound, linked.runId)).toEqual([]);
+            hook('stop', stopValue, linked.root, []);
+            expect(receiptsAt(linked.bound, linked.runId)).toEqual([`${reserved.dispatchId}.json`]);
+            expect(receiptsAt(linked.root, linked.runId)).toEqual([]);
+            expect(receiptsAt(clone, linked.runId)).toEqual([]);
+            expect(verdictOf(linked.bound, linked.runId, reserved.dispatchId).acceptedAsVerdict).toBe(true);
+            fs.rmSync(path.dirname(clone), { recursive: true, force: true });
+            // A correction after the verdict makes it stale: the candidate is no longer the reviewed one.
+            fs.writeFileSync(path.join(linked.bound, 'change.txt'), 'corrected');
+            expect(verdictOf(linked.bound, linked.runId, reserved.dispatchId)).toMatchObject({ status: 'stale-candidate', acceptedAsVerdict: false });
+        } finally { linked.cleanup(); }
     });
 });
