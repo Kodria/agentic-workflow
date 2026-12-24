@@ -76,6 +76,13 @@ Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs 
 
 **Efectos a tratar en su slice.** S9 ata los recibos a corrida y fase. S11 debe juzgar los commits posteriores al sello por las rutas autorizadas, incluida la auditoría: con recibos estrictos un commit de auditoría, documentación o retro posterior a la verificación cuenta como tardío. R3 y R4 deben revisarse antes de ejecutarse donde esperen reutilización.
 
+**Precisiones tras la revisión de S8.** Decididas por el controlador sin ampliar alcance; quedan para la auditoría.
+
+- Diseño §6.2: qué plan gobierna un checkout (ver la precisión fechada).
+- `hook-fast` congelado informa la omisión con motivo y sale con 0, para no mostrar un error del host en cada edición. La salida nunca dice `pass`.
+- S9 asume también `commands/sensors/run.ts` y `commands/preflight/checks.ts`: tras el sello, ninguna entrada de AWM lanza sensores, incluidas `sensors run`, `--all` y `preflight --verify-sensors`. Su escritor de estado sigue el formato que lee `core/evidence/phase-state.ts`.
+- S11 debe cerrar la corrida con `closeRun`: hasta entonces los últimos hechos de solicitudes quedan solo en el directorio Git común.
+
 ## Mapa de ejecución
 
 | Slice | Resultado | Contexto | IDs de la base v1.10 |
@@ -644,7 +651,7 @@ La decisión de sellar y la comprobación posterior comparten la misma identidad
 
 **Responsabilidad** QA-05, QA-06, CAC-06, DOC-03, RET-03, RET-04, VAL-13, PEN-02.
 
-**Archivos** `core/evidence/{approval,write-policy}.ts (+)`, `core/changes/{receipt,worktree}.ts`, `core/plan/identity.ts`, `commands/{cycle,plan}/index.ts`, `core/admission/{index,registry-contracts}.ts`, `commands/watch/supervisor.ts`, `core/evidence/{phase-state,native-verdict}.ts`, `commands/sensors/index.ts`, `core/journal/{store,paths}.ts`, `docs/awm/workflow.json` en la raíz del CLI solo tras aprobación.
+**Archivos** `core/evidence/{approval,write-policy}.ts (+)`, `core/changes/{receipt,worktree}.ts`, `core/plan/identity.ts`, `commands/{cycle,plan}/index.ts`, `core/admission/{index,registry-contracts}.ts`, `commands/watch/supervisor.ts`, `core/evidence/{phase-state,native-verdict}.ts`, `commands/sensors/index.ts`, `core/journal/{store,paths}.ts`, `docs/awm/workflow.json` en la raíz del CLI solo tras aprobación. Además `commands/sensors/run.ts` y `commands/preflight/checks.ts` para que ninguna entrada lance sensores tras el sello (precisión 24-12-2026).
 
 #### Implementation
 
