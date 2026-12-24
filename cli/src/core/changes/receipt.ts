@@ -2,12 +2,14 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { writeFileAtomic } from '../atomic-file';
+import { ownAuditDelta } from '../audit/read';
 import { cliVersion } from '../cli-version';
 import { sameExistingPath } from '../paths';
 import type { RunOutput } from '../../commands/sensors/types';
 import { MAX_SENSOR_NAME, isCommitId, isOverall, isSensorName, isSensorStatus, type Overall, type SensorStatus } from './types';
 import { esc, isCanonicalIso, isSingleLine } from './text-safety';
-import { REASON_GIT_FAILED, REASON_NOT_REPO, gitState } from './worktree';
+import { repoRoot } from './git';
+import { REASON_GIT_FAILED, REASON_NOT_REPO, gitState, type GitState } from './worktree';
 import { isSafeRepoRel } from '../../commands/sensors/inputs-digest';
 import { parseSensorInputs } from '../../commands/sensors/compatibility/contract';
 
@@ -315,10 +317,17 @@ export function readReceipt(root: string, commit: string): ReadReceipt {
 
 export type Precondition = { eligible: true; root: string; commit: string } | { eligible: false; reason: string };
 
+/** The tree measure of a receipt: the record the current run appends to is not a change of the candidate. */
+function treeState(cwd: string, untracked: boolean): GitState {
+    const root = repoRoot(cwd);
+    const own = root === null ? null : ownAuditDelta(root);
+    return gitState(cwd, untracked, own === null ? [] : [own]);
+}
+
 /** Measured BEFORE the run: a receipt certifies a commit only when the tree equals it. */
 export function captureReceiptPrecondition(cwd: string): Precondition {
     if (typeof cwd !== 'string' || cwd.length === 0) return { eligible: false, reason: 'cwd must be a non-empty string' };
-    const state = gitState(cwd, true);
+    const state = treeState(cwd, true);
     if (state.kind === 'not-repo') return { eligible: false, reason: REASON_NOT_REPO };
     if (state.kind === 'failed') return { eligible: false, reason: REASON_GIT_FAILED };
     if (state.dirty) return { eligible: false, reason: 'working tree has uncommitted changes (commit them first)' };
@@ -331,7 +340,7 @@ export function finalizeReceipt(pre: Precondition, output: Pick<RunOutput, 'over
     try {
         if (pre === null || typeof pre !== 'object') return 'no sensor receipt written: precondition was not captured\n';
         if (!pre.eligible) return `no sensor receipt written: ${esc(pre.reason)}\n`;
-        const after = gitState(pre.root, false);
+        const after = treeState(pre.root, false);
         if (after.kind === 'failed') return `no sensor receipt written: ${REASON_GIT_FAILED}\n`;
         if (after.kind === 'not-repo') return `no sensor receipt written: ${REASON_NOT_REPO}\n`;
         if (after.commit !== pre.commit || after.dirty) return 'no sensor receipt written: HEAD or tracked files changed during the run\n';

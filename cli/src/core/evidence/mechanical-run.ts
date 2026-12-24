@@ -26,6 +26,7 @@ import fs from 'fs';
 import path from 'path';
 import picomatch from 'picomatch/posix';
 import { writeFileAtomicDurable } from '../atomic-file';
+import { ownAuditDelta } from '../audit/read';
 import { execGit } from '../changes/git-env';
 import { redactArgv, redactText } from '../journal/redact';
 
@@ -260,7 +261,9 @@ function isEvidenceRuntimePath(repoRel: string): boolean {
 function listCandidatePaths(root: string): string[] {
   try {
     const out = execGit(root, ['ls-files', '-co', '--exclude-standard', '-z'], { stderr: 'ignore' });
-    return out.split('\0').filter((p) => p.length > 0 && !isEvidenceRuntimePath(p));
+    // The record the current run appends to is not an input of what was run.
+    const own = ownAuditDelta(root);
+    return out.split('\0').filter((p) => p.length > 0 && p !== own && !isEvidenceRuntimePath(p));
   } catch {
     throw new Error('candidate contentDigest unavailable: git enumeration failed');
   }

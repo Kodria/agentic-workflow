@@ -7,6 +7,7 @@ import { readJournal } from '../../core/journal/store';
 import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
+import { ownAuditDelta } from '../../core/audit/read';
 import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
 import { hasOptOut } from '../../core/changes/trailers';
@@ -112,7 +113,8 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     if (movedAfterDerive) return failed(movedAfterDerive);
 
     // R3.6: the tree equals HEAD (apart from docs/changes and the runtime state) and a receipt vouches for HEAD.
-    if (isDirtyOutside(root, [RECORD_DIR])) return fail('tree-dirty', `working tree has uncommitted changes outside ${RECORD_DIR}/`, REMEDY_RECEIPT);
+    const own = ownAuditDelta(root);
+    if (isDirtyOutside(root, own === null ? [RECORD_DIR] : [RECORD_DIR, own])) return fail('tree-dirty', `working tree has uncommitted changes outside ${RECORD_DIR}/`, REMEDY_RECEIPT);
     const receipt = readReceipt(root, head);
     if (!receipt.ok) return fail(receipt.code, `no valid sensor receipt for HEAD ${head.slice(0, 12)}`, REMEDY_RECEIPT);
     const verification: Verification = { commit: receipt.receipt.commit, overall: receipt.receipt.overall, sensors: receipt.receipt.sensors, receipt_digest: receipt.receipt.digest };
@@ -249,7 +251,8 @@ const deriveOnce = (run: ValidateRun): Derived => (run.derived ??= deriveFields(
 function lateFiles(run: ValidateRun, commit: string): { count: number; first: string[] } | null {
     if (!run.late.has(commit)) {
         // VAL-05: a receipt certifies the verified commit, so every later change outside the records is late.
-        const files = changedFiles(run.root, commit, run.head)?.filter((f) => !f.startsWith(`${RECORD_DIR}/`));
+        const own = ownAuditDelta(run.root, commit);
+        const files = changedFiles(run.root, commit, run.head)?.filter((f) => f !== own && !f.startsWith(`${RECORD_DIR}/`));
         run.late.set(commit, files === undefined ? null : { count: files.length, first: files.slice(0, MAX_LATE_PATHS) });
     }
     return run.late.get(commit) ?? null;

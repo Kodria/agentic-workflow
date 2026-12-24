@@ -2,6 +2,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { bad, expectLinearScaling, branchOff, makeHiddenSubmodule, cloneRepo, makeRepo, nonRepoDir as plainDir, spyOnGit, withEnv, type TestRepo } from './helpers';
+import crypto from 'crypto';
+import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
+import { ownAuditDelta } from '../../../src/core/audit/read';
+import { computeCandidateContentDigest } from '../../../src/core/evidence/mechanical-run';
+import { check, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes, commonGitDir, currentBranch, listWorktreeRoots } from '../../../src/core/changes/git';
 
 const ANY_DIR = os.tmpdir();
@@ -531,5 +536,81 @@ describe('worktree identity helpers for audit custody', () => {
         fs.mkdirSync(path.join(repo.root, 'docs', 'awm', 'audit'), { recursive: true });
         fs.writeFileSync(path.join(repo.root, 'docs', 'awm', 'audit', 'x.jsonl'), '{}\n');
         expect(isDirtyOutside(repo.root, [])).toBe(true);
+    });
+});
+
+// S9 (design 9): only the delta the writer of the current run can attribute to itself stops counting as a change.
+describe('the appends of the current run are not a change of the tree', () => {
+    let repo: AuditRepo;
+    let runId: string;
+    const begin = (): string => {
+        const opened = openRun(repo.root, openOptions()).runId;
+        bindRun(repo.root, opened, '.');
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'docs: audit');
+        return opened;
+    };
+    beforeEach(() => { repo = makeAuditRepo(); runId = begin(); });
+    afterEach(() => { repo.cleanup(); });
+
+    const file = (id = runId): string => path.join(repo.root, 'docs', 'awm', 'audit', `${id}.jsonl`);
+    const relative = (id = runId): string => `docs/awm/audit/${id}.jsonl`;
+    const write = (name: string, content: string): void => {
+        fs.mkdirSync(path.dirname(path.join(repo.root, name)), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, name), content);
+    };
+    const append = (): unknown => appendRunEvents(repo.root, runId, 'cli', [check(crypto.randomUUID())]);
+    const dirty = (): boolean => {
+        const own = ownAuditDelta(repo.root);
+        return isDirtyOutside(repo.root, own === null ? [] : [own]);
+    };
+
+    it('discounts the file of the run that holds this checkout while it is what the writer wrote', () => {
+        append();
+        expect(ownAuditDelta(repo.root)).toBe(relative());
+        expect(isDirtyOutside(repo.root, [])).toBe(true);
+        expect(dirty()).toBe(false);
+    });
+
+    it('keeps a foreign change next to it', () => {
+        append();
+        write('src/other.ts', 'export const other = 1;\n');
+        expect(dirty()).toBe(true);
+    });
+
+    it('discounts nothing once a line was edited by hand', () => {
+        append();
+        fs.appendFileSync(file(), '{"foreign":true}\n');
+        expect(ownAuditDelta(repo.root)).toBeNull();
+        expect(dirty()).toBe(true);
+    });
+
+    it('discounts nothing when the committed or staged content is not the writer content', () => {
+        const written = fs.readFileSync(file(), 'utf8');
+        fs.appendFileSync(file(), '{"foreign":true}\n');
+        repo.git('add', '-A');
+        fs.writeFileSync(file(), written);
+        expect(ownAuditDelta(repo.root)).toBeNull();
+        repo.git('commit', '-q', '-m', 'docs: tampered');
+        expect(ownAuditDelta(repo.root)).toBeNull();
+    });
+
+    it('never discounts the file of another run', () => {
+        const earlier = runId;
+        closeRun(repo.root, earlier);
+        runId = begin();
+        append();
+        expect(ownAuditDelta(repo.root)).toBe(relative());
+        fs.appendFileSync(file(earlier), '{"foreign":true}\n');
+        expect(dirty()).toBe(true);
+    });
+
+    it('a mechanical candidate digest ignores those appends and nothing else', () => {
+        write('src/app.ts', 'export const app = 1;\n');
+        const before = computeCandidateContentDigest(repo.root);
+        append();
+        expect(computeCandidateContentDigest(repo.root)).toBe(before);
+        write('src/app.ts', 'export const app = 2;\n');
+        expect(computeCandidateContentDigest(repo.root)).not.toBe(before);
     });
 });

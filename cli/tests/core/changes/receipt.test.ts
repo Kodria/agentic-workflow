@@ -14,6 +14,8 @@ import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, type TestRepo } fr
 import { buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
+import { appendRunEvents, bindRun, openRun } from '../../../src/core/audit/binding';
+import { check, openOptions } from '../../helpers/audit-fixture';
 import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
 import { resolveSensorProject } from '../../../src/commands/sensors/project';
@@ -1163,3 +1165,30 @@ describe('an unfinished run certifies nothing (CAC-03)', () => {
     });
 });
 
+
+// S9: the run record grows while the cycle runs; it must not withhold the receipt of its own commit.
+describe('the appends of the current run do not withhold a receipt', () => {
+    const append = (runId: string) => appendRunEvents(root, runId, 'cli', [check(crypto.randomUUID())]);
+    const run = (): string => {
+        const { runId } = openRun(root, openOptions());
+        bindRun(root, runId, '.');
+        g('add', '-A');
+        g('commit', '-q', '-m', 'docs: audit');
+        return runId;
+    };
+
+    test('before the run, during it, and after it', () => {
+        const runId = run();
+        append(runId);
+        const pre = captureReceiptPrecondition(root);
+        expect(pre).toMatchObject({ eligible: true });
+        append(runId);
+        expect(finalizeReceipt(pre, output)).toBe('');
+    });
+
+    test('a hand edit of that file still withholds it', () => {
+        const runId = run();
+        fs.appendFileSync(path.join(root, 'docs', 'awm', 'audit', `${runId}.jsonl`), '{"foreign":true}\n');
+        expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false });
+    });
+});

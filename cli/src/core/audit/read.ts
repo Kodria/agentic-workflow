@@ -5,7 +5,8 @@ import fs from 'fs';
 import path from 'path';
 import { AUDIT_SEGMENTS, assertRootPresent, auditFileAt, checkoutAt, heldEvents, lockedRun, runDir } from './custody';
 import { verifiesPrefix } from './cursor';
-import { readOwner, samePlace, type RunState } from './owner';
+import { readOwner, samePlace, type Checkout, type Owner, type RunState } from './owner';
+import { currentBranch, runGit, runGitBytes } from '../changes/git';
 import { AUDIT_DIR, AuditError, MAX_AUDIT_BYTES, auditRelativePath, isRunId, type AuditEvent } from './schema';
 import { leafStat, readAuditLog, readBounded, safeDirectory, sanitized, toLf, withLock } from './store';
 
@@ -49,6 +50,69 @@ export function readRun(cwd: string, runId: string): RunRead {
     });
 }
 
+/** El contenido del archivo de auditoría de una ejecución de este checkout si es, byte a byte, lo que escribió AWM. */
+function writtenContent(checkout: Checkout, runId: string): string | null {
+    return lockedRun(checkout, runId, ({ owner }) => {
+        if (!samePlace(owner.root, checkout.root)) return null;
+        const file = auditFileAt(owner.root, runId, false);
+        const content = file === null || !leafStat(file) ? null : readBounded(file, MAX_AUDIT_BYTES);
+        if (content === null) return null;
+        const normalized = toLf(content);
+        return normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor) ? normalized.toString() : null;
+    });
+}
+
+/** El contenido versionado de `file` según `entry` (`ls-tree` o `ls-files -s`): `''` si no está, `null` si no es un archivo corriente. */
+function blobAt(root: string, list: string[], file: string): string | null {
+    const out = runGit(root, [...list, '-z', '--', `:(literal)${file}`]);
+    if (out === null) return null;
+    const entries = out.split('\0').filter(Boolean);
+    if (entries.length === 0) return '';
+    const [mode, second, third] = entries[0].split(/[\t ]+/);
+    // `ls-tree`: modo, tipo, objeto. `ls-files -s`: modo, objeto, etapa.
+    const object = second === 'blob' ? third : second;
+    const content = entries.length === 1 && mode === '100644' ? runGitBytes(root, ['cat-file', 'blob', object]) : null;
+    return content === null ? null : toLf(content).toString();
+}
+
+/**
+ * La única diferencia que la ejecución en curso puede descontar de un árbol (diseño §9): el archivo
+ * de auditoría de la corrida vinculada a este checkout y a su rama, cuando el árbol, el índice y HEAD
+ * son prefijos de lo que escribió AWM. Con `since`, además HEAD solo puede haber crecido desde esa
+ * revisión. Nunca un directorio, nunca el archivo de otra corrida.
+ */
+export function ownAuditDelta(root: string, since: string | null = null): string | null {
+    let checkout: Checkout;
+    let names: string[];
+    try {
+        names = fs.readdirSync(path.join(root, ...AUDIT_SEGMENTS)).filter((name) => name.endsWith('.jsonl') && isRunId(name.slice(0, -'.jsonl'.length)));
+        if (names.length === 0) return null;
+        checkout = checkoutAt(root);
+    } catch {
+        return null;
+    }
+    const branch = currentBranch(checkout.root.path);
+    for (const name of names) {
+        const runId = name.slice(0, -'.jsonl'.length);
+        try {
+            const owner: Owner | null = readOwner(runDir(checkout, runId), runId);
+            if (!owner || owner.state !== 'bound' || !samePlace(owner.root, checkout.root)) continue;
+            if (owner.branch !== null && branch !== null && owner.branch !== branch) continue;
+            const written = writtenContent(checkout, runId);
+            if (written === null) continue;
+            const file = `${AUDIT_DIR}/${name}`;
+            const head = blobAt(checkout.root.path, ['ls-tree', '--full-tree', 'HEAD'], file);
+            const index = blobAt(checkout.root.path, ['ls-files', '-s', '--full-name'], file);
+            const before = since === null ? '' : blobAt(checkout.root.path, ['ls-tree', '--full-tree', since], file);
+            if (head === null || index === null || before === null) continue;
+            if (written.startsWith(head) && written.startsWith(index) && head.startsWith(before)) return file;
+        } catch {
+            // Sin custodia comprobable no se descuenta.
+        }
+    }
+    return null;
+}
+
 /** Lo que una huella descuenta se pasa a git como argumentos: acotado. */
 const MAX_ATTRIBUTABLE = 256;
 
@@ -82,14 +146,7 @@ export function attributableAuditFiles(root: string): string[] {
     for (const { runId } of held) {
         if (found.length === MAX_ATTRIBUTABLE) break;
         try {
-            const attributable = lockedRun(checkout, runId, ({ owner }) => {
-                if (!samePlace(owner.root, checkout.root)) return false;
-                const file = auditFileAt(owner.root, runId, false);
-                const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
-                if (content === null) return false;
-                const normalized = toLf(content);
-                return normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor);
-            });
+            const attributable = writtenContent(checkout, runId) !== null;
             if (attributable) found.push(`${AUDIT_DIR}/${runId}.jsonl`);
         } catch {
             // Sin custodia comprobable no se descuenta.
