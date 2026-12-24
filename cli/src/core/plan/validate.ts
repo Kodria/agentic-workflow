@@ -5,6 +5,7 @@ import { parseJsonNoDuplicate } from './json';
 import type { CompactPlanManifest, CompactPlanV2, PlanSlice, PlanValidationReport } from './types';
 import { isObservableInode } from '../fs-identity';
 import { executionPlanDigest } from './identity';
+import { checkAuthoring } from './authoring';
 
 const START = '<!-- AWM:COMPACT-SLICES:START v1 -->';
 const END = '<!-- AWM:COMPACT-SLICES:END v1 -->';
@@ -293,12 +294,15 @@ function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanVal
     const usedSources = new Set(slices.flatMap((slice) => slice.sources)); const usedCommands = new Set([...slices.flatMap((slice) => [...slice.redCommands, ...slice.greenCommands]), ...(raw.closureCommands as string[])]); if (Array.from(sourceIds).some((id) => !usedSources.has(id)) || Array.from(commandIds).some((id) => !usedCommands.has(id)) || !refs(raw.closureCommands, commandIds)) return diagnostic('PLAN_ORPHAN', 'sources and commands must be referenced');
     if (raw.requirements.length === 0 || raw.sources.length === 0 || raw.commands.length === 0 || raw.slices.length === 0 || raw.closureCommands.length === 0) return diagnostic('PLAN_SHAPE', 'manifest collections must be nonempty');
     const markdown = checkMarkdown(text, slices); if (markdown) return markdown;
+    const authoring = checkAuthoring(text, raw as unknown as CompactPlanManifest | CompactPlanV2);
+    if (authoring.state === 'invalid') return { state: 'invalid', diagnostics: [authoring.diagnostic] };
     const report: PlanValidationReport = {
         state: 'valid', schema: raw.schema,
         planDigest: crypto.createHash('sha256').update(text, 'utf8').digest('hex'),
         executionDigest: executionPlanDigest(text),
         manifest: raw as unknown as CompactPlanManifest | CompactPlanV2, executionMode: executionModeFromValidatedText(text),
         ...(dispatchMode ? { dispatchMode } : {}),
+        ...(authoring.state === 'valid' ? { authoring: authoring.version } : {}),
     };
     freezeJson(report);
     verifiedValidReports.add(report);

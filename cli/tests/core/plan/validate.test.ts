@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import { parseJsonNoDuplicate } from '../../../src/core/plan/json';
 import type { PlanValidationReport } from '../../../src/core/plan/types';
 import { validatePlanFile, validatePlanSnapshot } from '../../../src/core/plan/validate';
+import { checkAuthoring } from '../../../src/core/plan/authoring';
 import { resolveV1Dispatch } from '../../../src/core/model-policy/resolve';
 
 jest.mock('child_process', () => ({ exec: jest.fn(), execFileSync: jest.fn(), execSync: jest.fn(), spawn: jest.fn(), spawnSync: jest.fn() }));
@@ -847,5 +848,203 @@ describe('validatePlanFile', () => {
         const plan = path.join(root, 'partial-future-malformed.md');
         fs.writeFileSync(plan, `${START}\n{"schema":"compact-slices/v2"`);
         expect(validatePlanFile(plan, root)).toMatchObject({ state: 'invalid', diagnostics: [expect.objectContaining({ code: 'PLAN_MARKERS' })] });
+    });
+});
+
+describe('authoring contract v1', () => {
+    const MARK = '<!-- AWM:AUTHORING v1 -->';
+    let root: string;
+    beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-authoring-')); });
+    afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+    const IMPACT = 'Impacto | parser del validador | interno | interno';
+    const PROOF = 'Prueba | R4-VAL-2 | un plan sin fuente se acepta | CMD-ONE';
+    interface Options { mark?: string; surfaces?: string; evidence?: string; implementation?: string; risk?: string; fallback?: string[]; v2?: boolean; mutate?: (manifest: Record<string, unknown>) => void; }
+
+    function authored(options: Options = {}): string {
+        const plan = fixture(root, manifest => {
+            const slice = (manifest.slices as Array<Record<string, unknown>>)[0];
+            if (options.risk) slice.risk = options.risk;
+            if (options.fallback) slice.fallback = options.fallback;
+            if (options.v2) { manifest.schema = 'compact-slices/v2'; slice.implementerProfile = 'mechanical'; }
+            options.mutate?.(manifest);
+        });
+        let text = fs.readFileSync(plan, 'utf8')
+            .replace('One surface.', () => options.surfaces ?? IMPACT)
+            .replace('One implementation.', () => options.implementation ?? 'One implementation.')
+            .replace('One evidence item.', () => options.evidence ?? PROOF);
+        if (options.v2) text = text.replace(START, '<!-- AWM:COMPACT-SLICES:START v2 -->').replace(END, '<!-- AWM:COMPACT-SLICES:END v2 -->');
+        fs.writeFileSync(plan, `${options.mark ?? MARK}\n\n${text}`);
+        return plan;
+    }
+    const check = (options: Options = {}) => validatePlanFile(authored(options), root);
+    const rejects = (options: Options, code: string, field?: string) => expect(check(options)).toMatchObject({ state: 'invalid', diagnostics: [{ code, ...(field ? { field } : {}) }] });
+
+    test.each([['v1', false], ['v2', true]] as const)('accepts a marked %s plan and records the verified contract', (_name, v2) => {
+        expect(check({ v2 })).toMatchObject({ state: 'valid', authoring: 'v1' });
+    });
+
+    test('risk rationale: public risk without consumers fails, a delimited internal change is valid', () => {
+        const fallback = ['public-contract'];
+        rejects({ fallback, surfaces: 'Impacto | contrato de salida | plan validate --json | ninguno' }, 'PLAN_IMPACT', 'S1/Surfaces');
+        rejects({ fallback, surfaces: 'Impacto | contrato de salida | plan validate --json |' }, 'PLAN_IMPACT');
+        rejects({ fallback, surfaces: 'Impacto | parser | interno | interno' }, 'PLAN_IMPACT');
+        rejects({ surfaces: 'Impacto | contrato de salida | plan validate --json | `interno`' }, 'PLAN_IMPACT');
+        expect(check({ fallback, surfaces: 'Impacto | contrato de salida | plan validate --json | orquestadores, hooks' }).state).toBe('valid');
+        expect(check({ surfaces: '  Impacto | interno | Interno. | ninguno  ' }).state).toBe('valid');
+    });
+
+    test('accepts a justified full-context scope and rejects an unexplained one', () => {
+        rejects({ risk: 'full-context', surfaces: 'Impacto | interno | interno | interno' }, 'PLAN_IMPACT');
+        expect(check({ risk: 'full-context', fallback: ['security-or-robustness'], surfaces: 'Impacto | lee contenido no confiable de disco | interno | interno' }).state).toBe('valid');
+    });
+
+    test.each([
+        ['missing', 'One surface.'],
+        ['duplicated', `${IMPACT}\n${IMPACT}`],
+        ['short', 'Impacto | parser | interno'],
+        ['long', `${IMPACT} | extra`],
+        ['empty boundary', 'Impacto |  | interno | interno'],
+        ['placeholder boundary', 'Impacto | n/a | interno | interno'],
+        ['punctuation only', 'Impacto | ... | interno | interno'],
+        ['inside a fence', `Prose.\n\n\`\`\`text\n${IMPACT}\n\`\`\``],
+        ['inside a fence with a false closer', `Prose.\n\n\`\`\`text\n\`\`\`ts\n\`\`\`js\n${IMPACT}\n\`\`\``],
+        ['inside inline code', `\`${IMPACT}\``],
+        ['inside indented code', `Prose.\n\n    ${IMPACT}`],
+    ])('rejects a %s impact line', (_name, surfaces) => {
+        rejects({ surfaces }, 'PLAN_IMPACT', 'S1/Surfaces');
+    });
+
+    test('rejects an impact line that only exists, or is repeated, outside Surfaces', () => {
+        rejects({ surfaces: 'One surface.', implementation: IMPACT }, 'PLAN_IMPACT');
+        rejects({ implementation: IMPACT }, 'PLAN_IMPACT');
+    });
+
+    test('source drift: a deleted source or an absent locator invalidates a marked plan', () => {
+        const plan = authored();
+        expect(validatePlanFile(plan, root).state).toBe('valid');
+        fs.writeFileSync(path.join(root, 'docs', 'source.md'), '## Renamed\n');
+        expect(validatePlanFile(plan, root)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_SOURCE_LOCATOR' }] });
+        fs.rmSync(path.join(root, 'docs', 'source.md'));
+        expect(validatePlanFile(plan, root)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_SOURCE_UNSAFE' }] });
+    });
+
+    test('rejects an external URL or a symlink as a source', () => {
+        rejects({ mutate: manifest => { (manifest.sources as Array<Record<string, unknown>>)[0].path = 'https://example.com/spec.md'; } }, 'PLAN_SOURCE_SHAPE');
+        const plan = authored();
+        fs.renameSync(path.join(root, 'docs', 'source.md'), path.join(root, 'docs', 'real.md'));
+        fs.symlinkSync(path.join(root, 'docs', 'real.md'), path.join(root, 'docs', 'source.md'));
+        expect(validatePlanFile(plan, root)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_SOURCE_UNSAFE' }] });
+    });
+
+    test.each([
+        ['missing', 'One evidence item.'],
+        ['duplicated', `${PROOF}\n${PROOF}`],
+        ['for an unknown requirement', `${PROOF}\nPrueba | R9-NOPE-1 | falla | CMD-ONE`],
+        ['short', 'Prueba | R4-VAL-2 | falla'],
+        ['without an observable failure', 'Prueba | R4-VAL-2 |  | CMD-ONE'],
+        ['with a placeholder failure', 'Prueba | R4-VAL-2 | n/a | CMD-ONE'],
+        ['pointing at an unknown command', 'Prueba | R4-VAL-2 | falla | CMD-GONE'],
+        ['pointing at prose', 'Prueba | R4-VAL-2 | falla | npm test'],
+        ['inside a fence', `Prose.\n\n~~~\n${PROOF}\n~~~`],
+    ])('rejects a proof line %s', (_name, evidence) => {
+        rejects({ evidence }, 'PLAN_PROOF', 'S1/Evidence');
+    });
+
+    test('rejects a proof pointing at a command the slice does not execute or that does not cover it', () => {
+        const extra = (covers: string[], runs: boolean) => (manifest: Record<string, unknown>) => {
+            (manifest.commands as Array<Record<string, unknown>>).push({ id: 'CMD-TWO', program: 'npm', args: ['run', 'other'], covers });
+            (manifest.closureCommands as string[]).push('CMD-TWO');
+            if (runs) (manifest.slices as Array<Record<string, unknown>>)[0].greenCommands = ['CMD-ONE', 'CMD-TWO'];
+        };
+        const evidence = 'Prueba | R4-VAL-2 | falla | CMD-TWO';
+        rejects({ evidence, mutate: extra([], false) }, 'PLAN_PROOF');
+        rejects({ evidence, mutate: extra([], true) }, 'PLAN_PROOF');
+    });
+
+    test('accepts backticked identifiers and an escaped pipe inside the failure text', () => {
+        expect(check({ evidence: 'Prueba | `R4-VAL-2` | la salida de `a \\| b` se acepta | `CMD-ONE`' }).state).toBe('valid');
+    });
+
+    test('three negatives: reference and rationale are structural, a vacuous proof is left to review', () => {
+        rejects({ fallback: ['public-contract'] }, 'PLAN_IMPACT');
+        const plan = authored({ mutate: manifest => { (manifest.sources as Array<Record<string, unknown>>)[0].locator = '## Gone'; } });
+        expect(validatePlanFile(plan, root)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_SOURCE_LOCATOR' }] });
+        const vacuous = check({ evidence: 'Prueba | R4-VAL-2 | expect(true).toBe(true) | CMD-ONE' });
+        expect(vacuous).toMatchObject({ state: 'valid', authoring: 'v1' });
+        expect(JSON.stringify(vacuous)).not.toMatch(/effective|sufficient/i);
+    });
+
+    test.each([
+        ['duplicated', `${MARK}\n${MARK}`],
+        ['of an unknown version', '<!-- AWM:AUTHORING v2 -->'],
+        ['without spaces', '<!--AWM:AUTHORING v1-->'],
+        ['followed by text', `${MARK} trailing`],
+        ['in lower case', '<!-- awm:authoring v1 -->'],
+    ])('rejects a mark %s instead of silently skipping the contract', (_name, mark) => {
+        rejects({ mark }, 'PLAN_AUTHORING');
+    });
+
+    test.each([
+        ['absent', ''],
+        ['inside a fence', `\`\`\`markdown\n${MARK}\n\`\`\``],
+        ['inside a fence with a false closer', `~~~\n~~~text\n~~~more\n${MARK}\n~~~`],
+        ['inside inline code', `Add \`${MARK}\` to new plans.`],
+        ['inside indented code', `Prose.\n\n    ${MARK}`],
+        ['quoted', `> ${MARK}`],
+    ])('keeps historical interpretation when the mark is %s', (_name, mark) => {
+        const report = check({ mark, surfaces: 'One surface.', evidence: 'One evidence item.' });
+        expect(report.state).toBe('valid');
+        expect(report).not.toHaveProperty('authoring');
+    });
+
+    test('ignores impact and proof lines hidden inside an HTML comment', () => {
+        rejects({ surfaces: `Prose.\n<!--\n${IMPACT}\n-->` }, 'PLAN_IMPACT');
+        rejects({ evidence: `Prose.\n<!--\n${PROOF}\n-->` }, 'PLAN_PROOF');
+    });
+
+    test.each([
+        ['after a byte order mark', `\uFEFF${MARK}`],
+        ['indented three spaces', `   ${MARK}`],
+    ])('still enforces the contract %s', (_name, mark) => {
+        rejects({ mark, surfaces: 'One surface.' }, 'PLAN_IMPACT');
+    });
+
+    test.each([
+        ['an inline triple backtick line', '```not a `fence```'],
+        ['a fence opened inside a comment', '<!--\n```\n-->'],
+    ])('does not let %s hide the mark', (_name, prefix) => {
+        const report = validatePlanFile(authored(), root);
+        if (report.state !== 'valid') throw new Error('fixture must validate');
+        expect(checkAuthoring(`${prefix}\n${MARK}\n`, report.manifest)).toMatchObject({ state: 'invalid', diagnostic: { code: 'PLAN_IMPACT' } });
+    });
+
+    test('fails loudly on unusable inputs', () => {
+        expect(() => checkAuthoring(undefined as never, {} as never)).toThrow('plan text');
+        expect(() => checkAuthoring('', {} as never)).toThrow('manifest');
+    });
+
+    test('digests the original bytes and treats file, snapshot and CRLF alike', () => {
+        const plan = authored();
+        const text = fs.readFileSync(plan, 'utf8');
+        const fromFile = validatePlanFile(plan, root);
+        const fromSnapshot = validatePlanSnapshot('plan.md', root, text.replace(/\n/g, '\r\n'));
+        expect(fromFile).toMatchObject({ state: 'valid', planDigest: crypto.createHash('sha256').update(text).digest('hex') });
+        expect(fromSnapshot).toEqual(fromFile);
+        expect(fs.readFileSync(plan, 'utf8')).toBe(text);
+        expect(validatePlanSnapshot('plan.md', root, text.replace(PROOF, 'none'))).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF' }] });
+    });
+
+    test('does not read proof lines from a later document section as the last slice evidence', () => {
+        const plan = authored({ evidence: 'One evidence item.' });
+        fs.appendFileSync(plan, `\n## Appendix\n\n${PROOF}\n`);
+        expect(validatePlanFile(plan, root)).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF' }] });
+    });
+
+    test('analyzes a plan near the size limit in bounded time', () => {
+        const plan = authored({ implementation: `x${' '.repeat(400_000)}x\n${'```a`\n'.repeat(20_000)}`, surfaces: `Impacto | ${'.'.repeat(200_000)}x${' '.repeat(100_000)}x | interno | interno` });
+        const started = Date.now();
+        validatePlanFile(plan, root);
+        expect(Date.now() - started).toBeLessThan(5000);
     });
 });

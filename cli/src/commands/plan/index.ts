@@ -120,6 +120,7 @@ function reportPayload(report: PlanValidationReport, planPath: string): Record<s
         return {
             state: report.state, path: planPath, schema: report.schema, planId: report.manifest.planId,
             ...(report.dispatchMode ? { dispatchMode: report.dispatchMode } : {}),
+            ...(report.authoring ? { authoring: report.authoring } : {}),
             planDigest: report.planDigest,
             requirements: report.manifest.requirements.length, sources: report.manifest.sources.length,
             commands: report.manifest.commands.length, slices: report.manifest.slices.length, completeOwnership: true,
@@ -147,7 +148,7 @@ export function formatReport(report: PlanValidationReport, planPath: string): st
     const payload = reportPayload(report, planPath);
     switch (report.state) {
     case 'valid':
-        return `Plan validation: valid "${terminalSafe(planPath)}" (${terminalSafe(report.schema)}; ${payload.slices} slices; ${payload.requirements} requirements; complete ownership)\n`;
+        return `Plan validation: valid "${terminalSafe(planPath)}" (${terminalSafe(report.schema)}; ${payload.slices} slices; ${payload.requirements} requirements; complete ownership${report.authoring ? `; authoring ${report.authoring} structure only, proof sufficiency requires review` : ''})\n`;
     case 'migration-required':
         return `Plan validation: migration-required "${terminalSafe(planPath)}" (${terminalSafe(report.reason)})\nMigrate this plan to compact-slices/v1 before execution.\n`;
     case 'invalid':
