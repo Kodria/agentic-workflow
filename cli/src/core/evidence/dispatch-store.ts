@@ -35,7 +35,7 @@ export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-t
 type DispatchState = 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
 
 /** Transcript de Cursor aún sin final: ruta privada y prefijo ya verificado. Se borra al resolver. */
-export interface PendingTranscript { file: string; dev: string; ino: string; prefixBytes: number; prefixDigest: string; summary: string | null; }
+export interface PendingTranscript { file: string; dev: string; ino: string; prefixBytes: number; prefixDigest: string; summary: string | null; sessionId: string; }
 
 export interface DispatchRecord {
     schema: typeof DISPATCH_SCHEMA;

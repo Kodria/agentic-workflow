@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import os from 'os';
 import { pendingTrustGuidance } from './trust-guidance';
 import pc from 'picocolors';
 import { confirm, isCancel } from '@clack/prompts';
@@ -9,6 +10,11 @@ import { computeHookStatus } from './status';
 import { AGENT_TARGETS, AgentTarget, getHookConfig, providerFor } from '../../providers';
 import { capabilityRoot } from '../../core/registries';
 import { MAX_HOST_EVENT_BYTES, recordHostEntry } from './entry';
+import { captureCursorStop } from '../../core/evidence/cursor-verdict';
+import { parseJsonNoDuplicate } from '../../core/plan/json';
+
+/** Cota del evento de cierre de un subagente. */
+const MAX_STOP_EVENT_BYTES = 2 * 1024 * 1024;
 
 const HOOK_TARGETS = AGENT_TARGETS.filter((a) => getHookConfig(a));
 
@@ -37,8 +43,35 @@ async function readHostEvent(): Promise<string> {
     return content;
 }
 
+/**
+ * Una sola lectura acotada de stdin y siempre `{}`: el hook es observación, nunca
+ * pide un `followup_message` ni bloquea al host.
+ */
+async function cursorSubagentStop(): Promise<void> {
+    try {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of process.stdin) {
+            const bytes = Buffer.from(chunk as Buffer | string);
+            size += bytes.length;
+            if (size > MAX_STOP_EVENT_BYTES) throw new Error('subagent event is too large');
+            chunks.push(bytes);
+        }
+        const value = parseJsonNoDuplicate(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+        const cwds = [process.env.CURSOR_PROJECT_DIR, process.cwd()].filter((dir): dir is string => typeof dir === 'string' && dir.length > 0);
+        captureCursorStop({ cwds, value, home: os.homedir() });
+    } catch {
+        process.stderr.write('AWM cycle capture: the event was not recorded\n');
+    }
+    process.stdout.write('{}\n');
+}
+
 export function registerHooksCommand(program: Command): void {
     const hooks = program.command('hooks').description('Manage SessionStart bootstrap hooks');
+
+    hooks.command('cursor-subagent-stop')
+        .description('record the verdict of a reserved Cursor subagent (run by the host hook, not by the agent)')
+        .action(cursorSubagentStop);
 
     // Host channel only. Silent on stdout unless --json: a SessionStart hook's stdout is added to
     // the model context, and the launch acknowledgement belongs to the controller.

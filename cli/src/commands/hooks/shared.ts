@@ -159,6 +159,8 @@ export type HookStatus = {
         routingCapture?: CheckResult;
         /** The session-start command that records the session's startup receipt. */
         entryCapture?: CheckResult;
+        /** Cursor: the `subagentStop` command that captures delegated verdicts. */
+        verdictCapture?: CheckResult;
     };
 };
 

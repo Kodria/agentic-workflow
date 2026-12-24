@@ -12,6 +12,7 @@ import { bindRun, observeEvent, openRun, resumeRun, type RunHandle } from '../..
 import { bindSession } from '../../core/audit/sessions';
 import { AuditError, MAX_EVENT_BYTES, isRunId, sha256, type SessionProvider } from '../../core/audit/schema';
 import { consumeVerdict, reserveDispatch, type DispatchKind } from '../../core/evidence/dispatch-store';
+import { refreshPendingCursor } from '../../core/evidence/cursor-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
@@ -168,6 +169,9 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--dispatch <id>', 'dispatch id returned by reserve')
         .action((options: { run?: string; dispatch?: string }) => guarded('verdict', () => {
-            emit(consumeVerdict(process.cwd(), runId(options.run), required(options.dispatch, '--dispatch')));
+            const id = runId(options.run);
+            const dispatch = required(options.dispatch, '--dispatch');
+            refreshPendingCursor(process.cwd(), id, dispatch);
+            emit(consumeVerdict(process.cwd(), id, dispatch));
         }));
 }

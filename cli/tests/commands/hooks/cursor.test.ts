@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
+import { canCreateSymlinks } from '../../helpers/platform';
+import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, verdictOf, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
 
 describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', () => {
     let tmpHome: string;
@@ -62,6 +64,7 @@ describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', (
             ],
             preCompact: [{ command: path.join(cursorScriptsDir, 'pre-compact') }],
             postToolUse: [{ command: path.join(cursorScriptsDir, 'post-tool-use') }],
+            subagentStop: [{ command: 'awm hooks cursor-subagent-stop' }],
         };
     }
 
@@ -284,5 +287,196 @@ describe('installHook / computeHookStatus / uninstallHook — Cursor adapter', (
         expect(cfg.hooks.sessionStart).toEqual([{ command: '/user/keep' }]);
         expect(cfg.hooks.preCompact).toBeUndefined();
         expect(cfg.hooks.postToolUse).toBeUndefined();
+    });
+});
+
+describe('Cursor IDE subagentStop verdict capture', () => {
+    const CONVERSATION = '5f0c2a7e-1b7d-4a53-9d0c-2f4b8e6a1c90';
+    let repo: NativeRepo;
+    let command: string[];
+    let project: string;
+    let counter = 0;
+
+    beforeEach(() => {
+        jest.resetModules();
+        repo = makeNativeRepo();
+        const registry = path.join(repo.home, 'registry');
+        fs.mkdirSync(path.join(registry, 'hooks'), { recursive: true });
+        for (const name of ['cursor-session-start', 'cursor-pre-compact', 'cursor-post-tool-use']) fs.writeFileSync(path.join(registry, 'hooks', name), '#!/bin/sh\n', { mode: 0o755 });
+        fs.mkdirSync(path.join(registry, 'skills', 'using-awm'), { recursive: true });
+        fs.writeFileSync(path.join(registry, 'skills', 'using-awm', 'SKILL.md'), '---\nname: using-awm\n---\nbody');
+        const { installHook } = require('../../../src/commands/hooks/install');
+        installHook({ agent: 'cursor', registryRoot: registry, installMethod: 'copy', baselineRegistryVersion: '4.9.0' });
+        const hooks = JSON.parse(fs.readFileSync(path.join(repo.home, '.cursor', 'hooks.json'), 'utf8')).hooks;
+        expect(hooks.subagentStop).toEqual([{ command: 'awm hooks cursor-subagent-stop' }]);
+        command = (hooks.subagentStop[0].command as string).split(' ').slice(1);
+        project = path.join(repo.home, '.cursor', 'projects', 'repo', 'agent-transcripts', CONVERSATION);
+        fs.mkdirSync(path.join(project, 'subagents'), { recursive: true });
+        fs.writeFileSync(path.join(project, `${CONVERSATION}.jsonl`), '');
+    });
+    afterEach(() => repo.cleanup());
+
+    const parentFile = () => path.join(project, `${CONVERSATION}.jsonl`);
+    const childFile = () => path.join(project, 'subagents', `${CONVERSATION.slice(0, 8)}-${counter++}.jsonl`);
+    const user = (text: string) => JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: `<user_query>\n${text}\n</user_query>` }] } });
+    const assistant = (text: string) => JSON.stringify({ role: 'assistant', message: { content: [{ type: 'text', text }] } });
+    const write = (file: string, lines: string[]) => fs.writeFileSync(file, lines.map((line) => `${line}\n`).join(''));
+
+    const review = (implementer = 'parent') => reserve(repo.root, repo.runId, 'cursor', CONVERSATION, reviewArgs(implementer));
+    const event = (header: string, file: string, extra: Record<string, unknown> = {}) => ({
+        hook_event_name: 'subagentStop', conversation_id: CONVERSATION, task: `${header}\nReview slice S5.`, status: 'completed',
+        summary: 'Reviewed the slice.', agent_transcript_path: file, transcript_path: parentFile(), cursor_version: '2.4.0',
+        workspace_roots: [repo.root], ...extra,
+    });
+    function stop(value: unknown, cwd = repo.root, env: Record<string, string> = { CURSOR_VERSION: '2.4.0' }) {
+        const result = runCli(command, cwd, JSON.stringify(value), env);
+        expect({ status: result.status, stdout: result.stdout }).toEqual({ status: 0, stdout: '{}\n' });
+        return result;
+    }
+    const seen = (dispatchId: string) => verdictOf(repo.root, repo.runId, dispatchId);
+
+    it('accredits only a completed child whose task, initial prompt and terminal block match', () => {
+        const attempt = (child: (header: string, id: string) => string, task?: (header: string) => string, summary?: (id: string) => string) => {
+            const reserved = review();
+            const file = childFile();
+            write(file, [user(`${reserved.header}\nReview.`), assistant(child(reserved.header, reserved.dispatchId))]);
+            stop(event(task ? task(reserved.header) : reserved.header, file, summary ? { summary: summary(reserved.dispatchId) } : {}));
+            return seen(reserved.dispatchId);
+        };
+        const other = review();
+        const cursorStops = [
+            attempt((_header, id) => `verdict: approved\n${block(id)}`),
+            attempt(() => 'Looks good.', undefined, (id) => `clean ${block(id)}`.slice(0, 5)),
+            attempt((_header, id) => block(id), () => other.header),
+            attempt(() => block(other.dispatchId)),
+        ];
+        expect(cursorStops.map(item => item.acceptedAsVerdict)).toEqual([true, false, false, false]);
+        expect(cursorStops[0]).toMatchObject({ status: 'accredited', assurance: 'local-bound', findingCount: 0 });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([`${cursorStops[0].dispatchId}.json`]);
+    });
+
+    it('rejects the implementer transcript even with a valid review prompt and block', () => {
+        const implementation = reserve(repo.root, repo.runId, 'cursor', CONVERSATION, implementationArgs);
+        const file = childFile();
+        write(file, [user(`${implementation.header}\nImplement.`), assistant('status: DONE')]);
+        stop(event(implementation.header, file));
+        expect(seen(implementation.dispatchId).status).toBe('implementer-registered');
+        const reserved = review(implementation.dispatchId);
+        write(file, [user(`${reserved.header}\nReview.`), assistant(block(reserved.dispatchId))]);
+        stop(event(reserved.header, file));
+        expect(seen(reserved.dispatchId).acceptedAsVerdict).toBe(false);
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
+    it('rejects the parent file, aliases, a missing path, an unknown transcript format, an error status and a contradicting summary', () => {
+        const attempt = (prepare: (reserved: Reserved, file: string) => Record<string, unknown> | void) => {
+            const reserved = review();
+            const file = childFile();
+            write(file, [user(`${reserved.header}\nReview.`), assistant(block(reserved.dispatchId))]);
+            const extra = prepare(reserved, file) ?? {};
+            stop(event(reserved.header, file, extra));
+            return seen(reserved.dispatchId).acceptedAsVerdict;
+        };
+        // Control: the same setup without any alteration does accredit.
+        expect(attempt(() => {})).toBe(true);
+        const parent = attempt((reserved) => {
+            write(parentFile(), [user(`${reserved.header}\nReview.`), assistant(block(reserved.dispatchId))]);
+            return { agent_transcript_path: parentFile() };
+        });
+        const hardLink = attempt((_reserved, file) => { fs.linkSync(file, `${file}.alias.jsonl`); });
+        const missing = attempt((_reserved, file) => ({ agent_transcript_path: `${file}.none` }));
+        const outside = attempt((_reserved, file) => {
+            const copy = path.join(repo.home, `outside-${CONVERSATION}.jsonl`);
+            fs.copyFileSync(file, copy);
+            return { agent_transcript_path: copy };
+        });
+        const unknownFormat = attempt((reserved, file) => { write(file, [JSON.stringify({ kind: 'turn', text: reserved.header }), JSON.stringify({ kind: 'reply', text: block(reserved.dispatchId) })]); });
+        const unknownProtocol = attempt((reserved) => ({ task: `AWM-DISPATCH/2 ${reserved.dispatchId}\nReview.` }));
+        const errored = attempt(() => ({ status: 'error' }));
+        const contradicting = attempt((reserved) => ({ summary: block(reserved.dispatchId, 'changes-requested', ['F1']) }));
+        const otherConversation = attempt(() => ({ conversation_id: 'another-conversation' }));
+        expect([parent, hardLink, missing, outside, unknownFormat, unknownProtocol, errored, contradicting, otherConversation])
+            .toEqual(Array.from({ length: 9 }, () => false));
+        expect(receiptsAt(repo.root, repo.runId)).toHaveLength(1);
+    });
+
+    it('rejects a symlinked child and a second dispatch over an already accredited file', () => {
+        const first = review();
+        const file = childFile();
+        write(file, [user(`${first.header}\nReview.`), assistant(block(first.dispatchId))]);
+        stop(event(first.header, file));
+        expect(seen(first.dispatchId).acceptedAsVerdict).toBe(true);
+        const second = review();
+        write(file, [user(`${second.header}\nReview.`), assistant(block(second.dispatchId))]);
+        stop(event(second.header, file));
+        expect(seen(second.dispatchId).acceptedAsVerdict).toBe(false);
+        const third = review();
+        const link = childFile();
+        write(`${link}.target`, [user(`${third.header}\nReview.`), assistant(block(third.dispatchId))]);
+        if (canCreateSymlinks) {
+            fs.symlinkSync(`${link}.target`, link);
+            stop(event(third.header, link));
+            expect(seen(third.dispatchId).acceptedAsVerdict).toBe(false);
+        }
+    });
+
+    it('re-reads a delayed final at consumption, bound to the same file, prefix and candidate', () => {
+        const delayed = (mutate?: (file: string, reserved: Reserved) => void) => {
+            const reserved = review();
+            const file = childFile();
+            write(file, [user(`${reserved.header}\nReview.`)]);
+            stop(event(reserved.header, file));
+            expect(seen(reserved.dispatchId)).toMatchObject({ status: 'pending', acceptedAsVerdict: false });
+            if (mutate) mutate(file, reserved);
+            else fs.appendFileSync(file, `${assistant(block(reserved.dispatchId))}\n`);
+            return { reserved, file, view: seen(reserved.dispatchId) };
+        };
+        const completed = delayed();
+        expect(completed.view.acceptedAsVerdict).toBe(true);
+        expect(seen(completed.reserved.dispatchId).acceptedAsVerdict).toBe(true);
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([`${completed.reserved.dispatchId}.json`]);
+        const full = (reserved: Reserved, prompt = 'Review.') => `${user(`${reserved.header}\n${prompt}`)}\n${assistant(block(reserved.dispatchId))}\n`;
+        const replaced = delayed((file, reserved) => { fs.writeFileSync(`${file}.new`, full(reserved)); fs.renameSync(`${file}.new`, file); });
+        const rewritten = delayed((file, reserved) => fs.writeFileSync(file, full(reserved, 'Rewritten prompt.')));
+        const changedCandidate = delayed((file, reserved) => {
+            fs.appendFileSync(file, `${assistant(block(reserved.dispatchId))}\n`);
+            fs.writeFileSync(path.join(repo.root, 'late-change.txt'), 'x');
+        });
+        expect([replaced.view, rewritten.view, changedCandidate.view].map((item) => item.acceptedAsVerdict)).toEqual([false, false, false]);
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([`${completed.reserved.dispatchId}.json`]);
+    });
+
+    it('works from the user hook directory and writes only at the bound worktree', () => {
+        const linked = makeNativeRepo({ linked: true });
+        try {
+            const cursorHome = path.join(linked.home, '.cursor');
+            const conversationDir = path.join(cursorHome, 'projects', 'repo', 'agent-transcripts', CONVERSATION, 'subagents');
+            fs.mkdirSync(conversationDir, { recursive: true });
+            fs.writeFileSync(path.join(linked.bound, 'change.txt'), 'worktree only');
+            const reserved = reserve(linked.bound, linked.runId, 'cursor', CONVERSATION, reviewArgs());
+            const file = path.join(conversationDir, 'child.jsonl');
+            write(file, [user(`${reserved.header}\nReview.`), assistant(block(reserved.dispatchId))]);
+            const value = { ...event(reserved.header, file), workspace_roots: [linked.root], transcript_path: null };
+            stop(value, cursorHome);
+            expect(receiptsAt(linked.bound, linked.runId)).toEqual([`${reserved.dispatchId}.json`]);
+            expect(receiptsAt(linked.root, linked.runId)).toEqual([]);
+        } finally { linked.cleanup(); }
+    });
+
+    it('status requires the capture entry and uninstall removes it', () => {
+        const hooksJson = path.join(repo.home, '.cursor', 'hooks.json');
+        const { computeHookStatus } = require('../../../src/commands/hooks/status');
+        expect(computeHookStatus('cursor').checks.verdictCapture).toMatchObject({ ok: true });
+        const parsed = JSON.parse(fs.readFileSync(hooksJson, 'utf8'));
+        parsed.hooks.subagentStop = [{ command: 'third-party-audit' }];
+        fs.writeFileSync(hooksJson, JSON.stringify(parsed));
+        expect(computeHookStatus('cursor').checks.verdictCapture).toMatchObject({ ok: false });
+        expect(computeHookStatus('cursor').overall).toBe('DEGRADED');
+        const { mergeCursorEntryCommand } = require('../../../src/commands/hooks/cursor');
+        mergeCursorEntryCommand({ settingsPath: hooksJson, scriptsDir: path.join(repo.home, '.awm', 'hooks', 'cursor') });
+        expect(JSON.parse(fs.readFileSync(hooksJson, 'utf8')).hooks.subagentStop).toEqual([{ command: 'third-party-audit' }, { command: 'awm hooks cursor-subagent-stop' }]);
+        const { uninstallHook } = require('../../../src/commands/hooks/uninstall');
+        uninstallHook({ agent: 'cursor' });
+        expect(JSON.parse(fs.readFileSync(hooksJson, 'utf8')).hooks.subagentStop).toEqual([{ command: 'third-party-audit' }]);
     });
 });
