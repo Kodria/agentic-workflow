@@ -31,12 +31,13 @@ export function defaultWrapperSpawner(cliEntry = path.resolve(__dirname, '..', '
 
 /** spawn-intent + nonce persistidos ANTES de cualquier spawn (R1.8): si el
  *  supervisor muere entre journal y spawn, el replay decide por claim. */
-export function spawnPendingWrappers(repoRoot: string, branch: string, spawner: WrapperSpawner): number {
+export function spawnPendingWrappers(repoRoot: string, branch: string, spawner: WrapperSpawner, held: () => boolean = () => false): number {
     const r = readJournal(repoRoot, branch);
     if (r.corrupt || r.state === null) throw new Error('journal corrupto: el supervisor no opera sobre corrupcion (R1.6)');
     const s = r.state;
     const received = Object.values(s.jobs).filter((j) => j.executionState === 'received');
-    if (received.length === 0) return 0;
+    // `held` se pregunta solo con algo que lanzar, antes de anotar intencion alguna.
+    if (received.length === 0 || held()) return 0;
     for (const j of received) {
         j.spawnNonce = crypto.randomBytes(8).toString('hex');
         j.executionState = 'spawn-intent';
@@ -191,13 +192,15 @@ export function runnerTick(
     // progresar/drenar ese job, no arrancar algo nuevo. Corre SIEMPRE,
     // incluso con `dispatch:false`.
     // Un ciclo sellando, sellado o por diagnosticar no lanza nada, tampoco un reintento (diseño §6.2).
-    const blocked = launchBlock(repoRoot);
-    for (const decision of blocked === null ? collected.decisions : []) {
+    // Leerlo cuesta varios procesos de git: solo se lee cuando este tick tiene algo que lanzar.
+    let phase: FrozenState | null | undefined;
+    const held = (): boolean => (phase === undefined ? (phase = launchBlock(repoRoot)) : phase) !== null;
+    for (const decision of collected.decisions) {
         if (decision.action !== 'retry-same-intent') continue;
         const job = r.state.jobs[decision.jobId];
-        if (job?.executionState !== 'spawn-intent' || job.spawnNonce === undefined) continue;
+        if (job?.executionState !== 'spawn-intent' || job.spawnNonce === undefined || held()) continue;
         try { spawner(job, job.spawnNonce, logs, repoRoot); } catch { /* el mismo intent durable se reintentara en otro tick */ }
     }
-    const spawned = dispatch && blocked === null ? spawnPendingWrappers(repoRoot, branch, spawner) : 0;
-    return { spawned, advanced: collected.advanced, decisions: collected.decisions, ...(blocked === null ? {} : { omitted: blocked }) };
+    const spawned = dispatch ? spawnPendingWrappers(repoRoot, branch, spawner, held) : 0;
+    return { spawned, advanced: collected.advanced, decisions: collected.decisions, ...(phase ? { omitted: phase } : {}) };
 }

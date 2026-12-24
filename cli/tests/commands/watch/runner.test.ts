@@ -7,6 +7,7 @@ import { initJournal, readJournal, writeJournal } from '../../../src/core/journa
 import { logsDir } from '../../../src/core/journal/paths';
 import { Job } from '../../../src/core/journal/types';
 import { argvDigest } from '../../../src/core/journal/process';
+import * as phaseState from '../../../src/core/evidence/phase-state';
 
 // Presupuesto explicito POR ENCIMA del global (30s en jest.config.js), como sus tres
 // hermanos de `tests/commands/watch/`
@@ -72,6 +73,24 @@ describe('runner concurrente', () => {
     let repo: string;
     beforeEach(() => { repo = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-run-')); initJournal(repo, 'rama'); });
     afterEach(async () => { await rmSyncRetryingEbusy(repo); });
+
+    // Leer la congelacion cuesta varios procesos de git: un tick sin nada que lanzar no los paga.
+    it('lee la congelacion solo en el tick que tiene algo que lanzar', () => {
+        const read = jest.spyOn(phaseState, 'launchBlock');
+        const launched = jest.fn();
+        try {
+            runnerTick(repo, 'rama', launched);
+            expect(read).not.toHaveBeenCalled();
+            seedJob(repo, {});
+            runnerTick(repo, 'rama', launched, { dispatch: false });
+            expect(read).not.toHaveBeenCalled();
+            expect(runnerTick(repo, 'rama', launched)).toMatchObject({ spawned: 1 });
+            expect(read).toHaveBeenCalledTimes(1);
+            runnerTick(repo, 'rama', launched);
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(launched).toHaveBeenCalledTimes(1);
+        } finally { read.mockRestore(); }
+    });
 
     test('spawnPendingWrappers persiste spawn-intent+nonce ANTES del spawn y NO bloquea (R1.8, R4.4)', async () => {  // verifies R4.4
         seedJob(repo, { argv: ['node', '-e', 'setTimeout(()=>process.exit(0), 800)'] });
