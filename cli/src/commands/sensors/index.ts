@@ -168,6 +168,12 @@ export function registerSensorsCommand(program: Command): void {
         .action(async () => {
             const manifestDir = findManifestDir(process.cwd());
             const output = await runSensors({ all: true, ignoreBaseline: true, requestedBy: 'baseline' });
+            // Nothing ran: an empty snapshot would silently discard the accepted findings.
+            if (isFrozenOmission(output)) {
+                log.error(`Baseline left unchanged: no sensor was launched (${output.reason})`);
+                process.exitCode = 1;
+                return;
+            }
             const baseline = buildBaseline(output.sensors.map(s => ({ name: s.name, errors: s.errors })));
             const writeDir = manifestDir ?? process.cwd();
             writeBaseline(writeDir, baseline);

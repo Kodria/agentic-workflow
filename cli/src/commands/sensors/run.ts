@@ -40,7 +40,7 @@ import {
 } from './read-only-observation';
 import { repoRoot as resolveGitRoot } from '../../core/changes/git';
 import { decideReuse } from '../../core/evidence/eligibility';
-import { readPhaseState, type FrozenState } from '../../core/evidence/phase-state';
+import { launchBlock, readPhaseState, type FrozenState } from '../../core/evidence/phase-state';
 import { isFullSelection } from '../../core/changes/receipt';
 import { checksRequested, type CheckRequester, type RequestedCheck } from '../../core/audit/events';
 
@@ -278,13 +278,14 @@ function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<strin
 }
 
 /**
- * The fast path is what runs after an edit, so it alone asks whether the cycle is frozen. An explicit
- * full or slow run stays the caller's own request.
+ * While the cycle is sealing, sealed or in recovery, no request launches anything. After an edit (the
+ * fast path) a closed or historical cycle stays quiet too; there an explicit run is the caller's own.
  */
 function frozenFor(opts: RunOptions, cwd: string): FrozenState | null {
     const afterEdit = opts.requestedBy === 'hook' || (opts.fast === true && !opts.slow && !opts.all);
+    if (!afterEdit) return launchBlock(cwd);
     // A directory that does not exist is diagnosed by the run itself.
-    if (!afterEdit || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
     const phase = readPhaseState(cwd);
     return phase.frozen ? phase.state : null;
 }

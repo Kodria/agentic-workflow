@@ -5,7 +5,7 @@ import { computeSensorStatus } from '../sensors/status';
 import { detectStack } from '../sensors/detection';
 import { SensorManifest, SensorStatusResult } from '../sensors/types';
 import { readBaseline } from '../sensors/baseline';
-import { runSensors } from '../sensors/run';
+import { isFrozenOmission, runSensors } from '../sensors/run';
 import { resolveOnPath } from '../../core/paths';
 import { resolveProjectContextSchema } from '../../core/registries';
 import { inspectContextKernel } from '../../core/context-kernel/inspect';
@@ -445,6 +445,13 @@ function executionRemedy(output: Awaited<ReturnType<typeof runSensors>>): string
 export async function checkSensorExecution(cwd: string): Promise<PreflightCheck> {
     try {
         const output = await runSensors({ cwd, all: true, requestedBy: 'preflight' });
+        if (isFrozenOmission(output)) {
+            return {
+                id: 'sensors-execution', ok: false,
+                detail: `sensor execution omitted: no sensor was launched (${output.reason})`,
+                remedy: 'the quality cycle is sealed: finish its delivery, or return to execution with `awm cycle reopen --run <id>`',
+            };
+        }
         if (output.overall === 'pass') {
             const invalid = output.invalidEntries ?? [];
             if (invalid.length > 0) {

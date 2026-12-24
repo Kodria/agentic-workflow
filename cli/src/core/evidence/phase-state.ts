@@ -200,3 +200,14 @@ export function readPhaseState(cwd: string): PhaseReading {
         return frozen('recovery');
     }
 }
+
+/**
+ * La fase que impide que AWM lance un sensor o una prueba aunque se lo pidan: sellando, sellado o por
+ * diagnosticar (diseño §6.2). Un ciclo cerrado o histórico no: lo que se pida ahí es trabajo nuevo.
+ */
+export function launchBlock(cwd: string): FrozenState | null {
+    // Un directorio que no existe lo diagnostica quien iba a usarlo.
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
+    const phase = readPhaseState(cwd);
+    return phase.frozen && phase.state !== 'closed' && phase.state !== 'legacy-complete' ? phase.state : null;
+}

@@ -197,8 +197,35 @@ describe('the installed PostToolUse command around the QA seal', () => {
         expect(legacyFastWhileSealed.code).toBe(1);
     });
 
-    it('a full run stays an explicit request while sealed', () => {
-        phase('sealed');
+    it.each(['sealing', 'sealed'])('no explicit entry point launches anything while the cycle is %s, and none reports a pass', (name) => {
+        const baseline = path.join(repo.root, '.awm', 'sensors.baseline.json');
+        fs.writeFileSync(baseline, '{"unit":["kept"]}\n');
+        phase(name);
+
+        for (const line of ['awm sensors run', 'awm sensors run --all', 'awm sensors run --slice']) {
+            const omitted = invoke(line);
+            expect({ line, spawns: omitted.spawns, code: omitted.code }).toEqual({ line, spawns: 0, code: 1 });
+            expect(omitted.output).toMatchObject({ sensors: [], overall: 'skipped', reason: `quality-cycle-${name}` });
+        }
+        const env: NodeJS.ProcessEnv = { ...process.env, USERPROFILE: repo.home };
+        const cli = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { cwd: repo.root, env, encoding: 'utf8' });
+
+        const snapshot = cli('sensors', 'baseline');
+        expect(snapshot.status).toBe(1);
+        expect(fs.readFileSync(baseline, 'utf8')).toBe('{"unit":["kept"]}\n');
+
+        const preflight = cli('preflight', '--verify-sensors', '--json');
+        const gate = JSON.parse(preflight.stdout).checks.find((entry: { id: string }) => entry.id === 'sensors-execution');
+        expect(gate).toMatchObject({ ok: false, detail: expect.stringContaining('omitted') });
+
+        const evidence = cli('evidence', 'run', '--', 'node', '-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'e')`);
+        expect(evidence.status).toBe(2);
+        expect(evidence.stderr).toContain('omitted');
+        expect(spawned()).toBe(0);
+    });
+
+    it('a full run after the cycle closed is a new explicit request', () => {
+        phase('closed');
 
         expect(invoke('awm sensors run').spawns).toBe(1);
     });

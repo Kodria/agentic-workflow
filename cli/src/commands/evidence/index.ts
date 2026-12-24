@@ -16,6 +16,7 @@ import {
   writeMechanicalRunEvidence,
 } from '../../core/evidence/mechanical-run';
 import { decideReuse, type ReuseDecision } from '../../core/evidence/eligibility';
+import { launchBlock } from '../../core/evidence/phase-state';
 import { checksRequested } from '../../core/audit/events';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch, listEntries } from '../../core/ledger/store';
@@ -322,6 +323,11 @@ export async function runEvidenceRun(input: {
     if (!Array.isArray(input.argv) || input.argv.length === 0) throw new Error('argv is required');
     const rootReal = fs.realpathSync(input.root);
     root = rootReal;
+    const blocked = launchBlock(rootReal);
+    if (blocked !== null) {
+      checksRequested(rootReal, 'evidence-run', [{ name: 'evidence-run', result: 'skipped', reason: 'deferred', detail: 'frozen', process: false }]);
+      return { code: 2, stdout: '', stderr: `awm evidence run: omitted: the quality cycle is ${blocked}; nothing was launched\n` };
+    }
     const cwd = resolveRunCwd(rootReal, input.cwd);
     const declared = Array.isArray(input.declaredScope) ? input.declaredScope : [];
     // Resolve + validate scope BEFORE spawning (fail closed, no side effects).
