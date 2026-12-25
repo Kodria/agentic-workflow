@@ -100,7 +100,9 @@ function authorized(root: string, approval: Approval, policy: PolicyReading, rec
         if (change.file === plan) return planProblem(root, approval, change);
         if (change.file === audit) {
             const current = versionOf(root, change);
-            return current !== null && written !== null && written.startsWith(current) ? null : 'audit-foreign';
+            // Vacío y sin versionar no aporta nada: es un registro perdido, que la retro avisa. Vaciar el versionado no.
+            const lost = current === '' && change.oldMode === '000000';
+            return lost || (current !== null && written !== null && written.startsWith(current)) ? null : 'audit-foreign';
         }
         // Un solo Change Record, nuevo respecto del sello.
         if (RECORD.test(change.file) && runGit(root, plainGit(['cat-file', '-e', `${approval.commit}:${change.file}`])) === null) {

@@ -3,10 +3,10 @@ import os from 'os';
 import path from 'path';
 import { Command } from 'commander';
 import { registerLedgerCommand } from '../../../src/commands/ledger';
-import { listEntries } from '../../../src/core/ledger/store';
+import { detectBranch, ledgerPath, listEntries, runArchivePath } from '../../../src/core/ledger/store';
 import { bindRun, openRun } from '../../../src/core/audit/binding';
 import { readRun } from '../../../src/core/audit/read';
-import { runCli } from '../../helpers/native-fixture';
+import { makeSealedRepo, runCli, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
 import { auditFile, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 
 function mkTmp(): string {
@@ -170,5 +170,57 @@ describe('awm ledger review timeline (LED-01)', () => {
         expect(() => ledger(...argv, '--branch', 'main')).toThrow(message);
         expect(listEntries(repo.root, 'main')).toEqual([]);
         expect(JSON.parse(ledger('reviews', '--branch', 'main'))).toEqual([]);
+    });
+});
+
+// S10 (RET-06): the archive comes before the marker, and both happen once.
+describe('awm cycle finish --phase retro over the ledger', () => {
+    let repo: SealedRepo;
+    beforeEach(() => { repo = makeSealedRepo(); });
+    afterEach(() => { repo.cleanup(); });
+    const plan = () => fs.readFileSync(path.join(repo.root, SEALED_PLAN), 'utf8');
+    const markers = () => plan().split('\n').filter((line) => line.includes('awm-retro-complete')).length;
+    const finish = () => runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'retro'], repo.root);
+
+    test('archive retry: a failed archive adds no marker and the retry adds it once', () => {
+        const added = runCli(['ledger', 'add', '--polarity', 'finding', '--class', 'logica', '--signature', 'sig-1',
+            '--severity', 'important', '--desc', 'the retry adds a second marker'], repo.root);
+        expect(added.status).toBe(0);
+        const branch = detectBranch(repo.root);
+        const archive = path.dirname(runArchivePath(repo.root, branch, repo.runId));
+        // A file where the archive directory goes: the rename cannot happen, on any platform.
+        fs.writeFileSync(archive, 'in the way');
+
+        const failed = finish();
+
+        expect(failed.status).toBe(1);
+        expect(JSON.parse(failed.stdout)).toMatchObject({
+            status: 'rejected', retroComplete: false, archiveCount: 0, reasons: ['ledger-archive-failed'],
+            details: [{
+                paths: expect.arrayContaining([`.awm/ledger/${branch.replace(/\//g, '__')}.jsonl`]),
+                next: expect.stringContaining(`awm cycle finish --run ${repo.runId} --phase retro`),
+            }],
+        });
+        expect(markers()).toBe(0);
+        expect(listEntries(repo.root, branch)).toHaveLength(1);
+
+        fs.rmSync(archive);
+        const retry = finish();
+        const again = finish();
+
+        expect(retry.status).toBe(0);
+        expect(JSON.parse(retry.stdout)).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1, ledger: { findings: 1 } });
+        expect(JSON.parse(again.stdout)).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1 });
+        expect(markers()).toBe(1);
+        expect(fs.existsSync(ledgerPath(repo.root, branch))).toBe(false);
+        expect(fs.readdirSync(archive)).toHaveLength(1);
+    });
+
+    test('a phase that finish does not know is refused by name', () => {
+        const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'close'], repo.root);
+
+        expect(refused.status).toBe(1);
+        expect(refused.stderr).toContain('--phase must be docs or retro');
+        expect(markers()).toBe(0);
     });
 });

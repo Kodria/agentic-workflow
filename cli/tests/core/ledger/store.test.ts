@@ -1,7 +1,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { addEntry, listEntries, ledgerPath, detectBranch, recurring, archiveLedger, resolveById } from '../../../src/core/ledger/store';
+import { addEntry, listEntries, ledgerPath, detectBranch, recurring, archiveLedger, resolveById, archiveRunLedger, archivedLedgers, runArchivePath, LedgerArchiveConflict } from '../../../src/core/ledger/store';
+import { ledgerFacts } from '../../../src/core/ledger/retro';
 import { addReviewRecord, attribute, listReviews } from '../../../src/core/ledger/reviews';
 import { scanProjectLedgers } from '../../../src/core/ledger/scan';
 import { LEDGER_RESOLVE_KIND, parseLedgerEntry } from '../../../src/core/ledger/types';
@@ -753,5 +754,70 @@ describe('ledger reviews, exposure and causes (LED-01, LED-02, LED-04)', () => {
 
     test('a clean review cannot carry findings', () => {
         expect(() => end('R-a', 'clean', { findingCount: 1 })).toThrow(/invalid ledger review/);
+    });
+});
+
+// S10 (RET-01, RET-06): what the retro reads before archiving, and the archive keyed by the run.
+describe('retro ledger facts and the run archive', () => {
+    const RUN = '22222222-2222-4222-8222-222222222222';
+    let cwd: string;
+    beforeEach(() => { cwd = mkTmp(); });
+    afterEach(() => { fs.rmSync(cwd, { recursive: true, force: true }); });
+
+    const review = (id: string, event: 'start' | 'end', extra: Record<string, unknown> = {}): void => {
+        addReviewRecord(cwd, 'feat-x', {
+            reviewId: id, event, at: '2026-12-24T10:00:00.000Z',
+            ...(event === 'start' ? { phase: 'qa', scope: 'S10', role: 'fidelity', round: 1 } : {}), ...extra,
+        });
+    };
+
+    test('clean vs missing: a clean round, a round without a result and no round at all read differently', () => {
+        const none = ledgerFacts(cwd, 'feat-x');
+        review('r-clean', 'start');
+        review('r-clean', 'end', { result: 'clean' });
+        const clean = ledgerFacts(cwd, 'feat-x');
+        review('r-silent', 'start');
+        addEntry(cwd, entry());
+        addEntry(cwd, entry({ polarity: 'win', severity: 'info' }));
+        const open = ledgerFacts(cwd, 'feat-x');
+
+        expect(none).toMatchObject({ findings: 0, wins: 0, reviews: { clean: 0, incomplete: 0 } });
+        expect(clean.reviews).toMatchObject({ clean: 1, incomplete: 0 });
+        expect(open).toMatchObject({ findings: 1, wins: 1, reviews: { clean: 1, incomplete: 1 } });
+    });
+
+    test('the facts survive the archive of the run', () => {
+        review('r-clean', 'start');
+        review('r-clean', 'end', { result: 'clean' });
+        addEntry(cwd, entry());
+
+        expect(archiveRunLedger(cwd, 'feat-x', RUN)).toBe(true);
+
+        expect(ledgerFacts(cwd, 'feat-x', RUN)).toMatchObject({ findings: 1, reviews: { clean: 1 } });
+        expect(archivedLedgers(cwd, 'feat-x')).toEqual([fs.realpathSync(runArchivePath(cwd, 'feat-x', RUN))]);
+        expect(listReviews(cwd, 'feat-x', { archived: true }).map((item) => item.reviewId)).toEqual(['r-clean']);
+    });
+
+    test('archiving the same run twice keeps one archive; without a ledger there is nothing to archive', () => {
+        expect(archiveRunLedger(cwd, 'feat-x', RUN)).toBe(false);
+        addEntry(cwd, entry());
+
+        expect(archiveRunLedger(cwd, 'feat-x', RUN)).toBe(true);
+        const first = fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8');
+        expect(archiveRunLedger(cwd, 'feat-x', RUN)).toBe(true);
+
+        expect(fs.readdirSync(path.dirname(runArchivePath(cwd, 'feat-x', RUN)))).toEqual([`feat-x-${RUN}.jsonl`]);
+        expect(fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8')).toBe(first);
+    });
+
+    test('entries newer than the run archive are neither merged nor overwritten', () => {
+        addEntry(cwd, entry());
+        archiveRunLedger(cwd, 'feat-x', RUN);
+        const archived = fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8');
+        addEntry(cwd, entry({ signature: 'later' }));
+
+        expect(() => archiveRunLedger(cwd, 'feat-x', RUN)).toThrow(LedgerArchiveConflict);
+        expect(fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8')).toBe(archived);
+        expect(listEntries(cwd, 'feat-x').map((item) => item.signature)).toEqual(['later']);
     });
 });

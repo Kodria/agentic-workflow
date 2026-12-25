@@ -76,7 +76,11 @@ function fold(records: LedgerReviewRecord[]): LedgerReview {
 
 /** One row per review, in order of first appearance; `archived` also reads the rotated ledgers. */
 export function listReviews(cwd: string, branch: string, options: { archived?: boolean } = {}): LedgerReview[] {
-    const files = [...(options.archived ? archivedLedgers(cwd, branch) : []), ledgerPath(cwd, branch)];
+    return reviewsIn([...(options.archived ? archivedLedgers(cwd, branch) : []), ledgerPath(cwd, branch)]);
+}
+
+/** One row per review over these ledger files; a missing file adds nothing. */
+export function reviewsIn(files: readonly string[]): LedgerReview[] {
     const byId = new Map<string, LedgerReviewRecord[]>();
     for (const record of files.flatMap(readRecords)) byId.set(record.reviewId, [...(byId.get(record.reviewId) ?? []), record]);
     return [...byId.values()].map(fold);

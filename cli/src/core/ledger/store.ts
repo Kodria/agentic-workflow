@@ -145,11 +145,15 @@ export function addEntry(cwd: string, entry: LedgerEntry): void {
  * untouched on disk (CQ-S5-2). First resolution wins.
  */
 export function listEntries(cwd: string, branch: string): LedgerEntry[] {
-    const p = ledgerPath(cwd, branch);
-    if (!fs.existsSync(p)) return [];
+    return entriesIn([ledgerPath(cwd, branch)]);
+}
+
+/** The same fold over several files of one branch, oldest first; a missing file adds nothing. */
+export function entriesIn(files: readonly string[]): LedgerEntry[] {
     const out: LedgerEntry[] = [];
     const indexById = new Map<string, number>();
-    for (const line of fs.readFileSync(p, 'utf-8').split('\n')) {
+    const lines = files.flatMap((file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf-8').split('\n').map((line) => ({ file, line })) : []));
+    for (const { file: p, line } of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         let raw: unknown;
@@ -205,6 +209,14 @@ export function resolveById(cwd: string, branch: string, id: string, how: Resolv
     return { ...target, resolved };
 }
 
+const STAMP_LABEL = /^\d{8}T\d{6}Z?\.jsonl$/;
+const RUN_LABEL = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jsonl$/;
+
+/** When an archive was rotated: its stamp, or for a run archive the last write it kept. */
+function rotatedAt(file: string, label: string): string {
+    return STAMP_LABEL.test(label) ? label : fs.statSync(file).mtime.toISOString().replace(/[-:]/g, '');
+}
+
 /** Archived ledger files of one branch, oldest first. Links and other shapes are refused. */
 export function archivedLedgers(cwd: string, branch: string): string[] {
     const directory = path.join(cwd, LEDGER_DIR, 'archive');
@@ -213,13 +225,14 @@ export function archivedLedgers(cwd: string, branch: string): string[] {
     const projectRoot = fs.realpathSync(cwd);
     const archiveRoot = assertSafeDirectory(directory, projectRoot, 'archive');
     return fs.readdirSync(archiveRoot)
-        .filter((name) => name.startsWith(prefix) && /^\d{8}T\d{6}Z?\.jsonl$/.test(name.slice(prefix.length)))
-        .sort()
+        .filter((name) => name.startsWith(prefix) && (STAMP_LABEL.test(name.slice(prefix.length)) || RUN_LABEL.test(name.slice(prefix.length))))
         .map((name) => {
             const file = path.join(archiveRoot, name);
             assertSafeLedgerSource(file, archiveRoot);
-            return file;
-        });
+            return { file, at: rotatedAt(file, name.slice(prefix.length)) };
+        })
+        .sort((left, right) => (left.at < right.at ? -1 : left.at > right.at ? 1 : 0))
+        .map(({ file }) => file);
 }
 
 /** Explicit multi-resolve for deferred-open entries sharing a signature (never the default path). */
@@ -264,5 +277,31 @@ export function archiveLedger(cwd: string, branch: string, label: string): boole
     const dst = path.join(safeArchiveRoot, `${safe}-${safeLabel}.jsonl`);
     if (destinationExists(dst)) throw new Error(`ledger archive already exists: ${dst}`);
     fs.renameSync(src, dst);
+    return true;
+}
+
+/** The one archive a run keeps for a branch: its name is the stable key of the retro. */
+export function runArchivePath(cwd: string, branch: string, runId: string): string {
+    return path.join(cwd, LEDGER_DIR, 'archive', `${ledgerFilename(branch)}-${archiveLabel(runId)}.jsonl`);
+}
+
+export class LedgerArchiveConflict extends Error {
+    constructor() {
+        super('the run already has an archive and the branch ledger has newer entries');
+    }
+}
+
+/**
+ * Archives the branch ledger under the run, once. Repeating it keeps the archive already made and
+ * never merges or replaces it. Returns whether the run has an archive afterwards.
+ */
+export function archiveRunLedger(cwd: string, branch: string, runId: string): boolean {
+    const destination = runArchivePath(cwd, branch, runId);
+    if (!destinationExists(destination)) return archiveLedger(cwd, branch, runId);
+    const projectRoot = fs.realpathSync(cwd);
+    const ledgerRoot = assertSafeDirectory(path.join(projectRoot, LEDGER_DIR), projectRoot, 'root');
+    const archiveRoot = assertSafeDirectory(path.join(ledgerRoot, 'archive'), ledgerRoot, 'archive');
+    assertSafeLedgerSource(path.join(archiveRoot, path.basename(destination)), archiveRoot);
+    if (sourceExists(ledgerPath(cwd, branch))) throw new LedgerArchiveConflict();
     return true;
 }

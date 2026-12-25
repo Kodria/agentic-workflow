@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { initWatch, rebindWatchPlan } from '../../../src/commands/watch/init';
@@ -6,7 +7,9 @@ import { runnerTick } from '../../../src/commands/watch/runner';
 import type { Job } from '../../../src/core/journal/types';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
-import { finishPhase } from '../../../src/core/evidence/post-qa';
+import { applyPatch, finishPhase } from '../../../src/core/evidence/post-qa';
+import { finishRetro } from '../../../src/core/ledger/retro';
+import { detectBranch } from '../../../src/core/ledger/store';
 import { accreditReviews, makeNativeRepo, makeSealedRepo, runCli, SEALED_PLAN, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import { journalDir, requestsDir, statePath, supervisorLockPath } from '../../../src/core/journal/paths';
@@ -369,6 +372,50 @@ describe('marker authority', () => {
         expect(finishPhase(repo.root, repo.runId, 'docs')).toMatchObject({ status: 'rejected', reasons: ['not-sealed'] });
         const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'docs'], repo.root);
         expect({ status: refused.status, output: JSON.parse(refused.stdout) }).toEqual({ status: 1, output: { status: 'rejected', reasons: ['not-sealed'], details: expect.any(Array) } });
+    });
+});
+
+// S10 (RET-02): the whole retro runs no sensor or test, also with a journal that has queued work.
+describe('no retro processes', () => {
+    let repo: SealedRepo;
+    let outside: string;
+    let counter: string;
+    beforeEach(() => {
+        repo = makeSealedRepo();
+        outside = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-counter-'));
+        counter = path.join(outside, 'launched');
+    });
+    afterEach(() => { repo.cleanup(); fs.rmSync(outside, { recursive: true, force: true }); });
+
+    const argv = (): string[] => [process.execPath, '-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'x')`];
+    const journalFiles = (branch: string): string | null => (fs.existsSync(statePath(repo.root, branch)) ? fs.readFileSync(statePath(repo.root, branch), 'utf8') : null);
+
+    test.each([['without a journal', false], ['with a journal', true]])('the external counter stays at zero %s and a proposed rule', (_name, journal) => {
+        const branch = detectBranch(repo.root);
+        if (journal) {
+            initJournal(repo.root, branch);
+            const state = readJournal(repo.root, branch).state!;
+            state.jobs.fresh = {
+                id: 'fresh', fingerprint: 'fp', commandDigest: 'cd', argv: argv(), cwd: '.', paths: [], expandedPaths: [],
+                executionState: 'received', observationState: 'progressing', phaseTimestamps: { received: new Date().toISOString() },
+            };
+            writeJournal(repo.root, branch, state);
+        }
+        const before = journalFiles(branch);
+
+        const rule = `# Rules\n\n- Run ${argv().join(' ')} before every commit.\n`;
+        expect(applyPatch(repo.root, repo.runId, 'retro', { path: 'AGENTS.md', priorDigest: null, content: rule })).toEqual({ status: 'applied', path: 'AGENTS.md' });
+        expect(finishRetro(repo.root, repo.runId)).toMatchObject({ status: 'applied', retroComplete: true });
+        // What admission and the hooks would start: the supervisor's tick, the post-edit hook and an evidence run.
+        const launched: string[] = [];
+        if (journal) runnerTick(repo.root, branch, (job) => { launched.push(job.id); }, { reconcileGraceMs: 1000 });
+        runCli(['sensors', 'hook-fast'], repo.root);
+        const run = runCli(['evidence', 'run', '--', ...argv()], repo.root);
+
+        expect({ launched, counter: fs.existsSync(counter), status: run.status }).toEqual({ launched: [], counter: false, status: 2 });
+        // The retro neither creates a journal nor writes the one there is.
+        expect(journalFiles(branch)).toBe(before);
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
     });
 });
 

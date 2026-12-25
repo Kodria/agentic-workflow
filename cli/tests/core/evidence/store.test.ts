@@ -3,7 +3,10 @@ import os from 'os';
 import path from 'path';
 import { cycleEvidenceFixture } from '../../helpers/evidence-fixtures';
 import { writeCycleEvidence } from '../../../src/core/evidence/store';
-import { posixOnly } from '../../helpers/platform';
+import { posixOnly, symlinkTest } from '../../helpers/platform';
+import { finishRetro, probeAudit } from '../../../src/core/ledger/retro';
+import { addEntry, archiveLedger, detectBranch, ledgerPath, runArchivePath } from '../../../src/core/ledger/store';
+import { readRetroRecord } from '../../../src/core/evidence/store';
 import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
 import { childIdentity } from '../../../src/core/evidence/dispatch-record';
 import { closeRun } from '../../../src/core/audit/binding';
@@ -17,8 +20,9 @@ import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-st
 import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
 import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
 import * as auditStore from '../../../src/core/audit/store';
-import { block as verdictBlock, makeNativeRepo, receiptsAt, reserve, runCli, tempConfig, verdictOf, type NativeRepo } from '../../helpers/native-fixture';
-import { auditLines } from '../../helpers/audit-fixture';
+import { accreditReviews, block as verdictBlock, makeNativeRepo, receiptsAt, reserve, runCli, tempConfig, verdictOf, type NativeRepo } from '../../helpers/native-fixture';
+import { auditFile, auditLines } from '../../helpers/audit-fixture';
+import { makeSealedRepo, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
 import { field, makeCapsuleRepo, PLAN, type CapsuleRepo } from '../../helpers/capsule-fixture';
 import type { Capsule } from '../../../src/core/evidence/capsule';
 
@@ -814,5 +818,246 @@ describe('native seal', () => {
     expect(JSON.parse(sealed.stdout)).toMatchObject({ status: 'sealed', level: 'limited', plan: null, receipt: null, overall: 'not_certified' });
     expect(sealed.stderr).toMatch(/not certified/);
     expect(read(PLAN_FILE)).not.toContain('awm-qa-complete');
+  });
+});
+
+// S10 (VAL-07): the audit check only informs; a failed operational archive blocks the marker.
+describe('retro transition: warning vs error', () => {
+  let repo: SealedRepo;
+  let branch: string;
+  // As in a real cycle, the record is not committed yet at retro time (design 6.4).
+  const untracked = (): SealedRepo => makeSealedRepo({
+    beforeSeal: (built) => { built.git('rm', '-q', '--cached', `docs/awm/audit/${built.runId}.jsonl`); built.git('commit', '-q', '-m', 'chore: untrack'); },
+  });
+  beforeEach(() => { repo = untracked(); branch = detectBranch(repo.root); });
+  afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+
+  const plan = (): string => fs.readFileSync(path.join(repo.root, SEALED_PLAN), 'utf8');
+  const markers = (): number => plan().split('\n').filter((line) => line.includes('awm-retro-complete')).length;
+  const audit = (): string => auditFile(repo.root, repo.runId);
+  const finish = () => finishRetro(repo.root, repo.runId, () => new Date('2026-12-24T12:00:00.000Z'));
+  const finding = (signature = 'sig-1'): void => addEntry(repo.root, {
+    ts: '2026-12-24T11:00:00.000Z', branch, phase: 'retro', source_skill: 'harness-retro', polarity: 'finding',
+    class: 'logica', signature, severity: 'important', desc: 'an operational finding',
+  });
+  const retroEvents = () => auditLines(repo.root, repo.runId).filter((event) => event.type === 'phase.end' && event.phase === 'retro');
+  const runArchive = (): string => runArchivePath(repo.root, branch, repo.runId);
+
+  test('a present audit: archive, one retro event, one marker, delivery intact', () => {
+    finding();
+
+    const first = finish();
+    const second = finish();
+
+    expect(first).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1, warnings: [], path: SEALED_PLAN, ledger: { findings: 1 } });
+    expect(second).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1, warnings: [] });
+    expect(plan().endsWith('<!-- awm-retro-complete: 2026-12-24 -->\n')).toBe(true);
+    expect(markers()).toBe(1);
+    expect(retroEvents()).toHaveLength(1);
+    expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
+  });
+
+  test('a missing audit warns once, is not recreated and does not block', () => {
+    fs.rmSync(audit());
+
+    const missingAudit = finish();
+    const again = finish();
+
+    expect(missingAudit.warnings).toEqual(['audit-missing']);
+    expect(missingAudit).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 0, archive: null });
+    expect(again.warnings).toEqual(['audit-missing']);
+    expect(readRetroRecord(repo.root, repo.runId)).toMatchObject({ warnings: ['audit-missing'], complete: true });
+    expect(fs.existsSync(audit())).toBe(false);
+    expect(markers()).toBe(1);
+  });
+
+  test('an empty audit warns and does not block the retro or the delivery', () => {
+    fs.writeFileSync(audit(), '');
+    finding();
+
+    expect(finish()).toMatchObject({ status: 'applied', retroComplete: true, warnings: ['audit-empty'], archiveCount: 1 });
+    expect(fs.readFileSync(audit(), 'utf8')).toBe('');
+    expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
+  });
+
+  test('an audit path that cannot be used warns as unavailable', () => {
+    fs.rmSync(audit());
+    fs.mkdirSync(audit());
+
+    expect(finish()).toMatchObject({ status: 'applied', warnings: ['audit-unavailable'] });
+  });
+
+  test('presence is read from metadata alone: any non-empty file passes it, and only it', () => {
+    fs.writeFileSync(audit(), 'not an audit record');
+    const reads = jest.spyOn(fs, 'readFileSync');
+    const opens = jest.spyOn(fs, 'openSync');
+
+    expect(probeAudit(repo.root, repo.runId)).toBeNull();
+
+    expect(reads).not.toHaveBeenCalled();
+    expect(opens).not.toHaveBeenCalled();
+    jest.restoreAllMocks();
+    // Foreign content is still an unauthorized write: the delivery check of S9 refuses it by name.
+    expect(finish()).toMatchObject({
+      status: 'rejected', retroComplete: false, reasons: ['audit-foreign'],
+      details: [{ paths: [`docs/awm/audit/${repo.runId}.jsonl`], next: expect.any(String) }],
+    });
+    expect(markers()).toBe(0);
+  });
+
+  test('a failed operational archive prevents the marker; the retry archives once', () => {
+    finding();
+    const real = fs.renameSync;
+    jest.spyOn(fs, 'renameSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+      if (String(from).endsWith(`${path.basename(ledgerPath(repo.root, branch))}`)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return real(from, to);
+    }) as never);
+
+    const archiveError = finish();
+
+    expect(archiveError.retroComplete).toBe(false);
+    expect(archiveError).toMatchObject({
+      status: 'rejected', reasons: ['ledger-archive-failed'], archiveCount: 0,
+      details: [{ next: expect.stringContaining('EACCES') }],
+    });
+    expect(markers()).toBe(0);
+    expect(retroEvents()).toHaveLength(0);
+
+    jest.restoreAllMocks();
+    const retry = finish();
+
+    expect(retry).toMatchObject({ status: 'applied', retroComplete: true });
+    expect(retry.archiveCount).toBe(1);
+    expect(markers()).toBe(1);
+  });
+
+  test('interrupted between archive and marker, the retry reuses the archive and the warning', () => {
+    finding();
+    fs.rmSync(audit());
+    const real = auditStore.replaceFile;
+    jest.spyOn(auditStore, 'replaceFile').mockImplementation((file, content, mode) => {
+      if (file.endsWith('feature.md')) throw Object.assign(new Error('denied'), { code: 'EDQUOT' });
+      return real(file, content, mode);
+    });
+
+    expect(finish()).toMatchObject({
+      status: 'rejected', retroComplete: false, archiveCount: 1, warnings: ['audit-missing'], reasons: ['plan-write-failed'],
+      details: [{ paths: [SEALED_PLAN], next: expect.stringContaining('--phase retro') }],
+    });
+    expect(markers()).toBe(0);
+    const archived = fs.readFileSync(runArchive(), 'utf8');
+
+    jest.restoreAllMocks();
+    expect(finish()).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1, warnings: ['audit-missing'], ledger: { findings: 1 } });
+    expect(fs.readFileSync(runArchive(), 'utf8')).toBe(archived);
+    expect(markers()).toBe(1);
+  });
+
+  test('findings added after an interrupted archive are named, not merged, and nothing is marked', () => {
+    finding();
+    const real = auditStore.replaceFile;
+    jest.spyOn(auditStore, 'replaceFile').mockImplementation((file, content, mode) => {
+      if (file.endsWith('feature.md')) throw new Error('interrupted');
+      return real(file, content, mode);
+    });
+    finish();
+    jest.restoreAllMocks();
+    finding('later');
+
+    expect(finish()).toMatchObject({
+      status: 'rejected', retroComplete: false, reasons: ['ledger-archive-conflict'],
+      details: [{ next: expect.stringContaining('awm ledger archive') }],
+    });
+    expect(markers()).toBe(0);
+    expect(fs.existsSync(ledgerPath(repo.root, branch))).toBe(true);
+  });
+
+  symlinkTest('an archive directory that escapes the project is refused and nothing is written outside', () => {
+    finding();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-evidence-outside-'));
+    try {
+      fs.symlinkSync(outside, path.dirname(runArchive()), 'dir');
+
+      expect(finish()).toMatchObject({ status: 'rejected', retroComplete: false, reasons: ['ledger-archive-failed'] });
+      expect(fs.readdirSync(outside)).toEqual([]);
+      expect(markers()).toBe(0);
+    } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+  });
+
+  test('before the seal, and after a technical change, nothing is archived', () => {
+    finding();
+    repo.put('src/app.ts', 'export const app = 2;\n');
+
+    expect(finish()).toMatchObject({ status: 'rejected', retroComplete: false, archiveCount: 0, reasons: ['technical-change'], details: [{ paths: ['src/app.ts'] }] });
+    reopenCycle(repo.root, repo.runId);
+    expect(finish()).toMatchObject({ status: 'rejected', reasons: ['not-sealed'] });
+    expect(fs.existsSync(ledgerPath(repo.root, branch))).toBe(true);
+    expect(markers()).toBe(0);
+  });
+
+  test('without a bound plan the findings are archived and no marker is written', () => {
+    const bare = makeNativeRepo();
+    try {
+      fs.mkdirSync(path.join(bare.root, '.awm'), { recursive: true });
+      fs.writeFileSync(path.join(bare.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+      bare.git('add', '-f', '.awm/sensors.json');
+      bare.git('commit', '-q', '-m', 'chore: sensors');
+      accreditReviews(bare.root, bare.runId);
+      expect(sealCycle(bare.root, bare.runId)).toMatchObject({ status: 'sealed' });
+      addEntry(bare.root, {
+        ts: '2026-12-24T11:00:00.000Z', branch: detectBranch(bare.root), phase: 'retro', source_skill: 'harness-retro', polarity: 'win',
+        class: 'proceso', signature: 'ok', severity: 'info', desc: 'worked without a plan',
+      });
+
+      expect(finishRetro(bare.root, bare.runId)).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1, path: null });
+    } finally { bare.cleanup(); }
+  });
+
+  test('the notice stays with the run when it closes', () => {
+    fs.rmSync(audit());
+    finish();
+
+    writePhase(repo.root, repo.runId, 'closed');
+
+    expect(readRetroRecord(repo.root, repo.runId)).toMatchObject({ warnings: ['audit-missing'], complete: true });
+    expect(readPhaseName(repo.root, repo.runId)).toBe('closed');
+  });
+
+  // Removing or emptying a committed record stays an unauthorized change: only the delivery check refuses it.
+  test.each([
+    ['deleted', (file: string) => fs.rmSync(file), 'forbidden-change'],
+    ['emptied', (file: string) => fs.writeFileSync(file, ''), 'audit-foreign'],
+  ])('a committed record that is %s is refused by name', (_name, damage, reason) => {
+    repo.cleanup();
+    repo = makeSealedRepo();
+    damage(audit());
+
+    expect(finish()).toMatchObject({ status: 'rejected', reasons: [reason], details: [{ paths: [`docs/awm/audit/${repo.runId}.jsonl`] }] });
+    expect(markers()).toBe(0);
+  });
+
+  test('a new seal of the same run starts a new retro and keeps the one archive', () => {
+    finding();
+    finish();
+    const archived = fs.readFileSync(runArchive(), 'utf8');
+    reopenCycle(repo.root, repo.runId);
+    repo.snapshot('docs: rework');
+    accreditReviews(repo.root, repo.runId, 2);
+    expect(sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN })).toMatchObject({ status: 'sealed' });
+    finding('after-rework');
+
+    expect(finish()).toMatchObject({ status: 'rejected', reasons: ['ledger-archive-conflict'] });
+    archiveLedger(repo.root, branch, '20261224T120000');
+
+    expect(finish()).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1 });
+    expect(fs.readFileSync(runArchive(), 'utf8')).toBe(archived);
+    expect(markers()).toBe(1);
+  });
+
+  test('finishing docs after the retro keeps the delivery intact', () => {
+    finish();
+
+    expect(finishPhase(repo.root, repo.runId, 'docs')).toMatchObject({ status: 'applied' });
+    expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
   });
 });

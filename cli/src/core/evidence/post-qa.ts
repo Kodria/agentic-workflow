@@ -40,8 +40,13 @@ export function applyPatch(cwd: string, runId: string, phase: WritePhase, raw: u
     return { status: 'applied', path: patch.path };
 }
 
-/** Inserta la marca exacta de la fase en el plan sellado, una sola vez. */
+/** Cierra una fase sin más trabajo que su marca. La retro tiene su propia transición (`ledger/retro`). */
 export function finishPhase(cwd: string, runId: string, phase: 'docs', now: () => Date = () => new Date()): PostQaOutcome {
+    return insertMarker(cwd, runId, phase, now);
+}
+
+/** Inserta la marca exacta de la fase en el plan sellado, una sola vez. */
+export function insertMarker(cwd: string, runId: string, phase: 'docs' | 'retro', now: () => Date = () => new Date()): PostQaOutcome {
     const delivery = verifyDelivery(cwd, runId);
     if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const root = checkoutAt(cwd).root.path;

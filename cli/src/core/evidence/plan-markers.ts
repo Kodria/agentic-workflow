@@ -46,8 +46,8 @@ export function markerPhases(text: string): string[] {
 export const markerLine = (phase: 'qa' | 'docs' | 'retro', date: string): string => `<!-- awm-${phase}-complete: ${date} -->`;
 
 /**
- * El plan sellado con nada más que las marcas de AWM añadidas al final, en orden y una de cada:
- * la de QA, exactamente `qa` (obligatoria si el sello la escribió), y las de docs y retro.
+ * El plan sellado con nada más que las marcas de AWM añadidas al final, como mucho una de cada:
+ * primero la de QA, exactamente `qa` (obligatoria si el sello la escribió), y las de docs y retro.
  */
 export function markedPlanProblem(sealed: string, current: string, qa: string | null): 'plan-changed' | 'qa-marker-missing' | null {
     const lines = (text: string): string[] => text.replace(/\n$/, '').split('\n');
@@ -60,8 +60,8 @@ export function markedPlanProblem(sealed: string, current: string, qa: string | 
         if (added[0] !== qa) return 'plan-changed';
         added = added.slice(1);
     }
-    for (const phase of ['docs', 'retro']) {
-        if (new RegExp(`^<!-- awm-${phase}-complete: \\d{4}-\\d{2}-\\d{2} -->$`).test(added[0] ?? '')) added = added.slice(1);
-    }
+    // Docs y retro, una de cada como mucho y en el orden en que se terminaron.
+    const pending = new Set(['docs', 'retro']);
+    while (pending.delete(/^<!-- awm-(docs|retro)-complete: \d{4}-\d{2}-\d{2} -->$/.exec(added[0] ?? '')?.[1] ?? '')) added = added.slice(1);
     return added.length === 0 ? null : 'plan-changed';
 }

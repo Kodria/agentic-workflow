@@ -11,6 +11,7 @@ import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/ap
 import { readPhaseState } from '../../core/evidence/phase-state';
 import { verifyDelivery } from '../../core/evidence/delivery';
 import { applyPatch, finishPhase, type PostQaOutcome } from '../../core/evidence/post-qa';
+import { finishRetro } from '../../core/ledger/retro';
 import { MAX_POLICY_BYTES, MAX_WRITE_BYTES, acceptPolicy, proposePolicy } from '../../core/evidence/write-policy';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 
@@ -102,7 +103,7 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
             if (!canDeliver) process.exitCode = 1;
         }));
 
-    const outcome = (result: PostQaOutcome): void => {
+    const outcome = (result: Pick<PostQaOutcome, 'status'>): void => {
         emit(result);
         if (result.status === 'rejected') process.exitCode = 1;
     };
@@ -133,13 +134,17 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
 
     cycle
         .command('finish')
-        .description('after the seal, insert the completion marker of the phase into the bound plan')
+        .description('after the seal, complete a phase: mark the bound plan; retro archives the branch ledger first')
         .requiredOption('--run <id>', 'run id returned by open')
-        .requiredOption('--phase <phase>', 'docs')
+        .requiredOption('--phase <phase>', 'docs or retro')
         .action((options: { run?: string; phase?: string }) => guarded('finish', () => {
             const id = run(options.run);
-            if (required(options.phase, '--phase') !== 'docs') throw new AuditError('invalid-event', '--phase must be docs');
-            outcome(finishPhase(process.cwd(), id, 'docs'));
+            const phase = required(options.phase, '--phase');
+            if (phase === 'docs') return outcome(finishPhase(process.cwd(), id, 'docs'));
+            if (phase !== 'retro') throw new AuditError('invalid-event', '--phase must be docs or retro');
+            const result = finishRetro(process.cwd(), id);
+            for (const warning of result.warnings) process.stderr.write(`awm cycle finish: warning: ${warning}\n`);
+            outcome(result);
         }));
 
     cycle

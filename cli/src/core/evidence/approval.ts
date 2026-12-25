@@ -293,7 +293,7 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
  * La marca como única línea nueva, sin separadores: así la identidad de ejecución del plan, que
  * ignora esa línea, es la misma que antes de marcar.
  */
-export function appendMarker(current: string, phase: 'qa' | 'docs', date: string): string {
+export function appendMarker(current: string, phase: 'qa' | 'docs' | 'retro', date: string): string {
     const marker = markerLine(phase, date);
     const end = current.includes('\r\n') ? '\r\n' : '\n';
     return current.endsWith('\n') ? `${current}${marker}${end}` : `${current}${end}${marker}`;
@@ -343,8 +343,8 @@ function finish(root: string, approval: Approval, recovered: boolean): SealOutco
     return { status: 'sealed', approval, warnings, recovered };
 }
 
-/** El candado de `seal` y `reopen`; si está tomado, el aviso nombra su propia ruta. */
-function sealLocked<T>(root: string, runId: string, action: () => T): T {
+/** El candado de `seal`, `reopen` y la retro; si está tomado, el aviso nombra su propia ruta. */
+export function sealLocked<T>(root: string, runId: string, action: () => T): T {
     const directory = cycleDir(root, runId, true)!;
     return withLock(path.join(directory, 'seal.lock'), action, undefined,
         `the seal lock is held; retry, or remove .awm/evidence/cycles/${runId}/seal.lock if no awm process is running`);

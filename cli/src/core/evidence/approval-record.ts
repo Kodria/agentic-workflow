@@ -15,6 +15,7 @@ export const PHASE_SCHEMA = 'awm-phase-state/v1';
 export const SEAL_PROTOCOL = 'quality-evidence/v1';
 export const BINDING_SCHEMA = 'awm-receipt-binding/v1';
 const MAX_APPROVAL_BYTES = 256 * 1024;
+export const MAX_STATE_BYTES = 4096;
 
 export type SealLevel = 'certified' | 'limited';
 export type PhaseName = 'active' | 'sealing' | 'sealed' | 'closed';
@@ -97,9 +98,19 @@ export function publishApproval(root: string, approval: Approval): void {
     }
 }
 
-export function writePhase(root: string, runId: string, state: PhaseName): void {
-    const directory = cycleDir(root, runId, true)!;
-    replaceFile(path.join(directory, 'state.json'), `${JSON.stringify({ schema: PHASE_SCHEMA, runId, state })}\n`);
+/** El registro de la retro que ya guarda `state.json`, sin interpretarlo; ilegible, no hay ninguno. */
+function keptRetro(file: string): unknown {
+    try {
+        return (JSON.parse(readBounded(file, MAX_STATE_BYTES)?.toString('utf8') ?? 'null') as { retro?: unknown } | null)?.retro;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Escribe la fase. El registro de la retro (`retro`, o el que hubiera) viaja con ella hasta el cierre. */
+export function writePhase(root: string, runId: string, state: PhaseName, retro?: unknown): void {
+    const file = path.join(cycleDir(root, runId, true)!, 'state.json');
+    replaceFile(file, `${JSON.stringify({ schema: PHASE_SCHEMA, runId, state, retro: retro ?? keptRetro(file) })}\n`);
 }
 
 const PHASES: readonly PhaseName[] = ['active', 'sealing', 'sealed', 'closed'];
@@ -110,7 +121,7 @@ const PHASES: readonly PhaseName[] = ['active', 'sealing', 'sealed', 'closed'];
  */
 export function phaseIn(directory: string, runId: string): PhaseName | null {
     const approved = leafStat(path.join(directory, 'approval.json')) !== null;
-    const content = readBounded(path.join(directory, 'state.json'), 4096);
+    const content = readBounded(path.join(directory, 'state.json'), MAX_STATE_BYTES);
     if (content === null) {
         if (approved) throw new AuditError('invalid-state', 'approval without a phase state');
         return null;

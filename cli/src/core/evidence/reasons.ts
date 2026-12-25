@@ -23,6 +23,7 @@ function nextStep(reason: string, runId: string): string | undefined {
     const reopen = `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`;
     const afterSeal = `undo the change, or ${reopen}`;
     const afterSealFile = `undo the change (${recase}), or ${reopen}`;
+    const retro = `run \`awm cycle finish --run ${runId} --phase retro\` again`;
     const steps: Record<string, string> = {
         'tree-dirty': 'commit or remove these changes, run the sensors on the new commit and seal again',
         'disk-differs-from-commit': 'make these files match the commit (clear skip-worktree or assume-unchanged, then restore or commit them), '
@@ -54,6 +55,9 @@ function nextStep(reason: string, runId: string): string | undefined {
         'seal-incoherent': reopen,
         'seal-foreign-checkout': `deliver from the checkout that sealed, or ${reopen}`,
         'second-change-record': 'keep a single Change Record',
+        'ledger-archive-failed': `make these ledger paths a real file and real directories of the project that can be written, then ${retro}`,
+        'ledger-archive-conflict': `set the newer entries aside with \`awm ledger archive\`, then ${retro}`,
+        'plan-write-failed': `make the plan writable, then ${retro}`,
     };
     for (const after of ['history-rewritten', 'technical-change', 'merge-after-seal', 'too-many-commits',
         'plan-changed', 'qa-marker-missing', 'audit-foreign', 'policy-changed', 'sensors-receipt-changed', 'sensors-policy-changed']) steps[after] = afterSeal;
