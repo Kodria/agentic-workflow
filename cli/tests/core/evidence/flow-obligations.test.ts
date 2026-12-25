@@ -205,6 +205,9 @@ describe('the phase and scope of a QA obligation', () => {
         }
         repo.git('add', '-A', '--', 'docs', 'src');
         repo.git('commit', '-q', '-m', 'docs: plan');
+        // The implementation moved what a source of the plan points at: the plan still declares its slices.
+        fs.writeFileSync(path.join(repo.root, 'src', 'dep.ts'), 'export const renamed = 1;\n');
+        repo.git('commit', '-q', '-m', 'refactor: rename', '--', 'src/dep.ts');
         const planned = (): unknown => {
             const outcome = sealCycle(repo.root, repo.runId, { plan: PLAN });
             return outcome.status === 'sealed' ? 'sealed' : outcome.reasons;

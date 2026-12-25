@@ -22,7 +22,7 @@ import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
-import { validatePlanSnapshot } from '../plan/validate';
+import { declaredSliceIds } from '../plan/validate';
 import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
@@ -113,10 +113,7 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
 
 /** Los slices que declara el plan sellado. Un plan sin manifiesto compacto no declara ninguno. */
 function planSlices(root: string, commit: string, plan: SealedPlan | null): Set<string> {
-    const content = plan === null ? null : contentAt(root, commit, plan.ref);
-    if (content === null) return new Set();
-    const report = validatePlanSnapshot(plan!.ref, root, content);
-    return new Set(report.state === 'valid' ? report.manifest.slices.map((slice) => slice.id) : []);
+    return new Set(declaredSliceIds(plan === null ? '' : contentAt(root, commit, plan.ref) ?? ''));
 }
 
 /**
