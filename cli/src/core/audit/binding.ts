@@ -85,7 +85,11 @@ function assertUnowned(checkout: Checkout, runId: string, target: Place): void {
         if (!other || other.state === 'pending' || other.state === 'closed') continue;
         const root = other.transfer?.target ?? other.root;
         // Una raíz que ya no está en su ruta no posee nada: su identidad puede haberse reutilizado.
-        if (samePlace(root, target) && stillThere(root)) throw new AuditError('destination-occupied', 'destination is owned by another run');
+        if (samePlace(root, target) && stillThere(root)) {
+            throw new AuditError('destination-occupied', `destination is owned by run ${name}, which is not closed (<git-common-dir>/awm/cycles/${name}): `
+                + `continue it with \`awm cycle resume --run ${name}\` and close it with \`awm cycle finish --run ${name} --phase close\` once sealed, `
+                + 'or bind this run to another worktree (`git worktree add`)');
+        }
     }
 }
 

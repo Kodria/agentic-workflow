@@ -71,6 +71,23 @@ test('open freezes the flow exceptions the project approved, in the shape the fl
     }
 });
 
+test('a checkout held by an unfinished run names it, its record and what to do', async () => {
+    const open = async (): Promise<string> => JSON.parse((await cycle(repo.root, ['open', '--flow', 'development-process'])).out).runId;
+    const holder = await open();
+    await cycle(repo.root, ['bind', '--run', holder, '--worktree', repo.root]);
+    const next = await open();
+
+    const refused = await cycle(repo.root, ['bind', '--run', next, '--worktree', repo.root]);
+
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('destination-occupied');
+    expect(refused.err).toContain(`<git-common-dir>/awm/cycles/${holder}`);
+    expect(refused.err).toContain(`awm cycle resume --run ${holder}`);
+    expect(refused.err).toContain(`awm cycle finish --run ${holder} --phase close`);
+    expect(refused.err).toContain('git worktree add');
+    expect(refused.err).not.toContain(repo.root);
+});
+
 test('open, bind, resume and observe drive one run end to end', async () => {
     process.env.CLAUDE_CODE_SESSION_ID = 'session-cli';
     const opened = await cycle(repo.root, ['open', '--flow', 'development-process']);
