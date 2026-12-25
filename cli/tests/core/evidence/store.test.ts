@@ -12,7 +12,8 @@ import { childIdentity } from '../../../src/core/evidence/dispatch-record';
 import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
 import { readRun } from '../../../src/core/audit/read';
-import { readPhaseName, writePhase } from '../../../src/core/evidence/approval-record';
+import * as approvalRecord from '../../../src/core/evidence/approval-record';
+import { approvalDigest, readPhaseName, writePhase, type Approval } from '../../../src/core/evidence/approval-record';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { finishPhase } from '../../../src/core/evidence/post-qa';
 import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
@@ -700,6 +701,65 @@ describe('native seal', () => {
     expect(ended(first)).toEqual([expect.objectContaining({ observedModel: 'claude-opus-4-1' })]);
     expect(ended(second)).toEqual([expect.objectContaining({ outcome: 'unknown' })]);
     expect(ended(second)[0]).not.toHaveProperty('observedModel');
+  });
+
+  describe('refusals that only a transaction caught halfway reaches', () => {
+    const qa = (): void => { review('fidelity'); review('quality-lens'); };
+    const altered = (change: Partial<Approval>): void => {
+      const { digest: _digest, ...body } = { ...JSON.parse(fs.readFileSync(cycleFile('approval.json'), 'utf8')) as Approval, ...change };
+      fs.writeFileSync(cycleFile('approval.json'), `${JSON.stringify({ ...body, digest: approvalDigest(body) })}\n`);
+    };
+
+    test('a plan other than the one the run is bound to', () => {
+      qa();
+      write('docs/plans/other.md', '# Other\n\n- [x] work\n');
+      commit('docs: another plan');
+      appendRunEvents(repo.root, repo.runId, 'cli', [{ type: 'plan.bound', producer: 'cli', operationId: 'bound', data: { planRef: PLAN_FILE } }]);
+
+      expect(seal({ plan: 'docs/plans/other.md' })).toEqual(rejected('plan-mismatch'));
+    });
+
+    test('a candidate that moves while the seal is being taken', () => {
+      qa();
+      const real = approvalRecord.writePhase;
+      const spy = jest.spyOn(approvalRecord, 'writePhase').mockImplementation((root, runId, phase) => {
+        real(root, runId, phase);
+        if (phase === 'sealing') write('src/late.ts', 'export const late = 1;\n');
+      });
+      try {
+        const outcome = seal();
+        expect(outcome).toEqual(rejected('candidate-changed'));
+        expect((outcome as { details: Array<{ paths?: string[] }> }).details[0].paths).toContain('src/late.ts');
+      } finally { spy.mockRestore(); }
+      expect(readPhaseName(repo.root, repo.runId)).toBe('active');
+      expect(fs.existsSync(cycleFile('approval.json'))).toBe(false);
+    });
+
+    test('a seal of another checkout is not resumed', () => {
+      qa();
+      expect(seal().status).toBe('sealed');
+      writePhase(repo.root, repo.runId, 'sealing');
+      altered({ rootDigest: `sha256:${'0'.repeat(64)}` });
+
+      expect(seal()).toEqual(rejected('seal-foreign-checkout'));
+      expect(readPhaseName(repo.root, repo.runId)).toBe('sealing');
+    });
+
+    test('a seal left in sealing does not deliver', () => {
+      qa();
+      expect(seal().status).toBe('sealed');
+      writePhase(repo.root, repo.runId, 'sealing');
+
+      expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: false, reasons: ['seal-incomplete'] });
+    });
+
+    test('more commits after the seal than delivery examines', () => {
+      qa();
+      expect(seal().status).toBe('sealed');
+      for (let index = 0; index < 201; index++) repo.git('commit', '-q', '--allow-empty', '-m', `chore: ${index}`);
+
+      expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: false, reasons: ['too-many-commits'] });
+    }, 120_000);
   });
 
   test('slice reviews of the build phase are not the QA verdicts a seal needs', () => {
