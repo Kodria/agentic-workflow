@@ -40,7 +40,8 @@ interface Settled { view: VerdictView; record: DispatchRecord | null; effects: E
 
 /** Lo que este retorno añade al registro de la ejecución, decidido bajo el lock y escrito fuera. */
 interface Effects {
-    end: { outcome: VerdictResult | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null } | null;
+    /** `observedModel: null` cuando quien volvió no hizo esta revisión. */
+    end: { outcome: VerdictResult | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null; observedModel?: null } | null;
     /** Ordinal del nivel de rol cuando hay consumo que anotar. */
     usage: number | null;
     context: boolean;
@@ -153,7 +154,7 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 const refused = refusal(dispatchId, 'identity-reused');
                 if (record.kind !== 'review' || record.reuseRefused) return untouched(refused);
                 record.reuseRefused = true;
-                return persist({ view: refused, record, effects: { ...NOTHING, end: endOf(record, 'unknown') } });
+                return persist({ view: refused, record, effects: { ...NOTHING, end: { ...endOf(record, 'unknown'), observedModel: null } } });
             }
             record.hostVersion = observation.hostVersion ?? record.hostVersion;
             const before = { state: record.state, reason: record.reason, fingerprint: record.fingerprint };
@@ -197,6 +198,6 @@ function writeFacts(cwd: string, { record: dispatch, effects }: Settled, observa
     const observedModel = observation.observedModel ?? null;
     if (effects.context) contextDelivered(cwd, dispatch, sessionId, observation.context!, observedModel, captureMs);
     if (effects.request !== null) contextRequested(cwd, dispatch, sessionId, observation.returned?.missingSources ?? [], effects.request, captureMs);
-    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { ...effects.end, observedModel, hostVersion: dispatch.hostVersion, captureMs });
+    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { observedModel, ...effects.end, hostVersion: dispatch.hostVersion, captureMs });
     if (effects.usage !== null) roleUsage(cwd, dispatch, sessionId, observation.usage!, { ordinal: effects.usage, observedModel, captureMs });
 }

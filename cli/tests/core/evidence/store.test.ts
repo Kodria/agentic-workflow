@@ -11,6 +11,7 @@ import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/cor
 import { childIdentity } from '../../../src/core/evidence/dispatch-record';
 import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
+import { readRun } from '../../../src/core/audit/read';
 import { readPhaseName, writePhase } from '../../../src/core/evidence/approval-record';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { finishPhase } from '../../../src/core/evidence/post-qa';
@@ -687,6 +688,17 @@ describe('native seal', () => {
     expect(seal().status).toBe('sealed');
     repo.git('add', '-A');
     expect(repo.git('ls-files', '--', '.awm/evidence')).toBe('');
+  });
+
+  test('a child refused for reuse leaves no model on the review it did not do', () => {
+    const shared = childIdentity('codex', 'one-child');
+    const first = review('fidelity', { identity: shared, observedModel: 'claude-opus-4-1' });
+    const second = review('quality-lens', { identity: shared, observedModel: 'claude-sonnet-5-6' });
+
+    const ended = (dispatch: string) => readRun(repo.root, repo.runId).events
+      .filter((event) => event.type === 'review.end' && event.ids.dispatch === dispatch).map((event) => event.data);
+    expect(ended(first)).toEqual([expect.objectContaining({ observedModel: 'claude-opus-4-1' })]);
+    expect(ended(second)).toEqual([expect.objectContaining({ outcome: 'unknown', observedModel: null })]);
   });
 
   test('slice reviews of the build phase are not the QA verdicts a seal needs', () => {
