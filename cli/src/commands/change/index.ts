@@ -6,9 +6,9 @@ import { fail, failed, inCwd as inCwdShared, line } from '../../core/changes/com
 import { readJournal } from '../../core/journal/store';
 import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
-import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
+import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot, runGit } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
-import { branchClosure } from '../../core/evidence/finish';
+import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
 import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
 import { hasOptOut } from '../../core/changes/trailers';
@@ -251,6 +251,8 @@ interface ValidateRun {
     ancestors: Map<string, boolean>;
     /** The files changed since a verification commit, records apart: count and first MAX_LATE_PATHS (null: git failed). */
     late: Map<string, { count: number; first: string[] } | null>;
+    /** The protocol cycle that governs this branch; null when there is none (then the historic rules apply). */
+    closure: Closure | null;
 }
 
 const deriveOnce = (run: ValidateRun): Derived => (run.derived ??= deriveFields(run.root, run.mergeBaseSha, run.head));
@@ -331,6 +333,18 @@ function checkCommitted(root: string, rel: string, out: Diagnostic[]): void {
     out.push({ code: 'record-uncommitted', message: clean === false ? `${esc(rel)} has uncommitted changes; commit it and validate again` : `could not tell whether ${esc(rel)} has uncommitted changes` });
 }
 
+/**
+ * A record this branch adds under a sealed cycle is checked against the version QA approved: the closed cycle's delivery
+ * takes the place of the late-file rule. Returns false when the historic rules apply.
+ */
+function checkCycle(run: ValidateRun, rel: string, record: ChangeRecord, out: Diagnostic[]): boolean {
+    const { closure } = run;
+    if (closure === null || runGit(run.root, ['cat-file', '-e', `${run.mergeBaseSha}:${rel}`]) !== null) return false;
+    if (closure.ok) out.push(...closedRecordProblems(run.root, rel, record, closure, run.mergeBaseSha, run.head));
+    else out.push({ code: closure.code, message: `${closure.message}; ${closure.remedy}` });
+    return true;
+}
+
 /** The records are read from the working tree, through the symlink-safe, size-bounded readers. Never throws. */
 function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): RecordReport {
     const name = path.posix.basename(rel);
@@ -354,7 +368,7 @@ function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): 
     const record = shape.record;
     if (record) {
         checkDerived(run, record, diagnostics);
-        checkVerifiedCommit(run, record.verification.commit, diagnostics);
+        if (!checkCycle(run, rel, record, diagnostics)) checkVerifiedCommit(run, record.verification.commit, diagnostics);
         if (run.strict) checkReceipt(run, record, diagnostics);
     }
     return finish(rel, diagnostics, dropped);
@@ -398,6 +412,9 @@ function branchVerdict(run: ValidateRun): { state: RunState; records: RecordRepo
     const names = added.filter(isRecordPath);
     if (names.length === 0) {
         if (hasOptOut(run.root, [`${run.mergeBaseSha}..${run.head}`])) return { state: 'exempt', records: [] };
+        // A limited cycle has no certified record to add: saying so is not the same as a forgotten one.
+        const { closure } = run;
+        if (closure !== null && !closure.ok && closure.code === 'not-certified') return verdict([finish(RECORD_DIR, [{ code: closure.code, message: `${closure.message}; ${closure.remedy}` }])]);
         return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: 'this branch adds no Change Record and no commit carries Change-Record: none' }])]);
     }
     const records = names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true));
@@ -424,7 +441,10 @@ function changeValidate(cwd: string, target: unknown, rawOpts: unknown): Command
     const range = resolveRange(root, opts.base);
     if (!range.ok) return bail(range.failure.code, range.failure.message, range.failure.remedy);
 
-    const run: ValidateRun = { root, head: range.head, mergeBaseSha: range.mergeBase, strict: opts.strict === true, dir: inspectRecordDir(root), ancestors: new Map(), late: new Map() };
+    const run: ValidateRun = {
+        root, head: range.head, mergeBaseSha: range.mergeBase, strict: opts.strict === true, dir: inspectRecordDir(root), ancestors: new Map(), late: new Map(),
+        closure: branchClosure(root, range.mergeBase, range.head),
+    };
     const outcome = rel !== null ? verdict([validateOne(run, rel, false)]) : branchVerdict(run);
     if (outcome === null) return bail('git-failed', `git could not list the records added since ${range.mergeBase.slice(0, 12)}`);
     const moved = headMovedFailure(root, range.head);

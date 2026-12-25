@@ -9,20 +9,20 @@ import { isDeepStrictEqual } from 'util';
 import { appendRunEvents, closeRun } from '../audit/binding';
 import { checkoutAt, runDir } from '../audit/custody';
 import { operationOf } from '../audit/events';
-import { readOwner } from '../audit/owner';
+import { readOwner, samePlace } from '../audit/owner';
 import { boundRunsAt } from '../audit/read';
 import { AUDIT_DIR, AuditError, isRunId } from '../audit/schema';
-import { currentBranch, isAncestor, runGit } from '../changes/git';
+import { changedFiles, currentBranch, isAncestor, runGit } from '../changes/git';
 import { loadFrontmatter, RECORD_FILE_RE, splitRecord } from '../changes/parse';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { readRecord, replaceRecord, unchangedSince } from '../changes/record-io';
 import { isObj } from '../changes/text-safety';
-import { BODY_HEADINGS, MAX_RECORD_BYTES, RECORD_DIR } from '../changes/types';
+import { BODY_HEADINGS, MAX_RECORD_BYTES, RECORD_DIR, type ChangeRecord, type Diagnostic } from '../changes/types';
 import { validateRecordShape } from '../changes/validate-shape';
 import { detectBranch } from '../ledger/store';
 import { probeAudit } from '../ledger/retro';
 import { sealLocked } from './approval';
-import { cycleDir, readApproval, readPhaseName, rootDigest, type Approval, type SealLevel } from './approval-record';
+import { readApproval, readPhaseName, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
 import { pinnedPair } from './protocol';
@@ -115,7 +115,7 @@ function ownsBroken(root: string, runId: string, mergeBase: string, head: string
     try {
         const checkout = checkoutAt(root);
         const owner = readOwner(runDir(checkout, runId), runId);
-        return owner !== null && owner !== undefined && owner.root.path === checkout.root.path
+        return owner !== null && owner !== undefined && samePlace(owner.root, checkout.root)
             && (owner.branch === null || owner.branch === currentBranch(root)) && openedInRange(root, owner.base, mergeBase, head);
     } catch {
         return false;
@@ -127,13 +127,14 @@ function ownsBroken(root: string, runId: string, mergeBase: string, head: string
  * reciente cuyo commit está en el rango; si no, una con el sello perdido; si no, una abierta bajo el
  * protocolo y aún sin sellar. Sin estado local no hay ninguna (límite local de §6.4).
  */
-export function branchCycle(root: string, mergeBase: string, head: string): BranchCycle {
+export function branchCycle(checkout: string, mergeBase: string, head: string): BranchCycle {
+    // La ruta con la que se selló: Git puede escribir la misma carpeta de otra forma.
+    const root = checkoutAt(checkout).root.path;
     const cycles = path.join(root, '.awm', 'evidence', 'cycles');
     const names = fs.existsSync(cycles) ? fs.readdirSync(cycles).filter(isRunId).sort() : [];
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
     let lost: string | null = null;
     for (const runId of names) {
-        if (cycleDir(root, runId, false) === null) continue;
         try {
             const phase = readPhaseName(root, runId);
             const approval = readApproval(root, runId);
@@ -185,6 +186,46 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
         return refused('cycle-not-deliverable', `${found} [run ${runId}]`, delivery.details.map((d) => d.next).filter(Boolean).join('; '));
     }
     return { ok: true, runId, verified: cycle.approval.commit, notices: cycleWarnings(root, runId).length === 0 ? [] : [auditNotice(runId)] };
+}
+
+/** Las rutas de `from..to` fuera del directorio de registros, o `null` si Git no puede decirlo. */
+function outsideRecords(root: string, from: string, to: string): string[] | null {
+    return changedFiles(root, from, to)?.filter((file) => !file.startsWith(`${RECORD_DIR}/`)) ?? null;
+}
+
+/**
+ * Lo que un registro de un ciclo cerrado debe cumplir además de su forma (diseño §6.4): verifica el
+ * commit sellado, entra solo en un commit, nada cambia después y lleva el aviso una vez. La entrega
+ * sellada ya la juzgó `branchClosure`.
+ */
+export function closedRecordProblems(
+    root: string, rel: string, record: ChangeRecord, closure: Closure & { ok: true }, mergeBase: string, head: string,
+): Diagnostic[] {
+    const out: Diagnostic[] = [];
+    const listed = (files: string[]): string => files.slice(0, 20).join(', ');
+    if (record.verification.commit !== closure.verified) {
+        out.push({
+            code: 'verification-not-sealed-commit', field: 'verification.commit',
+            message: `${record.verification.commit.slice(0, 12)} is not the commit run ${closure.runId} sealed (${closure.verified.slice(0, 12)}); run \`awm change new <slug> --refresh\``,
+        });
+    }
+    const added = runGit(root, ['log', '-1', '--format=%H', `${mergeBase}..${head}`, '--', `:(literal)${rel}`])?.trim();
+    if (added === undefined) out.push({ code: 'git-failed', message: `git could not find the commit of ${rel}` });
+    else if (added !== '') {
+        const parent = runGit(root, ['rev-parse', '--verify', `${added}^`])?.trim();
+        const carried = parent === undefined ? null : outsideRecords(root, parent, added);
+        const later = outsideRecords(root, added, head);
+        if (carried === null || later === null) out.push({ code: 'git-failed', message: `git could not list the files around the commit of ${rel}` });
+        else {
+            if (carried.length > 0) out.push({ code: 'record-commit-not-exclusive', message: `the commit of the record also changes ${listed(carried)}; commit the record alone` });
+            if (later.length > 0) out.push({ code: 'changes-after-record', message: `${listed(later)} changed after the record; prepare it again with \`awm change new <slug> --refresh\`` });
+        }
+    }
+    const [notice] = closure.notices;
+    if (notice !== undefined && record.risks.filter((risk) => risk === notice).length !== 1) {
+        out.push({ code: 'audit-notice', field: 'risks', message: `risks must hold exactly once: ${notice}` });
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -1083,9 +1083,9 @@ Operator `awm sensors run` (unless `--no-cache`) may reuse a prior raw result wh
 
 #### Sensor receipt
 
-A clean, complete **full-gate** run on a committed tree leaves a receipt that [`awm change`](#awm-change-new-slug) later binds to a Change Record. The receipt is written to `.awm/sensors/runs/<full-commit-sha>.json` (mode `0600`, replaced atomically), next to a `.gitignore` containing `*` that the command creates with the directory, so `git add -A` can never commit receipts. New receipts use **schema `2`**: they keep `schema`, `commit`, `ranAt`, `cliVersion`, `overall`, `sensors` (name to status, sorted by name) and a `digest` that readers recompute, and add `measurements` (per cacheable sensor: `inputs`, `packageRootRel`, `inputDigest`, `sensorFingerprint`, `measuredPaths`) plus `alwaysMeasuredPaths` (validate always-measured set, including `.awm/sensors.baseline.json`). Schema `1` remains readable with legacy late-path rules. A receipt whose digest or shape does not match is treated as absent (`receipt-invalid`). Cached passes may appear on a full-gate receipt when every selected sensor is an executed or valid cached `pass` after baseline. A `fail` verdict is recorded too; only `overall: pass` satisfies `change validate --strict`.
+A clean, complete **full-gate** run on a committed tree leaves a receipt that [`awm change`](#awm-change-new-slug) later binds to a Change Record. The receipt is written to `.awm/sensors/runs/<full-commit-sha>.json` (mode `0600`, replaced atomically), next to a `.gitignore` containing `*` that the command creates with the directory, so `git add -A` can never commit receipts. New receipts use **schema `2`**: they keep `schema`, `commit`, `ranAt`, `cliVersion`, `overall`, `sensors` (name to status, sorted by name) and a `digest` that readers recompute, and add `measurements` (per cacheable sensor: `inputs`, `packageRootRel`, `inputDigest`, `sensorFingerprint`, `measuredPaths`) plus `alwaysMeasuredPaths` (validate always-measured set, including `.awm/sensors.baseline.json`). Schema `1` remains readable. A receipt whose digest or shape does not match is treated as absent (`receipt-invalid`). Cached passes may appear on a full-gate receipt when every selected sensor is an executed or valid cached `pass` after baseline. A `fail` verdict is recorded too; only `overall: pass` satisfies `change validate --strict`.
 
-**RF-4.6 / Change Record honesty:** if **any** sensor recorded on the verification receipt had no effective authored `inputs` at certification, `change validate` applies **schema-1 late-path** rules for that record (only `docs/changes/` carved out, plus runtime-state exclusions). Schema-2 unmeasured-path relaxation applies only when **every** sensor on the receipt had effective authored `inputs`. Stock pack defaults often leave `test` (and similar) without `inputs`, so a docs-only HEAD advance still needs a new full-gate `awm sensors run` unless the project overrides `inputs` on every sensor. “Seconds after docs-only” requires those project overrides.
+**RF-4.6 / Change Record honesty:** a receipt is valid only for the verified commit. Every later change outside `docs/changes/` is late, whatever inputs the sensors declare (for a record added under a [quality cycle](#quality-cycle-awm-cycle), the cycle's delivery check decides instead).
 
 ```json
 {
@@ -1220,6 +1220,19 @@ While frozen nothing is launched and the output is `overall: "skipped"` with tha
 
 ---
 
+## Quality cycle (`awm cycle`)
+
+`awm cycle open --flow <id>` negotiates the `quality-evidence/v1` protocol with the configured registries. A registry declares it with `"protocols": ["quality-evidence/v1"]` in its `awm-registry.json`; the run then pins the CLI version and that registry's commit (`protocol` in the output, `null` when none declares it). While the installed pair differs from the pinned one the run is suspended (`incompatible-pair`, `protocol-pair-mismatch`, `ADMISSION_PROTOCOL_PAIR_MISMATCH`): nothing is dispatched and no sensor runs; restoring the pair resumes the same run id. A run that negotiated nothing cannot be sealed (`protocol-not-negotiated`).
+
+After the seal, in this order:
+
+1. `awm cycle apply --run <id> --phase docs|retro --file <patch.json>` for the guides the approved policy grants, then `awm cycle finish --run <id> --phase docs` and `--phase retro`. Commit those changes.
+2. `awm cycle finish --run <id> --phase close [--delivery merged|pull-request|kept|discarded|unknown]` checks the delivery, records `run.close` and closes the run. A closed run takes no further phase writes and is not reopened.
+3. Commit the complete record by its exact path: `git add -f -- docs/awm/audit/<id>.jsonl` and `git commit`. A missing or empty record is only warned about; one that lost lines (`audit-incomplete`) or is not committed (`audit-uncommitted`) blocks delivery.
+4. For a certified run: `awm change new <slug>`, then `awm cycle apply --run <id> --phase record --file <patch.json>` for the narrative (`title`, `summary_short`, `manual_validation`, `risks`, `rollback` and the four body sections; nothing else), commit the record alone, and `awm change validate --strict` with the same `--base`.
+
+A patch file is `{"path", "priorDigest", "content"}`, where `priorDigest` is `sha256:<hex>` of the current file (`null` when it does not exist). A run sealed with the limitation `not_certified` closes the same way and gets no Change Record; do not add `Change-Record: none` to hide that.
+
 ## Change Records (what each change did, verified)
 
 A **Change Record** is one file per change, `docs/changes/YYYY-MM-DD-<slug>.md`, that pairs fields the CLI derives from git and from a [sensor receipt](#sensor-receipt) with narrative the author writes. `awm change new` creates it, `awm change validate` checks it, and `awm changes list` answers what merged, what was released and what has no record. The concept and its opt-out are explained in [How AWM works](framework.md#change-records). All three commands run inside a git repository, never write outside `docs/changes/`, and report every failure as `code: message` on **stderr** with exit `2` (`validate` prints its verdict report on stdout instead, see below).
@@ -1251,6 +1264,8 @@ awm change new <slug> [--base <ref>] [--plan <path>] [--issue <url>] [--model <m
 - `provenance`: `agent`, `started_at` and `finished_at` from the branch journal when present; `model` and `session` only from the flags.
 
 The command requires a committed tree (changes under `docs/changes/` and the local `.awm` state excepted) and a valid receipt for HEAD, so the order is: commit, `awm sensors run`, `awm change new`.
+
+On a branch with a [quality cycle](#quality-cycle-awm-cycle) the receipt is the one of the **sealed** commit, which is what `verification` records; the fields are derived on HEAD, after the run record is committed, and nothing is run again. When the run record was missing, empty or unavailable, `risks` carries one notice naming it.
 
 ```text
 $ awm change new add-b --issue https://github.com/o/r/issues/1 --model sonnet-5
@@ -1308,6 +1323,8 @@ Failures (all exit `2`, with a `remedy:` line when there is one):
 | `no-commits`, `no-conventional-commits` | No commit outside `docs/changes/`, or none with a `type(scope): subject` subject; a type is never invented. |
 | `tree-dirty` | Uncommitted changes outside `docs/changes/`; commit your work, then run full-gate `awm sensors run` (cache may reuse unchanged sensors). |
 | `receipt-missing`, `receipt-invalid` | No valid receipt for HEAD; commit your work, then run full-gate `awm sensors run` (cache may reuse unchanged sensors). |
+| `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost` | The branch has a quality cycle that is not sealed, not closed, no longer deliverable as sealed (reasons and paths listed) or whose seal is lost; the remedy names the next command. A receipt for HEAD is never used instead. |
+| `not-certified` | The cycle was sealed with the limitation `not_certified`: there is no certified record. |
 | `record-exists` | A record for that slug exists under any date; use `--refresh`. |
 | `record-missing`, `record-ambiguous`, `record-invalid`, `record-changed` | `--refresh` found no record, several, an unparseable one, or the file changed while it was being refreshed (run again). |
 | `record-too-large` | The record would exceed 65 536 bytes; the remedy names the cause, a change touching too many directories (split it) or a sensor list too large (reduce it). |
@@ -1364,7 +1381,9 @@ What is checked, in this order (the checks that read record fields run only once
 | `pending-content` | A `<!-- awm:pending -->` marker is left. |
 | `derived-mismatch` | `type`, `scope`, `semver`, `breaking` or `modules` differ from what git derives now; one diagnostic per field, showing both values. |
 | `verification-commit-foreign` | `verification.commit` is neither HEAD nor an ancestor of it. |
-| `code-changed-after-verification` | Paths that still count as code after `verification.commit` (up to 20 listed). With schema-1 receipts, or schema-2 receipts where any sensor lacked authored `inputs`, that means anything outside `docs/changes/` (plus runtime-state exclusions). With a complete schema-2 receipt (every sensor had authored `inputs`), only unmeasured paths count — see [RF-4.6](#sensor-receipt). Remedy: full-gate `awm sensors run`, then `awm change new <slug> --refresh`. |
+| `code-changed-after-verification` | Anything outside `docs/changes/` changed after `verification.commit` (up to 20 paths listed). Remedy: full-gate `awm sensors run`, then `awm change new <slug> --refresh`. Does not apply to a record added under a quality cycle on the machine that holds it (next rows). |
+| `verification-not-sealed-commit`, `cycle-not-closed`, `cycle-not-deliverable`, `not-certified`, `seal-lost`, `cycle-not-sealed` | A record added under a quality cycle must verify the sealed commit of a closed, certified and still deliverable run. |
+| `record-commit-not-exclusive`, `changes-after-record`, `audit-notice` | Under a quality cycle: the record is committed alone, nothing outside `docs/changes/` changes afterwards, and the notice about the run record appears exactly once. |
 | `receipt-missing`, `receipt-invalid`, `verification-mismatch`, `verification-not-passing` | `--strict` only: no valid receipt for `verification.commit`, the receipt differs from the record's `verification`, or its verdict is not `pass`. |
 | `too-many-records`, `diagnostics-truncated` | Output bounds: 50 records per run, 20 diagnostics per record. |
 

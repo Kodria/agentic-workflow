@@ -46,7 +46,7 @@ export function applyPatch(cwd: string, runId: string, phase: WritePhase, raw: u
 
 /** Cerrada la ejecución, su entrega ya no admite más escrituras de fase. */
 export function closedRejection(runId: string, paths: string[] = []): PostQaOutcome & { status: 'rejected' } {
-    return { status: 'rejected', reasons: ['cycle-closed'], details: detailsFor(['cycle-closed'], new Map([['cycle-closed', new Set(paths)]]), runId) };
+    return { status: 'rejected', reasons: ['cycle-closed'], details: detailsFor(['cycle-closed'], new Map([['cycle-closed', new Set(paths)]]), runId, true) };
 }
 
 /**

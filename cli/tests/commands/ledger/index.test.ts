@@ -217,10 +217,10 @@ describe('awm cycle finish --phase retro over the ledger', () => {
     });
 
     test('a phase that finish does not know is refused by name', () => {
-        const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'close'], repo.root);
+        const refused = runCli(['cycle', 'finish', '--run', repo.runId, '--phase', 'ship'], repo.root);
 
         expect(refused.status).toBe(1);
-        expect(refused.stderr).toContain('--phase must be docs or retro');
+        expect(refused.stderr).toContain('--phase must be docs, retro or close');
         expect(markers()).toBe(0);
     });
 });

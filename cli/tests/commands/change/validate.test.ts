@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { Command } from 'commander';
 import { bad, cloneRepo, makeRepo, nonRepoDir, posixOnly, spyOnGit, type TestRepo } from '../../core/changes/helpers';
@@ -9,6 +10,9 @@ import * as gitModule from '../../../src/core/changes/git';
 import { buildReceipt, writeReceipt } from '../../../src/core/changes/receipt';
 import { MAX_RECORD_BYTES, PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
+import { applyCli, closeCycle, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { auditFile, auditLines } from '../../helpers/audit-fixture';
+import { bytesDigest } from '../../../src/core/evidence/write-policy';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -1161,5 +1165,134 @@ describe('registerChangeCommand: validate', () => {
         expect(err).not.toHaveBeenCalled();
         const printed = JSON.parse(String(out.mock.calls[0][0])) as Report;
         expect(printed.records[0]).toMatchObject({ path: 'docs/changes', diagnostics: [{ code: 'not-a-git-repo' }] });
+    });
+});
+
+// S11 (design 6.4, PRO-01, I1): the record of a closed cycle is validated against the version QA approved.
+describe('awm change validate after the QA seal', () => {
+    let cycle: SealedRepo;
+    const clones: string[] = [];
+    afterEach(() => {
+        cycle?.cleanup();
+        for (const dir of clones.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const rel = 'docs/changes/2026-10-17-feature.md';
+    const target = () => path.join(cycle.root, ...rel.split('/'));
+    const text = () => fs.readFileSync(target(), 'utf8');
+    const audit = () => `docs/awm/audit/${cycle.runId}.jsonl`;
+    const commit = (message: string, ...paths: string[]) => { cycle.git('add', '--', ...paths); cycle.git('commit', '-q', '-m', message); };
+
+    /** Q, the closure, H, the record with its narrative and its exclusive commit. */
+    function delivered(options: Parameters<typeof makeSealedRepo>[0] = {}, before: () => void = () => undefined): { qa: string; administrative: string } {
+        cycle = makeSealedRepo({ certified: true, negotiated: true, branch: 'feat/x', ...options });
+        before();
+        const { qa, audit: administrative } = closeCycle(cycle);
+        expect(runChangeNew(cycle.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0 });
+        const narrative = text().split(PENDING_MARKER).join('filled');
+        const applied = applyCli(cycle, 'record', { path: rel, priorDigest: bytesDigest(fs.readFileSync(target())), content: narrative });
+        if (applied.status !== 0) throw new Error(JSON.stringify(applied.body));
+        commit('docs(changes): feature', rel);
+        return { qa, administrative };
+    }
+
+    function validate(root = cycle.root, opts: ValidateOpts = {}): { code: number; report: Report } {
+        const result = runChangeValidate(root, undefined, { base: 'main', strict: true, json: true, ...opts });
+        return { code: result.code, report: JSON.parse(result.stdout) as Report };
+    }
+    const codes = (report: Report): string[] => report.records.flatMap((record) => record.diagnostics.map((d) => d.code));
+    const messages = (report: Report): string => report.records.flatMap((record) => record.diagnostics.map((d) => d.message)).join('\n');
+
+    test('is valid at the origin with a strict receipt, without running anything', () => {
+        const { qa } = delivered();
+        const launched = cycle.spawned();
+
+        const source = validate();
+
+        expect(source).toMatchObject({ code: 0, report: { state: 'valid' } });
+        expect(text()).toContain(`commit: ${qa}`);
+        expect(cycle.spawned()).toBe(launched);
+    });
+
+    test('a clone keeps the record readable and is not certified for lack of the local receipt', () => {
+        delivered();
+        const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-clone-'));
+        clones.push(parent);
+        const clone = path.join(parent, 'copy');
+        cycle.git('clone', '-q', cycle.root, clone);
+        cycle.git('-C', clone, 'branch', '-q', 'main', 'origin/main');
+        const launched = cycle.spawned();
+
+        const cloned = validate(clone);
+
+        expect(cloned.code).toBe(2);
+        expect(cloned.report.records.flatMap((record) => record.diagnostics)).toContainEqual(expect.objectContaining({ code: 'receipt-missing' }));
+        expect(auditLines(clone, cycle.runId).at(-1)).toMatchObject({ type: 'run.close' });
+        expect(cycle.spawned()).toBe(launched);
+    });
+
+    test.each([
+        ['a foreign file committed after the administrative commit', () => { cycle.put('src/other.ts', 'export const other = 1;\n'); commit('feat: other', 'src/other.ts'); }, 'src/other.ts'],
+        ['an edited, uncommitted source', () => cycle.put('src/app.ts', 'export const app = 2;\n'), 'src/app.ts'],
+        ['a line added to the run record', () => fs.appendFileSync(auditFile(cycle.root, cycle.runId), '{}\n'), 'audit'],
+        ['the run record taken back to an older commit', () => { cycle.git('checkout', '-q', 'HEAD~3', '--', audit()); commit('chore: older record', audit()); }, 'audit'],
+    ])('blocks %s', (_name, spoil, named) => {
+        delivered();
+        spoil();
+
+        const source = validate();
+
+        expect(source.code).toBe(2);
+        expect(codes(source.report)).toContain('cycle-not-deliverable');
+        expect(messages(source.report)).toContain(named);
+    });
+
+    test('rejects a record commit that carries anything else', () => {
+        delivered();
+        cycle.git('reset', '-q', '--soft', 'HEAD~1');
+        fs.appendFileSync(path.join(cycle.root, 'docs', 'guide.md'), 'more\n');
+        cycle.git('add', '--', 'docs/guide.md');
+        cycle.git('commit', '-q', '-m', 'docs(changes): feature');
+
+        expect(codes(validate().report)).toContain('record-commit-not-exclusive');
+    });
+
+    test('rejects an allowed change committed after the record: the derivation is prepared again', () => {
+        delivered();
+        fs.appendFileSync(path.join(cycle.root, 'docs', 'guide.md'), 'more\n');
+        commit('docs: guide', 'docs/guide.md');
+
+        const source = validate();
+
+        expect(codes(source.report)).toContain('changes-after-record');
+        expect(messages(source.report)).toContain('docs/guide.md');
+    });
+
+    test('rejects a record that verifies any commit but the sealed one', () => {
+        const { qa, administrative } = delivered();
+        fs.writeFileSync(target(), text().replace(`commit: ${qa}`, `commit: ${administrative}`));
+        commit('docs(changes): retarget', rel);
+
+        expect(codes(validate().report)).toContain('verification-not-sealed-commit');
+    });
+
+    test('requires the audit notice exactly once when the run record was missing', () => {
+        delivered({ untrackedRecord: true }, () => fs.rmSync(auditFile(cycle.root, cycle.runId)));
+        expect(validate()).toMatchObject({ code: 0 });
+
+        fs.writeFileSync(target(), text().split('\n').filter((line) => !line.includes('AWM: the execution record')).join('\n'));
+        commit('docs(changes): drop', rel);
+
+        expect(codes(validate().report)).toContain('audit-notice');
+    });
+
+    test('a limited cycle is reported as not_certified, with or without a record of its own', () => {
+        cycle = makeSealedRepo({ negotiated: true, branch: 'feat/x' });
+        closeCycle(cycle);
+
+        const absent = validate();
+
+        expect(absent.code).toBe(2);
+        expect(codes(absent.report)).toEqual(['not-certified']);
+        expect(messages(absent.report)).toContain(cycle.runId);
     });
 });

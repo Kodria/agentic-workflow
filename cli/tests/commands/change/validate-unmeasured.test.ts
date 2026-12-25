@@ -6,6 +6,12 @@ import { computeReceiptDigest, writeReceipt, type SensorReceiptMeasurement, type
 import { PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import * as gitModule from '../../../src/core/changes/git';
+import * as bindingModule from '../../../src/core/audit/binding';
+import { finishClose } from '../../../src/core/evidence/finish';
+import { sealCycle } from '../../../src/core/evidence/approval';
+import { bytesDigest } from '../../../src/core/evidence/write-policy';
+import { accreditReviews, applyCli, cycleCli, makeNativeRepo, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { auditLines } from '../../helpers/audit-fixture';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -212,5 +218,103 @@ describe('RF-4.7 change new remedy honesty', () => {
         expect(r.stderr).toMatch(/^receipt-missing: /);
         expect(r.stderr).toMatch(/full-gate awm sensors run/);
         expect(r.stderr.toLowerCase()).not.toMatch(/cache|reuse/);
+    });
+});
+
+// S11 (VAL-06, PRO-01): every route closes on the sealed version, with what it can honestly claim.
+describe('cycle finish --phase close on every route', () => {
+    let cycle: SealedRepo;
+    afterEach(() => { jest.restoreAllMocks(); cycle.cleanup(); });
+    const make = (options: Parameters<typeof makeSealedRepo>[0] = {}): SealedRepo => (cycle = makeSealedRepo({ negotiated: true, branch: 'feat/x', ...options }));
+    const close = (...args: string[]) => cycleCli(cycle, 'finish', '--phase', 'close', ...args);
+    const closes = () => auditLines(cycle.root, cycle.runId).filter((event) => event.type === 'run.close');
+    const guide = () => fs.readFileSync(path.join(cycle.root, 'docs', 'guide.md'), 'utf8');
+
+    test.each(['opt-out', 'native-gate'])('a %s project closes as not_certified', (mode) => {
+        make({ files: { '.awm/sensors.json': JSON.stringify({ schemaVersion: 3, mode, reason: 'declared' }) } });
+
+        const closure = close();
+
+        expect(closure.body).toMatchObject({ status: 'applied', phase: 'closed', level: 'limited', overall: 'not_certified' });
+        expect(closure.body.next).toContain('not_certified');
+        expect(fs.existsSync(path.join(cycle.root, 'docs', 'changes'))).toBe(false);
+        expect(cycle.spawned()).toBe(0);
+    });
+
+    test.each([['pull-request'], ['merged'], ['kept']])('records the chosen delivery: %s', (delivery) => {
+        make();
+
+        expect(close('--delivery', delivery).status).toBe(0);
+
+        expect(closes()).toEqual([expect.objectContaining({ data: { decision: delivery } })]);
+    });
+
+    test('refuses a delivery it does not know, and repeating the closure adds nothing', () => {
+        make();
+        const unknown = close('--delivery', 'shipped');
+        expect(unknown.status).toBe(1);
+        expect(unknown.stderr).toContain('pull-request');
+
+        expect(close().body).toMatchObject({ status: 'applied' });
+        expect(close('--delivery', 'merged').body).toMatchObject({ status: 'applied', phase: 'closed', warnings: [] });
+        expect(closes()).toEqual([expect.objectContaining({ data: { decision: 'unknown' } })]);
+    });
+
+    test('closes with a warning when the last event cannot be written, and keeps what the record had', () => {
+        make();
+        const before = auditLines(cycle.root, cycle.runId);
+        jest.spyOn(bindingModule, 'appendRunEvents').mockImplementation(() => { throw new Error('disk full'); });
+
+        const closure = finishClose(cycle.root, cycle.runId);
+
+        expect(closure).toMatchObject({ status: 'applied', warnings: ['audit-unavailable'] });
+        expect(auditLines(cycle.root, cycle.runId)).toEqual(before);
+    });
+
+    test.each([
+        ['a technical change', 'technical-change', () => cycle.put('src/app.ts', 'export const app = 3;\n')],
+        ['a rewritten history', 'history-rewritten', () => { cycle.git('commit', '-q', '--amend', '--allow-empty', '-m', 'feat: rewritten'); }],
+        ['a changed registry', 'protocol-pair-mismatch', () => { cycle.registry!.publish({ protocols: ['quality-evidence/v1'], minCliVersion: '1.0.0' }); }],
+    ])('does not close over %s', (_name, reason, spoil) => {
+        make();
+        spoil();
+
+        const refused = close();
+
+        expect(refused.status).toBe(1);
+        expect(refused.body).toMatchObject({ status: 'rejected', reasons: expect.arrayContaining([reason]) });
+        expect(closes()).toEqual([]);
+    });
+
+    test('after the closure nothing else is written, and the next step is a new run', () => {
+        make();
+        const before = guide();
+        expect(close().status).toBe(0);
+
+        const patch = applyCli(cycle, 'docs', { path: 'docs/guide.md', priorDigest: bytesDigest(Buffer.from(before)), content: `${before}more\n` });
+        const docs = cycleCli(cycle, 'finish', '--phase', 'docs');
+        const retro = cycleCli(cycle, 'finish', '--phase', 'retro');
+
+        for (const refused of [patch, docs, retro]) {
+            expect(refused.status).toBe(1);
+            expect(refused.body).toMatchObject({ status: 'rejected', reasons: ['cycle-closed'] });
+            expect(refused.body.details[0].next).toContain('awm cycle open');
+        }
+        expect(guide()).toBe(before);
+        expect(cycleCli(cycle, 'reopen').status).toBe(1);
+    });
+
+    test('a run without a plan finishes its documentation and closes without a mark', () => {
+        cycle = makeNativeRepo({ negotiated: true, branch: 'feat/x' }) as unknown as SealedRepo;
+        fs.mkdirSync(path.join(cycle.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(cycle.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
+        cycle.git('add', '-f', '.awm/sensors.json');
+        cycle.git('commit', '-q', '-m', 'chore: declare');
+        accreditReviews(cycle.root, cycle.runId);
+        expect(sealCycle(cycle.root, cycle.runId)).toMatchObject({ status: 'sealed' });
+
+        expect(cycleCli(cycle, 'finish', '--phase', 'docs').body).toEqual({ status: 'applied', path: null });
+        expect(close().body).toMatchObject({ status: 'applied' });
+        expect(auditLines(cycle.root, cycle.runId)).toContainEqual(expect.objectContaining({ type: 'phase.end', phase: 'docs' }));
     });
 });
