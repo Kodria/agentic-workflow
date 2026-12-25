@@ -1,6 +1,21 @@
 # Harness Retros
 
 
+## 2026-12-25 — Protocolo de calidad y evidencia (#258, S1–S11)
+
+- **Estado:** retro preparado sin aprobación del propietario. No se aplicó ninguna regla a `AGENTS.md` ni `CONSTITUTION.md`, no se archivó el ledger y no se escribieron los marcadores `awm-qa-complete`, `awm-docs-complete` ni `awm-retro-complete`: quedan hallazgos diferidos que solo el propietario puede aceptar.
+- **Hallazgos (ledger al preparar el retro):** 16 blocker, 92 important, 101 minor, 23 info y 59 aciertos. Incluye los ya corregidos.
+- **Recurrente:** el grupo mayor es de estado del ciclo, sello, entrega y Change Record (ramas movidas, estados a medias, copias preparadas, registros vaciados). El diseño no enumeraba esos casos y aparecieron en revisión, varias veces introducidos por el arreglo anterior.
+- **Recomendaciones (requieren autorización):**
+  1. Antes de planificar una máquina de estados con autoridad de aprobación, exigir en el diseño una tabla de estado × fallo × resultado esperado (rama movida, copia sucia, clon nuevo, registro borrado, proceso interrumpido).
+  2. Toda función o campo nuevo exportado necesita un consumidor de producción o una nota explícita de que aún no lo tiene. Ocurrió con la reutilización de pruebas, la contabilidad de uso y las excepciones de flujo.
+  3. Cada rechazo nuevo necesita una prueba que falle al quitar el control; el QA encontró controles del sello y la entrega que se podían borrar con la suite en verde.
+  4. Todo mensaje de rechazo o recuperación nombra la ruta que falla y el siguiente paso, y nunca recomienda borrar estado de sellos.
+  5. Suite completa una vez sobre el candidato a sellar, no por ronda de corrección (ya especificado como EJE-07 para el registry).
+  6. Los localizadores de fuentes del plan deben apuntar a algo que la propia implementación no vaya a borrar.
+- **Descartes:** ninguno.
+- **Captura:** journal `not-required` (despacho proveedor-nativo).
+
 ## 2026-11-27 — Codex prerelease version parse (#254)
 
 - **Hallazgos:** SDD + Track A/B. Feature is a one-line regex widen; QA clean. Non-blocking: empty `-`/`+` suffix kills and build-alone accept added post quality review.
