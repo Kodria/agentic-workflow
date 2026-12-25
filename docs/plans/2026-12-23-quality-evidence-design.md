@@ -289,6 +289,8 @@ La identidad de una ejecución nueva se conserva tanto en la reserva común como
 
 **Precisión del 25-12-2026 (S10, pendiente de auditoría).** La vuelta explícita retira del plan las marcas de QA, docs y retro que no venían de la base (lo que venía se juzga desde el HEAD al abrir la ejecución, no desde la base de QA), solo en líneas fuera de bloques de código y sin tocar los finales de línea. El enrutado de fases lee las marcas: una de docs o retro que sobreviva salta esa fase tras el retrabajo o da por terminada una retro pendiente o rechazada.
 
+**Precisión del 25-12-2026 (continuación en otra rama, pendiente de auditoría).** Un sello de otra rama sigue congelando la actual mientras HEAD contenga el commit sellado, ese commit no esté entregado a la base (en el tronco, estar en la base no es haberlo entregado) y desde el sello no haya cambiado nada técnico, confirmado o sin confirmar. Cortar una rama para documentación, retro o cierre no es trabajo nuevo. Lo son un cambio técnico, un merge posterior al sello o una ejecución abierta en esa rama. Sin el manifiesto del sello no hay con qué probarlo y el sello no continúa. No retiene ramas ni decide certificación ni entrega.
+
 **Certificación, retención y abandono (25-12-2026).** Rigen los puntos 1 a 7 de la enmienda A1. No se retienen ramas: sin una ejecución sellada que cubra el candidato no hay registro certificado. `bind` en la rama por defecto sigue admitido. `awm cycle abandon --run <id> --reason <text>` anota `run.abandon` en la auditoría con la huella del motivo (el texto queda solo en el registro local de §4), no borra estado, es idempotente, exige el árbol sin cambios sin confirmar en una ejecución vinculada, deja la custodia en `closed` y libera el hook.
 
 

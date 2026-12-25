@@ -36,6 +36,7 @@ export interface Delivery {
 const MAX_COMMITS = 200;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const RECORD = /^docs\/changes\/[^/]+\.md$/;
+const RAW = ['--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--abbrev=40'];
 
 /** `diff --raw -z`: `:modoViejo modoNuevo objetoViejo objetoNuevo estado\0ruta\0`. */
 function rawChanges(out: string, source: string): Change[] {
@@ -50,7 +51,6 @@ function rawChanges(out: string, source: string): Change[] {
 
 /** Todo lo ocurrido desde el commit sellado, o `null` si no puede saberse. */
 function changesSince(root: string, approval: Approval, manifest: WorktreeManifest, audit: string): { changes: Change[]; reasons: string[] } | null {
-    const flags = ['--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--abbrev=40'];
     const listed = runGit(root, plainGit(['rev-list', '--parents', `${approval.commit}..HEAD`]));
     if (listed === null) return null;
     const commits = listed.split('\n').filter(Boolean).map((line) => line.split(' '));
@@ -59,7 +59,7 @@ function changesSince(root: string, approval: Approval, manifest: WorktreeManife
     const changes: Change[] = [];
     // Commit por commit: un cambio intermedio que después se revierte también cuenta.
     for (const [sha] of commits) {
-        const out = runGit(root, plainGit(['diff-tree', '-r', '--no-commit-id', ...flags, sha]));
+        const out = runGit(root, plainGit(['diff-tree', '-r', '--no-commit-id', ...RAW, sha]));
         if (out === null) return null;
         changes.push(...rawChanges(out, sha));
     }
@@ -177,6 +177,26 @@ function authorized(
         if (policy.state === 'approved' && (writableBy(policy, 'docs').includes(change.file) || writableBy(policy, 'retro').includes(change.file))) return null;
         return 'technical-change';
     };
+}
+
+/** Lo que hace de lo que hay en el checkout otro candidato: el registro de la ejecución y el Change Record no lo hacen. */
+const MOVES_CANDIDATE = ['technical-change', 'forbidden-change', 'plan-changed'];
+
+/**
+ * Si el checkout sigue siendo el candidato que se selló: desde el commit sellado no ocurrió nada técnico.
+ * HEAD tiene que contener ese commit; quien pregunta ya lo sabe. Si Git no puede responder, se da por
+ * el mismo (ante la duda no se lanza nada); sin el manifiesto del sello no hay con qué probarlo.
+ */
+export function keepsCandidate(root: string, approval: Approval, base: string | null): boolean {
+    const manifest = readWorktree(root, approval);
+    if (manifest === null) return false;
+    const judge = authorized(root, approval, policyAt(root, approval.commit), new Set(), () => undefined, base);
+    const moved = (changes: Change[]): boolean => changes.some((change) => MOVES_CANDIDATE.includes(judge(change) ?? ''));
+    // Primero el neto: donde ya hubo trabajo nuevo basta una pregunta a Git, no una por commit.
+    const net = runGit(root, plainGit(['diff', ...RAW, approval.commit, 'HEAD']));
+    if (net !== null && moved(rawChanges(net, 'HEAD'))) return false;
+    const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${approval.runId}.jsonl`);
+    return since === null || (since.reasons.length === 0 && !moved(since.changes));
 }
 
 /** La prueba de sensores que el sello consumió sigue siendo la que era. */

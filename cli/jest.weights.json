@@ -237,6 +237,7 @@
     "tests/core/evidence/capture.test.ts": 6,
     "tests/core/evidence/command.test.ts": 9,
     "tests/core/evidence/flow-obligations.test.ts": 117,
+    "tests/core/evidence/freeze-continuation.test.ts": 110,
     "tests/core/evidence/history.test.ts": 6,
     "tests/core/evidence/mechanical-run.test.ts": 6,
     "tests/core/evidence/phase-state.test.ts": 97,

@@ -12,7 +12,8 @@ import { AuditError, isRunId } from '../audit/schema';
 import { safeDirectory } from '../audit/store';
 import { isRegularFileInside, type Listings } from '../changes/fs-safe';
 import { currentBranch, headSha, isAncestor, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
-import { phaseIn, readApproval, type PhaseName } from './approval-record';
+import { phaseIn, readApproval, readPhaseName, type Approval, type PhaseName } from './approval-record';
+import { keepsCandidate } from './delivery';
 import { markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
@@ -28,6 +29,8 @@ const CYCLES = ['.awm', 'evidence', 'cycles'];
 const PLANS = 'docs/plans';
 const RESERVATIONS = '<git-common-dir>/awm/cycles';
 const MAX_PLAN_BYTES = 1024 * 1024;
+/** Más atrás la entrega tampoco compara nada (`too-many-commits`): basta para buscar el commit sellado. */
+const MAX_HISTORY = 201;
 const frozen = (state: FrozenState): PhaseReading => ({ frozen: true, state });
 
 class ReadFailure extends Error {
@@ -141,9 +144,43 @@ function renamedSeal(root: string, runId: string, branch: string, git: Git): boo
     return base === null || (currentBranch(root) !== base.base.replace(/^origin\//, '') && !isAncestor(root, commit, base.sha));
 }
 
+/** Una ejecución abierta en otra rama. */
+interface Elsewhere { runId: string; branch: string; }
+
+/**
+ * Las ejecuciones de otra rama que continúan en esta: su candidato sellado es lo que hay ahora, no se ha
+ * entregado y nada técnico cambió desde el sello. Una rama cortada para documentar o aprender no es trabajo
+ * nuevo. Solo se juzga el sello más cercano a HEAD: si desde él cambió algo, desde los anteriores también.
+ */
+function continuedRuns(root: string, elsewhere: readonly Elsewhere[], git: Git): string[] {
+    const sealed = elsewhere.flatMap(({ runId, branch }): Array<Elsewhere & { approval: Approval }> => {
+        try {
+            const phase = readPhaseName(root, runId);
+            const approval = phase === 'sealed' || phase === 'closed' ? readApproval(root, runId) : null;
+            return approval === null ? [] : [{ runId, branch, approval }];
+        } catch {
+            return [];
+        }
+    });
+    const head = git.head();
+    if (sealed.length === 0 || head === null) return [];
+    const commits = (range: string): string[] => (runGit(root, ['rev-list', '--topo-order', `--max-count=${MAX_HISTORY}`, range]) ?? '').split('\n');
+    const history = commits(head);
+    const base = resolveBaseCommit(root);
+    // Entregado es estar ya en la base; en el tronco la base es donde se trabaja y eso no dice nada.
+    const trunk = base?.base.replace(/^origin\//, '');
+    const undelivered = base === null ? null : new Set(commits(`${base.sha}..${head}`));
+    const live = sealed.filter(({ branch, approval }) => history.includes(approval.commit)
+        && (undelivered === null || branch === trunk || undelivered.has(approval.commit)));
+    const nearest = history.find((commit) => live.some((one) => one.approval.commit === commit));
+    if (nearest === undefined) return [];
+    const fork = base === null ? null : mergeBase(root, base.sha);
+    return live.filter((one) => one.approval.commit === nearest && keepsCandidate(root, one.approval, fork)).map((one) => one.runId);
+}
+
 /**
  * Las ejecuciones reservadas en este checkout que no gobiernan lo que hay ahora: las de otra rama (su fase
- * es de aquel trabajo) y las abandonadas, que no retienen ya el checkout. Sin rama en alguno de los dos
+ * es de aquel trabajo, salvo que su candidato sellado siga aquí) y las abandonadas, que no retienen ya el checkout. Sin rama en alguno de los dos
  * lados, o sin reserva legible, no se descarta ninguna.
  */
 function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned: Set<string> } {
@@ -154,15 +191,21 @@ function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned:
         const checkout = git.checkout();
         const cycles = cyclesDir(checkout, false);
         if (cycles === null) return { others, abandoned };
+        const elsewhere: Elsewhere[] = [];
+        // Una ejecución abierta en esta rama es trabajo nuevo: gobierna ella y ningún sello de otra continúa.
+        let started = false;
         for (const runId of fs.readdirSync(cycles).filter(isRunId)) {
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
                 if (owner === null) continue;
-                if (owner.abandoned !== undefined) abandoned.add(runId);
-                else if (branch !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)
-                    && !renamedSeal(root, runId, owner.branch, git)) others.add(runId);
+                if (owner.abandoned !== undefined) { abandoned.add(runId); continue; }
+                if (branch === null || owner.branch === null || !samePlace(owner.root, checkout.root)) continue;
+                if (owner.branch === branch) started ||= owner.state !== 'closed';
+                else if (!renamedSeal(root, runId, owner.branch, git)) elsewhere.push({ runId, branch: owner.branch });
             } catch { /* una reserva ilegible no descarta nada */ }
         }
+        for (const { runId } of elsewhere) others.add(runId);
+        if (!started) for (const runId of continuedRuns(root, elsewhere, git)) others.delete(runId);
     } catch { /* fuera de un repositorio no hay reservas */ }
     return { others, abandoned };
 }
