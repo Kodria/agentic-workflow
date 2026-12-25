@@ -7,6 +7,7 @@ import path from 'path';
 import { sha256 } from '../audit/schema';
 import { publishExclusive, readBounded, safeDirectory, toLf } from '../audit/store';
 import { parseJsonNoDuplicate } from '../plan/json';
+import { ignoreEvidence } from './approval-record';
 import { MAX_RECORD_BYTES, type DispatchRecord, type ReturnSource } from './dispatch-record';
 
 export const RECEIPT_SCHEMA = 'awm-verdict-receipt/v1';
@@ -14,6 +15,7 @@ export const RECEIPT_SCHEMA = 'awm-verdict-receipt/v1';
 const receiptSegments = (runId: string): string[] => ['.awm', 'evidence', 'cycles', runId, 'verdicts'];
 
 export function receiptFile(root: string, runId: string, dispatchId: string, create: boolean): string | null {
+    if (create) ignoreEvidence(root);
     const directory = safeDirectory(root, receiptSegments(runId), create);
     return directory === null ? null : path.join(directory, `${dispatchId}.json`);
 }

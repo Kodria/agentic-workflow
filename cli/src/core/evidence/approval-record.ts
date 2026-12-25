@@ -45,8 +45,18 @@ export interface Approval {
     digest: string;
 }
 
+/**
+ * El estado local no viaja en un commit, haya o no escrito alguien el ignore administrado:
+ * `.awm/evidence` se ignora a sí mismo, sin tocar ningún archivo versionado.
+ */
+export function ignoreEvidence(root: string): void {
+    const file = path.join(safeDirectory(root, ['.awm', 'evidence'], true)!, '.gitignore');
+    if (!leafStat(file)) publishExclusive(file, Buffer.from('*\n'));
+}
+
 export function cycleDir(root: string, runId: string, create: boolean): string | null {
     if (!isRunId(runId)) throw new AuditError('invalid-run', 'runId must be a lowercase UUID v4');
+    if (create) ignoreEvidence(root);
     return safeDirectory(root, ['.awm', 'evidence', 'cycles', runId], create);
 }
 

@@ -674,6 +674,21 @@ describe('native seal', () => {
     expect(seal().status).toBe(status);
   });
 
+  test('the cycle state ignores itself, so no commit carries it into a fresh clone', () => {
+    // A repository where `sensors init` never wrote the managed ignore block.
+    fs.writeFileSync(path.join(repo.root, '.gitignore'), 'node_modules/\n');
+    repo.git('add', '.gitignore');
+    repo.git('commit', '-q', '-m', 'chore: no awm ignore');
+    const untracked = (): string => repo.git('status', '--porcelain', '--untracked-files=all', '--', '.awm/evidence');
+    review('fidelity');
+    expect(fs.existsSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts'))).toBe(true);
+    expect(untracked()).toBe('');
+    review('quality-lens');
+    expect(seal().status).toBe('sealed');
+    repo.git('add', '-A');
+    expect(repo.git('ls-files', '--', '.awm/evidence')).toBe('');
+  });
+
   test('slice reviews of the build phase are not the QA verdicts a seal needs', () => {
     for (const [role, scope] of [['specification', 'S1'], ['code-quality', 'S7']]) {
       deliver(reserveDispatch(repo.root, repo.runId, {
