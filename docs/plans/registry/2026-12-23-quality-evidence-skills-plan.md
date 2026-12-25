@@ -107,7 +107,7 @@ Exigir `AWM_INSTALLED_CLI_VERSION` fijada por la instalación del par, binario a
     {"id":"CMD-R16","program":"npm","args":["run","test:compact-only"],"covers":["ENT-01","DIS-01","PLN-03","VAL-10","RET-05"]},
     {"id":"CMD-R19","program":"npm","args":["run","test:systematic-debugging-data-over-time"],"covers":["ENT-01"]},
     {"id":"CMD-R15","program":"npm","args":["run","test:compact-regression"],"covers":["DIS-02","VAL-10","RET-05"]},
-    {"id":"CMD-R2A","program":"npm","args":["run","test:r2a"],"covers":["EJE-04","QA-01","QA-03","PEN-03"]},
+    {"id":"CMD-R2A","program":"npm","args":["run","test:r2a"],"covers":["EJE-04","EJE-07","QA-01","QA-03","PEN-03"]},
     {"id":"CMD-R13","program":"npm","args":["run","test:capsule"],"covers":["QA-02","VAL-10"]},
     {"id":"CMD-R20","program":"npm","args":["run","test:slice-cost-control"],"covers":["EJE-03"]},
     {"id":"CMD-R17","program":"npm","args":["run","test:change-record"],"covers":["DOC-01","RET-05"]},
