@@ -20,13 +20,59 @@ export interface NativeRepo extends AuditRepo {
     bound: string;
 }
 
-/** Isolated repository with a run bound to the main checkout or to a linked worktree. */
-export function makeNativeRepo(options: { linked?: boolean } = {}): NativeRepo {
+export const PROTOCOL = 'quality-evidence/v1';
+
+export interface InstalledRegistry {
+    dir: string;
+    /** Rewrites the manifest, commits it and returns the new commit. */
+    publish: (manifest: Record<string, unknown>) => string;
+    head: () => string;
+    /** Puts the registry checkout back on `commit`. */
+    restore: (commit: string) => void;
+    remove: () => void;
+}
+
+/** A content registry of the isolated AWM_HOME: a real git checkout with its manifest, listed in registries.json. */
+export function installRegistry(repo: AuditRepo, manifest: Record<string, unknown> = { protocols: [PROTOCOL] }): InstalledRegistry {
+    const awm = process.env.AWM_HOME!;
+    const dir = path.join(awm, 'registries', 'baseline');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(awm, 'registries.json'), JSON.stringify([{ name: 'baseline', remote: 'https://example.invalid/baseline.git' }]));
+    const git = (...args: string[]): string => repo.git('-C', dir, ...args);
+    git('init', '-q', '-b', 'main');
+    const publish = (next: Record<string, unknown>): string => {
+        fs.writeFileSync(path.join(dir, 'awm-registry.json'), JSON.stringify(next));
+        git('add', '-A');
+        git('commit', '-q', '--allow-empty', '-m', 'chore: manifest');
+        return git('rev-parse', 'HEAD');
+    };
+    publish(manifest);
+    return {
+        dir, publish,
+        head: () => git('rev-parse', 'HEAD'),
+        restore: (commit) => { git('reset', '-q', '--hard', commit); },
+        remove: () => { fs.renameSync(dir, `${dir}.gone`); },
+    };
+}
+
+/** `awm cycle open` as the controller runs it. */
+export function openCycle(root: string): { runId: string; protocol: string | null } {
+    const opened = runCli(['cycle', 'open', '--flow', 'development-process'], root);
+    if (opened.status !== 0) throw new Error(`open failed: ${opened.stderr}`);
+    return JSON.parse(opened.stdout) as { runId: string; protocol: string | null };
+}
+
+/**
+ * Isolated repository with a run bound to the main checkout or to a linked worktree. `negotiated` installs a registry
+ * that declares the protocol and opens the run through the CLI, which pins the pair.
+ */
+export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean } = {}): NativeRepo & { registry?: InstalledRegistry } {
     const repo = makeAuditRepo();
-    const { runId } = openRun(repo.root, openOptions());
+    const registry = options.negotiated ? installRegistry(repo) : undefined;
+    const { runId } = registry ? openCycle(repo.root) : openRun(repo.root, openOptions());
     const bound = options.linked ? repo.worktree('feature') : repo.root;
     bindRun(repo.root, runId, bound);
-    return { ...repo, runId, bound };
+    return { ...repo, runId, bound, ...(registry ? { registry } : {}) };
 }
 
 /** The process environment of a CLI child: isolated HOME and no host session leaking in from the test runner. */
@@ -117,21 +163,40 @@ export const SEALED_PLAN = 'docs/plans/feature.md';
 export interface SealedRepo extends NativeRepo {
     put(file: string, content: string): void;
     snapshot(message: string): void;
+    registry?: InstalledRegistry;
+    /** How many times a sensor command actually ran (certified fixtures). */
+    spawned: () => number;
 }
 
 /**
  * A repository sealed through the real path: a bound plan, a declared sensor opt-out, one source file,
  * a user guide and, unless `policy` is false, an approved write policy that names that guide.
  */
-export function makeSealedRepo(options: { policy?: boolean; files?: Record<string, string>; beforeSeal?: (repo: SealedRepo) => void } = {}): SealedRepo {
-    const repo = makeNativeRepo();
+export function makeSealedRepo(options: {
+    policy?: boolean; files?: Record<string, string>; beforeSeal?: (repo: SealedRepo) => void;
+    /** A configured sensor with a real receipt bound to the run, instead of the declared opt-out. */
+    certified?: boolean;
+    negotiated?: boolean;
+    /** Feature branch the candidate is committed on, so the cycle has a base to deliver against. */
+    branch?: string;
+} = {}): SealedRepo {
+    const repo = makeNativeRepo({ negotiated: options.negotiated });
+    if (options.branch) repo.git('checkout', '-q', '-b', options.branch);
+    const counter = path.join(repo.home, 'sensor-launches');
     const write = (file: string, content: string): void => {
         fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
         fs.writeFileSync(path.join(repo.root, file), content);
     };
     const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
     write(SEALED_PLAN, '# Feature\n\n- [x] work\n');
-    write('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    write('.awm/sensors.json', JSON.stringify(options.certified ? {
+        schemaVersion: 3, mode: 'project-sensors', sensors: {
+            unit: {
+                source: 'project', enabled: true, fast: true, formatter: 'exit-code',
+                command: { executable: 'node', resolution: 'path', args: ['-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'x')`] },
+            },
+        },
+    } : { schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
     write('src/app.ts', 'export const app = 1;\n');
     write('docs/guide.md', '# Guide\n');
     for (const [file, content] of Object.entries(options.files ?? {})) write(file, content);
@@ -145,8 +210,13 @@ export function makeSealedRepo(options: { policy?: boolean; files?: Record<strin
         acceptPolicy(repo.root, raw, proposePolicy(repo.root, raw).digest);
         if (repo.git('status', '--porcelain', '--', 'docs/awm/workflow.json') !== '') commit('chore: policy');
     }
-    const built = Object.assign(repo, { put: write, snapshot: commit });
+    const spawned = (): number => (fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').length : 0);
+    const built = Object.assign(repo, { put: write, snapshot: commit, spawned });
     options.beforeSeal?.(built);
+    if (options.certified) {
+        const run = runCli(['sensors', 'run'], repo.root);
+        if (run.status !== 0 || JSON.parse(run.stdout).overall !== 'pass') throw new Error(`no receipt: ${run.stdout}${run.stderr}`);
+    }
     accreditReviews(repo.root, repo.runId);
     const sealed = sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN });
     if (sealed.status !== 'sealed') throw new Error(`fixture not sealed: ${sealed.reasons.join(', ')}`);

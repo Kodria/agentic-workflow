@@ -239,7 +239,7 @@ describe('after a certified seal', () => {
     let repo: NativeRepo;
     let counter: string;
     beforeEach(() => {
-        repo = makeNativeRepo();
+        repo = makeNativeRepo({ negotiated: true });
         counter = path.join(repo.home, 'sensor-spawns');
         fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
         fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({

@@ -502,7 +502,7 @@ describe('native seal', () => {
   const SENSORS = '.awm/sensors.json';
   let repo: NativeRepo;
   beforeEach(() => {
-    repo = makeNativeRepo();
+    repo = makeNativeRepo({ negotiated: true });
     write(PLAN_FILE, '# Feature\n\n- [x] work\n');
     write(SENSORS, JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
     write('src/app.ts', 'export const app = 1;\n');

@@ -13,6 +13,7 @@ import { headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { markedPlanProblem, markerLine } from './plan-markers';
+import { suspension } from './protocol';
 import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
 import { uncommittedChanges, UNREADABLE, type Change, type WorktreeManifest } from './worktree-manifest';
 import { POLICY_PATH, policyAt, writableBy, type PolicyReading } from './write-policy';
@@ -200,11 +201,15 @@ export function verifyDelivery(cwd: string, runId: string): Delivery {
             }
         }
     }
+    const suspended = suspension(root, runId);
+    if (suspended !== null) reasons.add('protocol-pair-mismatch');
     const sensors = sensorEvidence(root, approval);
     if (sensors !== null) add(sensors, sensors === 'sensors-receipt-changed' ? `.awm/sensors/runs/${approval.commit}.json` : '.awm/sensors.json');
     const sorted = [...reasons].sort();
     return {
         approved: true, canDeliver: sorted.length === 0, level: approval.level, commit: approval.commit, reasons: sorted,
-        details: detailsFor(sorted, paths, runId), launchSensors: false,
+        details: detailsFor(sorted, paths, runId).map((detail) => (
+            detail.reason === 'protocol-pair-mismatch' ? { ...detail, next: `${detail.next}: ${suspended}` } : detail)),
+        launchSensors: false,
     };
 }

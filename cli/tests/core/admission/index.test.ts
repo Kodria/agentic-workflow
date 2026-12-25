@@ -3,12 +3,13 @@ import { admitRegistryPlan } from '../../../src/core/admission/registry-contract
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { sealCycle } from '../../../src/core/evidence/approval';
 import { policyAt, writableBy } from '../../../src/core/evidence/write-policy';
-import { accreditReviews, makeNativeRepo, makeSealedRepo, SEALED_PLAN, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
-import { closeRun } from '../../../src/core/audit/binding';
+import { accreditReviews, installRegistry, makeNativeRepo, makeSealedRepo, openCycle, PROTOCOL, runCli, SEALED_PLAN, type InstalledRegistry, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { bindRun, closeRun } from '../../../src/core/audit/binding';
+import { initJournal } from '../../../src/core/journal/store';
 import fs from 'fs';
 import path from 'path';
 import { makeRequestRepo } from '../../helpers/request-fixture';
-import { makeAuditRepo } from '../../helpers/audit-fixture';
+import { commonCycleDir, makeAuditRepo } from '../../helpers/audit-fixture';
 import type { PlanValidationReport } from '../../../src/core/plan/types';
 import { emptyState } from '../../../src/core/journal/types';
 import type { ApprovedPolicy, CapabilityReceipt, RuntimeKey } from '../../../src/core/model-policy/types';
@@ -572,8 +573,8 @@ describe('bound approval: declared-limited admission', () => {
         );
         afterEach(() => { repo.cleanup(); });
 
-        it('requires a protocol run or plan and the versioned manifest', async () => {
-            repo = makeNativeRepo();
+        it('requires a run that negotiated the protocol, or a plan that declares it, and the versioned manifest', async () => {
+            repo = makeNativeRepo({ negotiated: true });
             put('.awm/sensors.json', JSON.stringify(manifest));
             expect((await admit()).state).toBe('blocked');   // declared, but not versioned
             repo.git('add', '-f', '.awm/sensors.json');
@@ -586,6 +587,24 @@ describe('bound approval: declared-limited admission', () => {
             put('docs/plans/new.md', '# New\n\n<!-- AWM:PROTOCOL quality-evidence/v1 -->\n');
             expect(await admit('docs/plans/new.md')).toMatchObject({ state: 'admitted', sensorEvidence: 'declared-limited' });
         });
+    });
+
+    it('a run that negotiated nothing keeps the historic gate: the declaration limits nothing', async () => {
+        const repo = makeNativeRepo();
+        try {
+            fs.writeFileSync(path.join(repo.root, '.gitignore'), '');
+            fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'native-gate', reason: 'compiler is the gate' }));
+            repo.git('add', '-A');
+            repo.git('commit', '-q', '-m', 'chore: declare');
+
+            const report = await admitRegistryPlan({ plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true }, { listRegistries: () => [] });
+
+            expect(report.state).toBe('blocked');
+            expect(report.sensorEvidence).toBeUndefined();
+        } finally {
+            repo.cleanup();
+        }
     });
 
     it('a mark with no run, seal or protocol changes nothing for admission', async () => {
@@ -683,5 +702,125 @@ describe('offline policy at the seal', () => {
 
         expect(outcome).toMatchObject({ status: 'sealed', approval: { policyDigest: null } });
         if (outcome.status === 'sealed') expect(Number.isSafeInteger(outcome.approval.captureMs)).toBe(true);
+    });
+});
+
+// S11 (VAL-06, design 7): the run pins the CLI and registry pair that negotiated the protocol; nothing falls back.
+describe('quality-evidence/v1 negotiation and reversion', () => {
+    const plan: PlanValidationReport = {
+        state: 'valid', schema: 'compact-slices/v1', planDigest: 'a'.repeat(64),
+        manifest: { schema: 'compact-slices/v1', planId: 'pair', requirements: [], sources: [], commands: [], closureCommands: [] , slices: [] },
+    };
+    const owner = (repo: NativeRepo) => path.join(commonCycleDir(repo.root, repo.runId), 'owner.json');
+    const pinned = (repo: NativeRepo) => JSON.parse(fs.readFileSync(owner(repo), 'utf8')).pair;
+    const admit = async (repo: NativeRepo) => {
+        const runSensors = jest.fn(async () => ({ sensors: [], overall: 'pass' as const }));
+        const report = await admitRegistryPlan({ plan, provider: 'codex', cwd: repo.root, enabledAgents: ['codex'], verifySensors: true }, { runSensors });
+        return { report, launched: runSensors.mock.calls.length };
+    };
+
+    it('pins the CLI version and the registry commit when the registry declares the protocol', () => {
+        const repo = makeNativeRepo({ negotiated: true });
+        try {
+            expect(pinned(repo)).toEqual({ protocol: PROTOCOL, cli: require('../../../package.json').version, registry: { name: 'baseline', commit: repo.registry!.head() } });
+        } finally { repo.cleanup(); }
+    });
+
+    it.each([
+        ['no registry at all', undefined],
+        ['a registry that declares nothing', {}],
+        ['a registry that declares another protocol', { protocols: ['quality-evidence/v9'] }],
+    ])('with %s the run stays on the historic flow and cannot seal', async (_name, manifest) => {
+        const audit = makeAuditRepo();
+        try {
+            if (manifest !== undefined) installRegistry(audit, manifest);
+            const opened = openCycle(audit.root);
+            expect(opened.protocol).toBeNull();
+            bindRun(audit.root, opened.runId, audit.root);
+            accreditReviews(audit.root, opened.runId);
+
+            const sealed = runCli(['cycle', 'seal', '--run', opened.runId], audit.root);
+
+            expect({ status: sealed.status, reasons: JSON.parse(sealed.stdout).reasons }).toEqual({ status: 1, reasons: ['protocol-not-negotiated'] });
+            expect(JSON.parse(sealed.stdout).details[0].next).toContain('awm cycle open');
+            expect(fs.existsSync(path.join(audit.root, '.awm', 'evidence', 'cycles', opened.runId, 'approval.json'))).toBe(false);
+        } finally { audit.cleanup(); }
+    });
+
+    it('refuses to open against a registry that needs a newer CLI, naming it', () => {
+        const audit = makeAuditRepo();
+        try {
+            installRegistry(audit, { protocols: [PROTOCOL], minCliVersion: '999.0.0' });
+
+            const opened = runCli(['cycle', 'open', '--flow', 'development-process'], audit.root);
+
+            expect(opened.status).toBe(1);
+            expect(opened.stderr).toMatch(/incompatible-pair: .*baseline.*999\.0\.0/);
+        } finally { audit.cleanup(); }
+    });
+
+    const reversions: Array<[string, (repo: NativeRepo & { registry?: InstalledRegistry }) => () => void]> = [
+        ['registry commit', (repo) => {
+            const before = repo.registry!.head();
+            repo.registry!.publish({ protocols: [PROTOCOL], note: 'updated' });
+            return () => repo.registry!.restore(before);
+        }],
+        ['registry capability', (repo) => {
+            const before = repo.registry!.head();
+            repo.registry!.publish({});
+            return () => repo.registry!.restore(before);
+        }],
+        ['removed registry', (repo) => {
+            repo.registry!.remove();
+            return () => fs.renameSync(`${repo.registry!.dir}.gone`, repo.registry!.dir);
+        }],
+        ['CLI version', (repo) => {
+            const before = fs.readFileSync(owner(repo), 'utf8');
+            const changed = JSON.parse(before);
+            changed.pair.cli = '0.0.1';
+            fs.writeFileSync(owner(repo), JSON.stringify(changed));
+            return () => fs.writeFileSync(owner(repo), before);
+        }],
+    ];
+
+    it.each(reversions)('a reverted %s suspends the sealed cycle without dispatch or sensors, and the same run resumes', async (_name, revert) => {
+        const repo = makeSealedRepo({ negotiated: true });
+        try {
+            expect((await admit(repo)).report.state).toBe('admitted');
+            const restore = revert(repo);
+
+            const suspended = await admit(repo);
+            const delivery = verifyDelivery(repo.root, repo.runId);
+
+            expect(suspended).toMatchObject({ launched: 0, report: { state: 'blocked', diagnostics: [{ code: 'ADMISSION_PROTOCOL_PAIR_MISMATCH' }] } });
+            expect(delivery).toMatchObject({ approved: true, canDeliver: false, reasons: ['protocol-pair-mismatch'] });
+            expect(delivery.details[0].next).toContain('same run');
+            expect(fs.existsSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'))).toBe(true);
+            for (const verb of [['resume'], ['reopen'], ['reserve', '--provider', 'codex', '--session', 's', '--kind', 'implementation', '--scope', 'S1']]) {
+                const refused = runCli(['cycle', verb[0], '--run', repo.runId, ...verb.slice(1)], repo.root);
+                expect(refused.status).toBe(1);
+                expect(refused.stderr).toContain('incompatible-pair');
+            }
+
+            restore();
+
+            expect((await admit(repo)).report.state).toBe('admitted');
+            expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
+            expect(runCli(['cycle', 'resume', '--run', repo.runId], repo.root).status).toBe(0);
+        } finally { repo.cleanup(); }
+    });
+
+    it('suspends an unsealed run too, with or without a journal, before any sensor runs', async () => {
+        const repo = makeNativeRepo({ negotiated: true });
+        try {
+            repo.registry!.publish({ protocols: [PROTOCOL], note: 'updated' });
+            const without = await admit(repo);
+            initJournal(repo.root, 'main');
+            const withJournal = await admit(repo);
+
+            for (const outcome of [without, withJournal]) {
+                expect(outcome).toMatchObject({ launched: 0, report: { state: 'blocked', diagnostics: [{ code: 'ADMISSION_PROTOCOL_PAIR_MISMATCH' }] } });
+            }
+        } finally { repo.cleanup(); }
     });
 });

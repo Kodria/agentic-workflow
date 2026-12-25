@@ -50,6 +50,9 @@ function nextStep(reason: string, runId: string): string | undefined {
         'plan-marker-unsealed': 'remove the QA marker from the plan and commit: only the seal writes it',
         'policy-invalid': 'fix the write policy and approve it with `awm cycle policy accept`',
         'not-sealed': `seal the run first with ${seal}`,
+        'protocol-not-negotiated': 'no configured registry declared quality-evidence/v1 when this run was opened, so it follows the previous flow without a seal; '
+            + 'to seal, update the registry (`awm update`) and open a new run with `awm cycle open --flow <id>`',
+        'protocol-pair-mismatch': 'restore the CLI and registry this run pinned, then continue with the same run',
         'seal-incomplete': `run ${seal} again to finish it`,
         'seal-lost': reopen,
         'seal-incoherent': reopen,

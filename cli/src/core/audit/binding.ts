@@ -42,6 +42,7 @@ export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
         const owner: Owner = {
             schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: checkout.repository, emitter: checkout.root, base,
             branch: currentBranch(checkout.root.path), generation: 1, state: 'pending', root: checkout.root, transfer: null, sessions: [], cursor: emptyCursor(),
+            ...(options.pair === undefined ? {} : { pair: options.pair }),
         };
         // La cola se escribe antes que owner.json: sin él, el directorio no es una ejecución.
         write(directory, owner, 'cli', inputs, () => {});

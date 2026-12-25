@@ -67,6 +67,8 @@ export type AdmissionInput = {
     provenance?: 'proven' | 'unknown';
     /** Registry manifest compatibility is distinct from remote currentness. */
     compatibilityDiagnostics?: PlanDiagnostic[];
+    /** A cycle of this checkout is suspended: nothing is admitted, whatever the other gates say. */
+    protocolDiagnostics?: PlanDiagnostic[];
     /** Read-only journal observation supplied by the command boundary. */
     journalState?: JournalState | null;
     journalCorrupt?: boolean;
@@ -269,6 +271,7 @@ export async function admitPlan(input: AdmissionInput): Promise<AdmissionReport>
     const manifestMode = (plan.manifest as unknown as { executionMode?: unknown }).executionMode;
     const mode = input.executionMode ?? (manifestMode === 'desatendido' ? 'desatendido' : 'interactivo');
     if (mode !== 'interactivo' && mode !== 'desatendido') return blocked(input, [diagnostic('ADMISSION_EXECUTION_MODE_INVALID', 'Execution mode must be interactivo or desatendido.')], { planDigest: plan.planDigest, provider, executionMode: 'interactivo' });
+    if (input.protocolDiagnostics?.length) return blocked(input, input.protocolDiagnostics, { planDigest: plan.planDigest, provider, executionMode: mode });
     let cliCurrentness: AdmissionReport['cliCurrentness'] = 'not-checked';
     if (input.requireCurrent) {
         if (input.provenance !== 'proven') return blocked(input, [diagnostic('ADMISSION_CURRENTNESS_PROVENANCE_REQUIRED', 'Consumed registry contracts cannot be proven from validated plan sources.')], { planDigest: plan.planDigest, provider, executionMode: mode, currentness: 'unverifiable' });

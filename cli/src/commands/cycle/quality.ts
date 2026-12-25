@@ -10,6 +10,8 @@ import { AuditError, isRunId } from '../../core/audit/schema';
 import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/approval';
 import { readPhaseState } from '../../core/evidence/phase-state';
 import { verifyDelivery } from '../../core/evidence/delivery';
+import { detailsFor } from '../../core/evidence/reasons';
+import { assertPair, pinnedPair, suspension } from '../../core/evidence/protocol';
 import { applyPatch, finishPhase, type PostQaOutcome } from '../../core/evidence/post-qa';
 import { finishRetro } from '../../core/ledger/retro';
 import { MAX_POLICY_BYTES, MAX_WRITE_BYTES, acceptPolicy, proposePolicy } from '../../core/evidence/write-policy';
@@ -89,6 +91,16 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
         .requiredOption('--run <id>', 'run id returned by open')
         .option('--plan <path>', 'plan of this run, when the run does not name one yet')
         .action((options: { run?: string; plan?: string }) => guarded('seal', () => {
+            const id = run(options.run);
+            // Sin la pareja negociada no hay sello nuevo; con ella cambiada, el ciclo espera a que se restaure.
+            const blocked = pinnedPair(process.cwd(), id) === null ? 'protocol-not-negotiated' : suspension(process.cwd(), id) === null ? null : 'protocol-pair-mismatch';
+            if (blocked !== null) {
+                const [detail] = detailsFor([blocked], new Map(), id);
+                const problem = blocked === 'protocol-pair-mismatch' ? ` (${suspension(process.cwd(), id)})` : '';
+                emit({ status: 'rejected', reasons: [blocked], details: [{ ...detail, next: `${detail.next}${problem}` }] });
+                process.exitCode = 1;
+                return;
+            }
             const outcome = sealCycle(process.cwd(), run(options.run), options.plan === undefined ? {} : { plan: required(options.plan, '--plan') });
             if (outcome.status === 'rejected') {
                 emit({ status: 'rejected', reasons: outcome.reasons, details: outcome.details });
@@ -152,6 +164,8 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
         .description('set the seal aside and return explicitly to execution and QA')
         .requiredOption('--run <id>', 'run id returned by open')
         .action((options: { run?: string }) => guarded('reopen', () => {
-            emit(reopenCycle(process.cwd(), run(options.run)));
+            const id = run(options.run);
+            assertPair(process.cwd(), id);
+            emit(reopenCycle(process.cwd(), id));
         }));
 }

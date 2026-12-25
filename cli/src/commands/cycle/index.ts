@@ -23,6 +23,7 @@ import { computeFingerprint } from '../../core/journal/fingerprint';
 import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
 import { registerPolicyVerbs, registerSealVerbs } from './quality';
+import { assertPair, negotiatePair } from '../../core/evidence/protocol';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
 function registerSession(run: RunHandle): void {
@@ -43,6 +44,13 @@ function required(value: string | undefined, flag: string): string {
 function runId(value: string | undefined): string {
     const id = required(value, '--run');
     if (!isRunId(id)) throw new AuditError('invalid-run', '--run must be a lowercase UUID v4');
+    return id;
+}
+
+/** El `--run` de un verbo que continúa la ejecución: con la pareja cambiada queda suspendida. */
+function continuing(value: string | undefined): string {
+    const id = runId(value);
+    assertPair(process.cwd(), id);
     return id;
 }
 
@@ -153,9 +161,11 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             if (!isFlowId(flowId)) throw new AuditError('invalid-event', '--flow must be a lowercase slug');
             const index = collectFlowIndex();
             const flow = openFlowSelection(index, flowId);
-            const run = openRun(process.cwd(), { flow, cliVersion: cliVersion(), indexDigest: indexDigest(index) });
+            // Antes del primer despacho: la pareja que negoció el protocolo rige hasta el cierre.
+            const pair = negotiatePair();
+            const run = openRun(process.cwd(), { flow, cliVersion: cliVersion(), indexDigest: indexDigest(index), ...(pair ? { pair } : {}) });
             registerSession(run);
-            emit({ runId: run.runId, generation: run.generation, state: run.state, flow: { id: flowId, state: flow.state, ...(flow.reason ? { reason: flow.reason } : {}) } });
+            emit({ runId: run.runId, generation: run.generation, state: run.state, protocol: pair?.protocol ?? null, flow: { id: flowId, state: flow.state, ...(flow.reason ? { reason: flow.reason } : {}) } });
         }));
 
     cycle
@@ -164,7 +174,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--worktree <path>', 'root of the destination worktree')
         .action((options: { run?: string; worktree?: string }) => guarded('bind', () => {
-            const run = bindRun(process.cwd(), runId(options.run), required(options.worktree, '--worktree'));
+            const run = bindRun(process.cwd(), continuing(options.run), required(options.worktree, '--worktree'));
             registerSession(run);
             emit({ runId: run.runId, generation: run.generation, state: run.state });
         }));
@@ -174,7 +184,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .description('continue a run from its bound root')
         .requiredOption('--run <id>', 'run id returned by open')
         .action((options: { run?: string }) => guarded('resume', () => {
-            const run = resumeRun(process.cwd(), runId(options.run));
+            const run = resumeRun(process.cwd(), continuing(options.run));
             registerSession(run);
             emit({ runId: run.runId, generation: run.generation, state: run.state });
         }));
@@ -207,7 +217,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             const round = required(options.round, '--round');
             if (!/^[0-9]{1,4}$/.test(round)) throw new AuditError('invalid-event', '--round must be an integer between 0 and 1000');
             const { provider, sessionId } = reservationSession(options);
-            const reservation = reserveDispatch(process.cwd(), runId(options.run), {
+            const reservation = reserveDispatch(process.cwd(), continuing(options.run), {
                 kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
                 phase: optional(options.phase, '--phase'), role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
                 implementers: options.implementer.map((value) => required(value, '--implementer')), planRef: optional(options.plan, '--plan'),
@@ -234,7 +244,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .option('--retrieve <ref>', 'id or path a NEEDS_CONTEXT asked for; all of them in one call (repeatable)', collect, [] as string[])
         .option('--repairs <id>', 'review dispatch, or adverse journal verdict, that a correction answers')
         .action((options: CapsuleRequest & { run?: string }) => guarded('capsule', () => {
-            const id = runId(options.run);
+            const id = continuing(options.run);
             const repairs = optional(options.repairs, '--repairs');
             const journal = repairs?.startsWith('verd-') ? journalRepair(id, repairs) : undefined;
             emit(buildCapsule(process.cwd(), id, {
@@ -251,7 +261,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .requiredOption('--dispatch <id>', 'dispatch id returned by reserve')
         .option('--parent-thread <id>', 'codex: controller thread of the reservation, to collect from the app-server')
         .action((options: { run?: string; dispatch?: string; parentThread?: string }) => guarded('verdict', async () => {
-            const id = runId(options.run);
+            const id = continuing(options.run);
             const dispatch = required(options.dispatch, '--dispatch');
             const parent = optional(options.parentThread, '--parent-thread');
             if (parent !== undefined) return emit(await collectCodexVerdict(process.cwd(), id, dispatch, parent));

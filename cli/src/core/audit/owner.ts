@@ -5,7 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { parseCursor, type AuditCursor } from './cursor';
-import { AuditError, CYCLE_PROTOCOL } from './schema';
+import { AuditError, CYCLE_PROTOCOL, isCliVersion } from './schema';
 import { readBounded, replaceFile, sameIdentity, type FileIdentity } from './store';
 
 export const OWNER_SCHEMA = 'awm-cycle-owner/v1';
@@ -14,6 +14,8 @@ export const MAX_SESSIONS = 64;
 
 export type RunState = 'pending' | 'moving' | 'bound' | 'closed';
 export interface Place extends FileIdentity { path: string; }
+/** La pareja que negoció el protocolo de evidencia al abrir (diseño §7). */
+export interface ProtocolPair { protocol: 'quality-evidence/v1'; cli: string; registry: { name: string; commit: string }; }
 export interface Owner {
     schema: typeof OWNER_SCHEMA;
     protocol: typeof CYCLE_PROTOCOL;
@@ -30,6 +32,8 @@ export interface Owner {
     transfer: { target: Place; branch: string | null; line: string; prefix: string } | null;
     sessions: string[];
     cursor: AuditCursor;
+    /** Ausente en una ejecución que no negoció: sigue el flujo anterior, sin sello. */
+    pair?: ProtocolPair;
 }
 export interface Checkout { root: Place; commonDir: string; repository: FileIdentity; }
 export interface RunHandle { runId: string; generation: number; state: RunState; root: string; }
@@ -44,6 +48,13 @@ export const handle = (owner: Owner): RunHandle => ({ runId: owner.runId, genera
 function parsePlace(raw: unknown): Place | undefined {
     if (!isPlain(raw) || typeof raw.path !== 'string' || !path.isAbsolute(raw.path) || typeof raw.dev !== 'string' || typeof raw.ino !== 'string') return undefined;
     return { path: raw.path, dev: raw.dev, ino: raw.ino };
+}
+
+function parsePair(raw: unknown): ProtocolPair | undefined {
+    if (!isPlain(raw) || raw.protocol !== 'quality-evidence/v1' || !isCliVersion(raw.cli) || !isPlain(raw.registry)) return undefined;
+    const { name, commit } = raw.registry;
+    if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name) || typeof commit !== 'string' || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return undefined;
+    return { protocol: 'quality-evidence/v1', cli: raw.cli, registry: { name, commit } };
 }
 
 const isBranch = (value: unknown): value is string | null => value === null || (typeof value === 'string' && value.length > 0 && value.length <= 4096);
@@ -64,8 +75,10 @@ function parseOwner(raw: unknown, runId: string): Owner | undefined {
         if (!isPlain(transfer) || !target || !isBranch(transfer.branch) || typeof transfer.line !== 'string' || typeof transfer.prefix !== 'string') return undefined;
         parsedTransfer = { target, branch: transfer.branch, line: transfer.line, prefix: transfer.prefix };
     }
+    const pair = raw.pair === undefined ? undefined : parsePair(raw.pair);
+    if (raw.pair !== undefined && pair === undefined) return undefined;
     return {
-        schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
+        ...(pair === undefined ? {} : { pair }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
         generation: generation as number, state: state as RunState, root, transfer: parsedTransfer, sessions: sessions as string[], cursor,
     };
 }

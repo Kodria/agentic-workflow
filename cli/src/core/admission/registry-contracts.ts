@@ -28,6 +28,7 @@ import { readApproval } from '../evidence/approval-record';
 import { verifyDelivery } from '../evidence/delivery';
 import { closedCycleOf, readPhaseState } from '../evidence/phase-state';
 import { markersIn } from '../evidence/plan-markers';
+import { pinnedPair, suspendedRunAt } from '../evidence/protocol';
 
 const FRAMEWORK_CONTRACTS = ['using-awm', 'writing-plans', 'development-process', 'subagent-driven-development', 'executing-plans', 'post-implementation-qa', 'post-implementation-docs', 'harness-retro', 'finishing-a-development-branch'] as const;
 const MAX_CONTRACT_BYTES = 1024 * 1024;
@@ -217,9 +218,9 @@ function registryOptOutPolicy(sensors: RunOutput | undefined): AdmissionInput['s
     catch { return undefined; }
 }
 
-/** Protocol v1: a run bound to this checkout, or a plan that declares it. */
+/** Protocol v1: a run bound to this checkout that negotiated it, or a plan that declares it. */
 function underProtocol(root: string, planPath: string | undefined): boolean {
-    if (boundRunsAt(root).length > 0) return true;
+    if (boundRunsAt(root).some(({ runId }) => pinnedPair(root, runId) !== null)) return true;
     if (planPath === undefined || !isRegularFileInside(root, planPath)) return false;
     return markersIn(fs.readFileSync(path.join(root, planPath), 'utf8')).protocol;
 }
@@ -268,6 +269,14 @@ function sealedSensors(input: AdmissionInput): { sensors: RunOutput; limited: bo
         : { sensors: { sensors: [], overall: 'not_certified', mode: sealed.mode, reason: 'sealed-admission', projectRoot, manifestPath }, limited: true };
 }
 
+/** A cycle whose CLI and registry pair changed is kept and nothing is dispatched or run for it (design 7). */
+function suspendedCycle(cwd: string): PlanDiagnostic | null {
+    const found = repoRoot(cwd);
+    const suspended = found === null ? null : suspendedRunAt(fs.realpathSync.native(found));
+    return suspended === null ? null
+        : { code: 'ADMISSION_PROTOCOL_PAIR_MISMATCH', message: `run ${suspended.runId}: ${suspended.problem}` };
+}
+
 /** One admission authority for the public command AND actual watch dispatch.
  * No empirical execution occurs before provenance/currentness/CLI-floor gates. */
 export async function admitRegistryPlan(input: AdmissionInput, dependencies: RegistryAdmissionDependencies = {}): Promise<AdmissionReport> {
@@ -304,6 +313,8 @@ export async function admitRegistryPlan(input: AdmissionInput, dependencies: Reg
         }
         return withEvidence;
     };
+    const suspended = suspendedCycle(input.cwd);
+    if (suspended !== null) return compose({ protocolDiagnostics: [suspended] });
     let currentness = input.currentness;
     let compatibilityDiagnostics: PlanDiagnostic[] | undefined;
     if (input.requireCurrent) {

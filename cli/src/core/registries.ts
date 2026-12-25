@@ -372,6 +372,8 @@ export interface RegistryManifest {
     minCliVersion?: string;
     /** Optional Context Kernel compatibility declaration (R3). */
     projectContextSchema?: 1;
+    /** Cycle protocols the content of this registry drives (e.g. `quality-evidence/v1`). Optional. */
+    protocols?: string[];
 }
 
 export function readRegistryManifest(root: string): RegistryManifest {
@@ -410,7 +412,14 @@ export function readRegistryManifest(root: string): RegistryManifest {
         }
         projectContextSchema = 1;
     }
-    return { overrides: new Set(overrides as string[]), minCliVersion, projectContextSchema };
+    const protocols = (raw as Record<string, unknown>)?.protocols;
+    if (protocols !== undefined && (!Array.isArray(protocols) || protocols.some((n) => typeof n !== 'string'))) {
+        throw new Error(`Invalid registry manifest at ${file}: "protocols" must be an array of strings`);
+    }
+    return {
+        overrides: new Set(overrides as string[]), minCliVersion, projectContextSchema,
+        ...(protocols === undefined ? {} : { protocols: protocols as string[] }),
+    };
 }
 
 export interface ProjectContextSchemaDeclaration {

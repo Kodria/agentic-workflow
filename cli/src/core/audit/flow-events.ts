@@ -9,7 +9,9 @@ const MAX_DECISIONS = 4096;
 
 const isPlain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-export interface OpenRunOptions { flow: FlowSnapshot; cliVersion: string; indexDigest: string | null; }
+import type { ProtocolPair } from './owner';
+
+export interface OpenRunOptions { flow: FlowSnapshot; cliVersion: string; indexDigest: string | null; pair?: ProtocolPair; }
 
 /** El flujo completo entra en `run.open`, en partes numeradas si no cabe en un evento. */
 export function openingEvents(options: OpenRunOptions, base: string): AuditEventInput[] {

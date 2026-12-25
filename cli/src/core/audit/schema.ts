@@ -25,7 +25,7 @@ export type AuditErrorCode =
     | 'invalid-event' | 'invalid-run' | 'run-not-found' | 'not-repository' | 'foreign-repository' | 'wrong-root'
     | 'stale-generation' | 'transfer-pending' | 'already-bound' | 'invalid-destination' | 'destination-occupied'
     | 'destination-divergent' | 'log-divergent' | 'log-missing' | 'event-conflict' | 'limit-exceeded' | 'unsafe-path'
-    | 'branch-mismatch' | 'invalid-state' | 'busy' | 'session-collision' | 'invalid-session' | 'closed' | 'io';
+    | 'branch-mismatch' | 'invalid-state' | 'busy' | 'session-collision' | 'invalid-session' | 'closed' | 'incompatible-pair' | 'io';
 
 /** Mensajes siempre estáticos o derivados del esquema: nunca llevan rutas ni valores recibidos. */
 export class AuditError extends Error {
