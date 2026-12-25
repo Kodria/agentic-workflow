@@ -11,6 +11,7 @@ import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBas
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { makeSealedRepo, SEALED_PLAN, type SealedRepo } from '../../helpers/native-fixture';
 import { approvalDigest, type Approval } from '../../../src/core/evidence/approval-record';
+import { captureWorktree } from '../../../src/core/evidence/worktree-manifest';
 import { symlinkTest } from '../../helpers/platform';
 
 const ANY_DIR = os.tmpdir();
@@ -797,6 +798,18 @@ describe('bypass delta: what already existed at the seal, and what the project i
         expect(delivery()).toMatchObject({ approved: true, canDeliver: true, commit: repo.git('rev-parse', 'HEAD') });
         repo.put(design[0], 'back\n');
         expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    // The manifest is what the disk is compared with: one that describes the edit would deliver it.
+    it('does not believe a worktree manifest rewritten to describe an edit made after the seal', () => {
+        repo = makeSealedRepo();
+        const manifest = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'worktree.json');
+        repo.put('src/app.ts', 'export const app = 2;\n');
+        expect(delivery().reasons).toEqual(['technical-change']);
+
+        fs.writeFileSync(manifest, `${JSON.stringify(captureWorktree(repo.root, repo.git('rev-parse', 'HEAD'), `docs/awm/audit/${repo.runId}.jsonl`))}\n`);
+
+        expect(delivery()).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-lost'] });
     });
 
     it('refuses the seal of another checkout and one whose policy digest is not the sealed one', () => {

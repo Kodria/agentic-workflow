@@ -6,6 +6,8 @@ import { spawnSync } from 'child_process';
 import { makeRepo, type TestRepo } from '../../core/changes/helpers';
 import { symlinkTest } from '../../helpers/platform';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { approvalDigest, type Approval } from '../../../src/core/evidence/approval-record';
+import { computeReceiptDigest, readReceipt, writeReceipt, type SensorReceipt } from '../../../src/core/changes/receipt';
 import { accreditReviews, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('sensor hook install/uninstall', () => {
@@ -358,6 +360,34 @@ describe('after a certified seal', () => {
         expect(run.status).toBe(0);
         expect(JSON.parse(run.stdout).overall).toBe('pass');
         expect(run.stderr).toContain('not bound');
+    });
+
+    it('does not deliver on a receipt rewritten after the seal, whether it still passes or not', () => {
+        expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
+        accreditReviews(repo.root, repo.runId);
+        expect(runCli(['cycle', 'seal', '--run', repo.runId], repo.root).status).toBe(0);
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
+        const head = repo.git('rev-parse', 'HEAD');
+        const read = readReceipt(repo.root, head);
+        if (!read.ok) throw new Error('no receipt');
+        const rewrite = (change: Partial<SensorReceipt>): SensorReceipt => {
+            const { digest: _digest, ...body } = { ...read.receipt, ...change } as SensorReceipt;
+            const receipt = { ...body, digest: computeReceiptDigest(body as never) } as SensorReceipt;
+            writeReceipt(repo.root, receipt);
+            return receipt;
+        };
+        const refused = { canDeliver: false, reasons: ['sensors-receipt-changed'] };
+
+        rewrite({ ranAt: '2000-01-01T00:00:00.000Z' });
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject(refused);
+
+        // A seal that names the digest of a failed receipt still does not deliver on it.
+        const failed = rewrite({ overall: 'fail' });
+        const file = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json');
+        const { digest: _sealed, ...approval } = JSON.parse(fs.readFileSync(file, 'utf8')) as Approval;
+        const altered = { ...approval, sensors: { ...approval.sensors, receiptDigest: failed.digest } } as Omit<Approval, 'digest'>;
+        fs.writeFileSync(file, `${JSON.stringify({ ...altered, digest: approvalDigest(altered) })}\n`);
+        expect(verifyDelivery(repo.root, repo.runId)).toMatchObject(refused);
     });
 
     it('delivers while the consumed receipt stands, with zero sensor processes', () => {
