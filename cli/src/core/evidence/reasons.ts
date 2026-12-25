@@ -44,6 +44,8 @@ function nextStep(reason: string, runId: string, closed: boolean): string | unde
         'sensors-manifest-unversioned': 'commit the sensor manifest and seal again',
         'sensors-mode-invalid': 'configure the sensors of this repository root (`awm sensors init`)',
         'verdicts-missing': 'complete the fidelity and quality-lens (or security) QA reviews of this commit',
+        'review-missing': 'complete at least one independent review of this commit',
+        'run-abandoned': 'the run was abandoned and is terminal: open a new run with `awm cycle open --flow <id>` and take the change through QA again',
         'verdict-pending': 'wait for the pending review to return, or reserve a new round',
         'verdict-stale': 'reserve a new QA review round on this commit',
         'verdict-blocker': 'resolve the findings and reserve a new review round',

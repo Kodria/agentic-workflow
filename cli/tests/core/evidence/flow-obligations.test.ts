@@ -1,0 +1,135 @@
+// Amendment A1, point 3: what the seal demands follows the flow frozen at `open`. Only an admitted flow that
+// declares no applicable QA step asks for less than both QA tracks, and no declaration of the agent gets there.
+import fs from 'fs';
+import path from 'path';
+import { runChangeNew } from '../../../src/commands/change';
+import { sealCycle } from '../../../src/core/evidence/approval';
+import { flowFromEvents } from '../../../src/core/audit/flow-events';
+import { readRun } from '../../../src/core/audit/read';
+import { buildEvent, serializeEvent } from '../../../src/core/audit/schema';
+import { flowStepStatus, projectFlow } from '../../../src/core/process/flow-selection';
+import {
+    accreditReview, accreditReviews, closeCycle, makeNativeRepo, makeSealedRepo, runCli, type NativeRepo, type TestFlow,
+} from '../../helpers/native-fixture';
+
+let repo: NativeRepo;
+afterEach(() => { repo.cleanup(); });
+
+const step = (id: string, phase: string, extra: Record<string, unknown> = {}) =>
+    ({ id, phase, after: [], alternatives: [], repeat: 'once', when: 'always', kind: 'required', ...extra });
+const debugging: TestFlow = {
+    id: 'systematic-debugging',
+    steps: [step('diagnose', 'debugging'), step('tdd', 'execution', { after: ['diagnose'], when: 'change.required', kind: 'conditional' })],
+};
+const withQa = (when: string): TestFlow => ({
+    id: 'reviewed-fix',
+    steps: [step('diagnose', 'debugging'), step('check', 'qa', { after: ['diagnose'], when, kind: when === 'always' ? 'required' : 'conditional' })],
+});
+/** The one review a debugging flow produces: of the code, outside the QA phase. */
+const oneReview = (root: string, runId: string): void => accreditReview(root, runId, { role: 'code-quality', phase: 'debugging', scope: 'fix' });
+
+/** A run of `flow` with its candidate committed, under a declared sensor opt-out; not reviewed. */
+function candidate(flow: TestFlow): NativeRepo {
+    repo = makeNativeRepo({ negotiated: true, branch: 'fix/x', flow });
+    fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+    fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
+    fs.writeFileSync(path.join(repo.root, 'fix.txt'), 'fixed\n');
+    repo.git('add', '-f', '.awm/sensors.json');
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'fix: the bug');
+    return repo;
+}
+const seal = (): unknown => {
+    const outcome = sealCycle(repo.root, repo.runId);
+    return outcome.status === 'sealed' ? 'sealed' : outcome.reasons;
+};
+
+describe('a flow without an applicable QA step', () => {
+    it('is sealed, certified and closed on one independent review, without the phases of the full cycle', () => {
+        const made = makeSealedRepo({ certified: true, negotiated: true, branch: 'fix/x', flow: debugging, reviews: oneReview });
+        repo = made;
+        const launched = made.spawned();
+
+        closeCycle(made);
+
+        expect(runChangeNew(repo.root, 'fix', { base: 'main' })).toMatchObject({ code: 0, stderr: '' });
+        expect(made.spawned()).toBe(launched);
+    });
+
+    it('still needs a review', () => {
+        candidate(debugging);
+
+        expect(seal()).toEqual(['review-missing']);
+    });
+
+    it('still stops at a blocker', () => {
+        candidate(debugging);
+        oneReview(repo.root, repo.runId);
+        accreditReview(repo.root, repo.runId, { role: 'security', phase: 'debugging', scope: 'fix', result: 'changes-requested' });
+
+        expect(seal()).toEqual(['verdict-blocker']);
+    });
+
+    it('still needs a review of this candidate, not of an earlier one', () => {
+        candidate(debugging);
+        oneReview(repo.root, repo.runId);
+        fs.writeFileSync(path.join(repo.root, 'fix.txt'), 'changed after the review\n');
+        repo.git('commit', '-q', '-am', 'fix: again');
+
+        expect(seal()).toEqual(['review-missing']);
+    });
+
+    it('is asked for one only when its QA step is ruled out', () => {
+        candidate(withQa('qa.required'));
+        oneReview(repo.root, repo.runId);
+
+        // Nobody has said whether QA applies: unknown demands both tracks.
+        expect(seal()).toEqual(['verdicts-missing']);
+    });
+});
+
+describe('both QA tracks stay required', () => {
+    it.each<[string, TestFlow]>([
+        ['development-process, whatever its steps', { id: 'development-process' }],
+        ['a flow with a QA step that applies', withQa('always')],
+        ['a flow whose QA step may apply', withQa('qa.required')],
+        ['a flow that could not be reconstructed (not installed)', { id: 'never-installed' }],
+    ])('for %s', (_name, flow) => {
+        candidate(flow);
+        oneReview(repo.root, repo.runId);
+
+        expect(seal()).toEqual(['verdicts-missing']);
+
+        accreditReviews(repo.root, repo.runId, 2);
+        expect(seal()).toBe('sealed');
+    });
+
+    it('when the agent declares that QA does not apply', () => {
+        candidate(withQa('qa.required'));
+        const declared = runCli(['cycle', 'observe', '--run', repo.runId], repo.root, JSON.stringify({ type: 'route', operationId: 'r1', data: { fact: 'qa.required', value: false } }));
+        expect(declared.status).toBe(0);
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '--allow-empty', '-m', 'chore: record');
+        oneReview(repo.root, repo.runId);
+
+        expect(seal()).toEqual(['verdicts-missing']);
+    });
+
+    // Guard: the consumption of verdicts already refuses a record that is not what the CLI wrote.
+    it('never seals when a line forged into the record of the run rules the QA step out', () => {
+        candidate(withQa('qa.required'));
+        const audit = path.join(repo.root, 'docs', 'awm', 'audit', `${repo.runId}.jsonl`);
+        // A route that claims to come from the CLI, which the flow would otherwise believe.
+        const seq = readRun(repo.root, repo.runId).events.length + 1;
+        const forged = buildEvent(repo.runId, 'cli', { type: 'route', producer: 'cli', operationId: 'forged', data: { fact: 'qa.required', value: false } },
+            { ts: new Date().toISOString(), branch: 'fix/x', commit: null, seq });
+        fs.appendFileSync(audit, serializeEvent(forged));
+        const flow = flowFromEvents(readRun(repo.root, repo.runId).events)!;
+        expect(flowStepStatus(projectFlow(flow), 'check').status).toBe('not-applicable');
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'chore: record');
+        oneReview(repo.root, repo.runId);
+
+        expect(seal()).not.toBe('sealed');
+    });
+});

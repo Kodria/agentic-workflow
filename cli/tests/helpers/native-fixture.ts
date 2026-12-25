@@ -55,9 +55,21 @@ export function installRegistry(repo: AuditRepo, manifest: Record<string, unknow
     };
 }
 
+/** A flow the baseline registry declares for a test, on top of the stub every run already has. */
+export interface TestFlow { id: string; steps?: unknown[]; }
+
+function installFlow(registry: InstalledRegistry, flow: TestFlow): void {
+    if (flow.steps === undefined) return;
+    const skill = path.join(registry.dir, 'skills', flow.id);
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, 'SKILL.md'), `---\nname: ${flow.id}\ndescription: flow\n---\n\n<!-- AWM:FLOW v1 -->\n`
+        + `${JSON.stringify({ flowId: flow.id, revision: 1, steps: flow.steps })}\n<!-- /AWM:FLOW -->\n`);
+    registry.publish({ protocols: [PROTOCOL] });
+}
+
 /** `awm cycle open` as the controller runs it. */
-export function openCycle(root: string): { runId: string; protocol: string | null } {
-    const opened = runCli(['cycle', 'open', '--flow', 'development-process'], root);
+export function openCycle(root: string, flow = 'development-process'): { runId: string; protocol: string | null } {
+    const opened = runCli(['cycle', 'open', '--flow', flow], root);
     if (opened.status !== 0) throw new Error(`open failed: ${opened.stderr}`);
     return JSON.parse(opened.stdout) as { runId: string; protocol: string | null };
 }
@@ -66,7 +78,7 @@ export function openCycle(root: string): { runId: string; protocol: string | nul
  * Isolated repository with a run bound to the main checkout or to a linked worktree. `negotiated` installs a registry
  * that declares the protocol and opens the run through the CLI, which pins the pair.
  */
-export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean; branch?: string; beforeOpen?: (repo: ReturnType<typeof makeAuditRepo>) => void;
+export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean; branch?: string; flow?: TestFlow; beforeOpen?: (repo: ReturnType<typeof makeAuditRepo>) => void;
     /** Runs between `open` and `bind`; a path it returns is bound instead of the main checkout. */
     beforeBind?: (repo: ReturnType<typeof makeAuditRepo>) => string | void;
 } = {}): NativeRepo & { registry?: InstalledRegistry } {
@@ -75,7 +87,8 @@ export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean
     if (options.branch) repo.git('checkout', '-q', '-b', options.branch);
     options.beforeOpen?.(repo);
     const registry = options.negotiated ? installRegistry(repo) : undefined;
-    const { runId } = registry ? openCycle(repo.root) : openRun(repo.root, openOptions());
+    if (registry && options.flow) installFlow(registry, options.flow);
+    const { runId } = registry ? openCycle(repo.root, options.flow?.id) : openRun(repo.root, openOptions());
     const chosen = options.beforeBind?.(repo);
     const bound = chosen ?? (options.linked ? repo.worktree('feature') : repo.root);
     bindRun(repo.root, runId, bound);
@@ -154,16 +167,21 @@ export function tempConfig(prefix: string): string {
 
 /** Both QA tracks over the current candidate, accredited through the real reservation and settlement path. */
 export function accreditReviews(root: string, runId: string, round = 1): void {
-    for (const role of ['fidelity', 'quality-lens']) {
-        const dispatchId = reserveDispatch(root, runId, {
-            kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'qa', phase: 'qa', role, implementers: ['parent'], round,
-        }).dispatchId;
-        settleReturn(root, runId, {
-            provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
-            source: 'codex-thread-read', returned: assessReturn(block(dispatchId)), fingerprint: messageDigest(block(dispatchId)),
-            conflict: false, interrupted: false,
-        });
-    }
+    for (const role of ['fidelity', 'quality-lens']) accreditReview(root, runId, { role, round });
+}
+
+/** One review of the current candidate, accredited through the real reservation and settlement path. */
+export function accreditReview(root: string, runId: string, review: {
+    role: string; phase?: string; scope?: string; round?: number; implementers?: string[]; result?: 'clean' | 'changes-requested';
+}): void {
+    const { role, phase = 'qa', scope = 'qa', round = 1, implementers = ['parent'], result = 'clean' } = review;
+    const dispatchId = reserveDispatch(root, runId, { kind: 'review', provider: 'codex', sessionId: 'controller', scope, phase, role, implementers, round }).dispatchId;
+    const returned = block(dispatchId, result, result === 'clean' ? [] : ['F-1']);
+    settleReturn(root, runId, {
+        provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
+        source: 'codex-thread-read', returned: assessReturn(returned), fingerprint: messageDigest(returned),
+        conflict: false, interrupted: false,
+    });
 }
 
 export const SEALED_PLAN = 'docs/plans/feature.md';
@@ -188,8 +206,11 @@ export function makeSealedRepo(options: {
     branch?: string;
     /** Leaves the run record untracked until the closure, as a controller that commits exact paths does. */
     untrackedRecord?: boolean;
+    flow?: TestFlow;
+    /** The reviews of the candidate; both QA tracks unless replaced. */
+    reviews?: (root: string, runId: string) => void;
 } = {}): SealedRepo {
-    const repo = makeNativeRepo({ negotiated: options.negotiated, branch: options.branch });
+    const repo = makeNativeRepo({ negotiated: options.negotiated, branch: options.branch, flow: options.flow });
     const counter = path.join(repo.home, 'sensor-launches');
     const write = (file: string, content: string): void => {
         fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
@@ -226,7 +247,7 @@ export function makeSealedRepo(options: {
         const run = runCli(['sensors', 'run'], repo.root);
         if (run.status !== 0 || JSON.parse(run.stdout).overall !== 'pass') throw new Error(`no receipt: ${run.stdout}${run.stderr}`);
     }
-    accreditReviews(repo.root, repo.runId);
+    (options.reviews ?? accreditReviews)(repo.root, repo.runId);
     const sealed = sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN });
     if (sealed.status !== 'sealed') throw new Error(`fixture not sealed: ${sealed.reasons.join(', ')}`);
     return built;

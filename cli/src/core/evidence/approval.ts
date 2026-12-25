@@ -22,6 +22,7 @@ import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
+import { projectFlow } from '../process/flow-selection';
 import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
@@ -108,10 +109,20 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
 }
 
 /**
- * Sin journal rigen los recibos nativos (diseño §3.2): las dos pistas de QA sobre el candidato
- * actual, ninguna obligación de QA vencida, identidades distintas y ningún bloqueo.
+ * Si el flujo congelado al abrir exige las dos pistas de QA (enmienda A1, punto 3). Solo las relaja un
+ * flujo admitido distinto de `development-process` sin ningún paso de fase `qa` aplicable ni de
+ * aplicabilidad desconocida. Un registro alterado no llega a sellar: sus dictámenes no se consumen.
  */
-function nativeVerdicts(root: string, runId: string): { reasons: string[]; verdicts: SealedVerdict[] } {
+function requiresQaTracks(flow: ReturnType<typeof flowFromEvents>): boolean {
+    if (flow === undefined || flow.state !== 'selected' || flow.flowId === 'development-process') return true;
+    return projectFlow(flow).steps.some((step) => step.phase === 'qa' && step.status !== 'not-applicable' && step.status !== 'excepted');
+}
+
+/**
+ * Sin journal rigen los recibos nativos (diseño §3.2): sobre el candidato actual, las dos pistas de QA
+ * (`qaTracks`) o al menos un dictamen; ninguna obligación de QA vencida, identidades distintas y ningún bloqueo.
+ */
+function nativeVerdicts(root: string, runId: string, qaTracks: boolean): { reasons: string[]; verdicts: SealedVerdict[] } {
     const records = reviewsOf(root, runId);
     const reasons = new Set<string>();
     const current: DispatchRecord[] = [];
@@ -133,7 +144,10 @@ function nativeVerdicts(root: string, runId: string): { reasons: string[]; verdi
     if (current.some((record) => record.identity === null || implementers.has(record.identity))) reasons.add('identity-not-distinct');
     const fidelity = current.filter((record) => FIDELITY.includes(record.role));
     const quality = current.filter((record) => QUALITY_TRACK.includes(record.role));
-    if (fidelity.length === 0 || quality.length === 0) {
+    if (!qaTracks) {
+        // Un dictamen adverso o pendiente ya dice lo que falta.
+        if (current.length === 0 && reasons.size === 0) reasons.add('review-missing');
+    } else if (fidelity.length === 0 || quality.length === 0) {
         if (!reasons.has('verdict-stale')) reasons.add('verdicts-missing');
     } else if (!fidelity.some((first) => quality.some((second) => second.identity !== first.identity))) reasons.add('identity-not-distinct');
     const order = sliceOrder(current);
@@ -260,10 +274,12 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
     if (!tree) return { reasons: ['git-unavailable'] };
 
     const events = readRun(root, runId).events;
+    const flow = flowFromEvents(events);
     const bound = [...events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
     const journal = journalAuthority(root);
     const planned = planFor(root, base, options.plan, bound ?? null, journal.planRef, commit);
-    const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] } : nativeVerdicts(root, runId);
+    const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] }
+        : nativeVerdicts(root, runId, requiresQaTracks(flow));
     const sensors = sensorsFor(root, runId, commit);
     const policy = policyAt(root, commit);
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
@@ -282,7 +298,6 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
         return { reasons, paths };
     }
 
-    const flow = flowFromEvents(events);
     return {
         reasons: [], bound: bound ?? null,
         draft: {
