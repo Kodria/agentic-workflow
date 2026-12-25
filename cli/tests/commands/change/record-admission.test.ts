@@ -1,7 +1,9 @@
 // S11 (QA-06, PRO-01): what the delivery would refuse afterwards is refused before the record is written.
 import fs from 'fs';
 import path from 'path';
-import { runChangeNew } from '../../../src/commands/change';
+import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
+import { applyRecord } from '../../../src/core/evidence/finish';
+import { bytesDigest } from '../../../src/core/evidence/write-policy';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import { closeCycle, makeSealedRepo, sealRework, type SealedRepo } from '../../helpers/native-fixture';
@@ -64,4 +66,33 @@ it('refuses to refresh a record the delivery base already carries, leaving its b
     expect(refreshed.stderr).toContain('awm change new <slug>');
     expect(records()).toEqual(before);
     expect(create('legit')).toMatchObject({ code: 0, stderr: '' });
+});
+
+it('refuses a narrative under a base whose derived fields the record does not hold, before writing', () => {
+    certified({ beforeSeal: (built) => {
+        built.git('branch', 'parent', 'HEAD');
+        built.put('src/other.ts', 'export const other = 2;\n');
+        built.snapshot('fix: another file');
+    } });
+    repo.git('tag', 'v-parent', 'parent');
+    expect(create('feature', { base: 'parent' })).toMatchObject({ code: 0, stderr: '' });
+    const before = read();
+    const apply = (base: string) => applyRecord(repo.root, repo.runId, { path: record, priorDigest: bytesDigest(Buffer.from(read())), content: filled() }, base);
+
+    const refused = apply('main');
+
+    expect(refused).toMatchObject({ status: 'rejected', reasons: ['record-base-mismatch'] });
+    const next = (refused as { details: Array<{ next: string }> }).details[0].next;
+    expect(next).toMatch(/type, scope, semver, modules/);
+    expect(next).toContain('awm change new feature --refresh --base main');
+    expect(read()).toBe(before);
+    // Any name of the base the record was derived from is that base.
+    expect(apply(repo.git('rev-parse', 'parent'))).toMatchObject({ status: 'applied' });
+    repo.put(record, before);
+    expect(apply('v-parent')).toMatchObject({ status: 'applied' });
+    // And the way the refusal names leads out.
+    expect(create('feature', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
+    expect(apply('main')).toMatchObject({ status: 'applied' });
+    narrate();
+    expect(runChangeValidate(repo.root, undefined, { base: 'main', strict: true })).toMatchObject({ code: 0 });
 });

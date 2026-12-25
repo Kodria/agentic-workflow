@@ -12,12 +12,13 @@ import { operationOf } from '../audit/events';
 import { neverBound, readOwner, samePlace, type Checkout, type Owner } from '../audit/owner';
 import { AUDIT_DIR, AuditError, isRunId } from '../audit/schema';
 import { changedFiles, currentBranch, headSha, isAncestor, isSafeRef, mergeBase as mergeBaseWith, runGit } from '../changes/git';
+import { deriveFields } from '../changes/derive';
 import { deliveryBase, resolveRange } from '../changes/range';
 import { loadFrontmatter, RECORD_FILE_RE, splitRecord } from '../changes/parse';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { readRecord, replaceRecord, unchangedSince } from '../changes/record-io';
 import { esc, isObj } from '../changes/text-safety';
-import { BODY_HEADINGS, MAX_RECORD_BYTES, RECORD_DIR, type ChangeRecord, type Diagnostic } from '../changes/types';
+import { BODY_HEADINGS, DERIVED_KEYS, MAX_RECORD_BYTES, RECORD_DIR, type ChangeRecord, type Diagnostic } from '../changes/types';
 import { validateRecordShape } from '../changes/validate-shape';
 import { detectBranch } from '../ledger/store';
 import { probeAudit } from '../ledger/retro';
@@ -471,6 +472,15 @@ export function applyRecord(cwd: string, runId: string, raw: unknown, base?: str
     if (protectedParts.length > 0) return rejected('record-protected-field', [patch.path], protectedParts.join(', '));
     const problems = validateRecordShape(name, patch.content, { root }).diagnostics.filter((d) => d.code !== 'pending-content');
     if (problems.length > 0) return rejected('record-invalid', [patch.path], [...new Set(problems.map((d) => d.code))].join(', '));
+    // `change validate` exigirá con esta base lo que ella deriva: escribir la narrativa de otra solo aplazaría el rechazo.
+    const derived = deriveFields(root, mergeBase, range.head);
+    if (!derived.ok) return refused(derived.diagnostic.code, derived.diagnostic.message);
+    const other = DERIVED_KEYS.filter((key) => JSON.stringify(after.front[key]) !== JSON.stringify(derived.fields[key]));
+    if (other.length > 0) {
+        const named = base === undefined ? '' : ` --base ${esc(base)}`;
+        return refused('record-base-mismatch', `this delivery base derives another ${other.join(', ')} than the record holds`,
+            `pass the \`--base\` the record was derived from, or refresh it first with \`awm change new ${name.slice(11, -3)} --refresh${named}\``);
+    }
     const risks = after.front.risks;
     if (cycleWarnings(root, runId).length > 0 && (!Array.isArray(risks) || risks.filter((risk) => risk === auditNotice(runId)).length !== 1)) {
         return rejected('audit-notice', [patch.path], auditNotice(runId));
