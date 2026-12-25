@@ -6,7 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
-import { readOwner, samePlace } from '../audit/owner';
+import { readOwner, samePlace, type Checkout } from '../audit/owner';
 import { readRun } from '../audit/read';
 import { isRunId } from '../audit/schema';
 import { safeDirectory } from '../audit/store';
@@ -37,24 +37,39 @@ function rootOf(cwd: string): string {
     }
 }
 
+/** Lo que se pregunta a Git una sola vez por lectura: el lector corre tras cada edición. */
+interface Git { checkout: () => Checkout; heads: () => Set<string>; head: () => string | null; }
+
+function once<T>(ask: () => T): () => T {
+    let answer: { value: T } | undefined;
+    return () => (answer ??= { value: ask() }).value;
+}
+
+const gitAt = (root: string): Git => ({
+    checkout: once(() => checkoutAt(root)),
+    heads: once(() => new Set((runGit(root, ['for-each-ref', '--format=%(refname)', 'refs/heads']) ?? '').split('\n'))),
+    head: once(() => headSha(root)),
+});
+
 /**
  * Un sello cuya rama ya no existe sigue siendo de este checkout si es la misma línea renombrada:
  * HEAD contiene el commit sellado y todavía no ha llegado a la base. Entregado (por merge o squash)
  * o ajeno, es historia de otro trabajo. Sin sello legible con que comprobarlo, sigue rigiendo.
  */
-function renamedSeal(root: string, runId: string, branch: string): boolean {
-    if (runGit(root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]) !== null) return false;
+function renamedSeal(root: string, runId: string, branch: string, git: Git): boolean {
+    const gone = (): boolean => !git.heads().has(`refs/heads/${branch}`);
     const directory = safeDirectory(root, [...CYCLES, runId], false);
     if (directory === null) return false;
     let commit: string | undefined;
     try {
+        // Primero el estado: un ciclo cerrado o activo no necesita preguntar nada.
         const state = phaseIn(directory, runId);
-        if (state !== 'sealing' && state !== 'sealed') return false;
+        if ((state !== 'sealing' && state !== 'sealed') || !gone()) return false;
         commit = readApproval(root, runId)?.commit;
     } catch {
-        return true;
+        return gone();
     }
-    const head = headSha(root);
+    const head = git.head();
     if (commit === undefined || head === null) return true;
     if (!isAncestor(root, commit, head)) return false;
     const base = resolveBaseCommit(root);
@@ -65,18 +80,18 @@ function renamedSeal(root: string, runId: string, branch: string): boolean {
  * Las ejecuciones reservadas en este checkout bajo otra rama: su fase es de aquel trabajo, no del
  * actual. Sin rama en alguno de los dos lados, o sin reserva legible, no se descarta ninguna.
  */
-function otherBranchRuns(root: string): Set<string> {
+function otherBranchRuns(root: string, git: Git): Set<string> {
     const others = new Set<string>();
     try {
         const branch = currentBranch(root);
-        const checkout = checkoutAt(root);
+        const checkout = git.checkout();
         const cycles = cyclesDir(checkout, false);
         if (branch === null || cycles === null) return others;
         for (const runId of fs.readdirSync(cycles).filter(isRunId)) {
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
                 if (owner !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)
-                    && !renamedSeal(root, runId, owner.branch)) others.add(runId);
+                    && !renamedSeal(root, runId, owner.branch, git)) others.add(runId);
             } catch { /* una reserva ilegible no descarta nada */ }
         }
     } catch { /* fuera de un repositorio no hay reservas */ }
@@ -99,9 +114,9 @@ function storedStates(root: string, others: ReadonlySet<string>): Map<string, St
 interface OpenRun { runId: string; base: string | null; pending: boolean; }
 
 /** Las ejecuciones reservadas en este checkout, sin cerrar y sin un estado que ya las dé por cerradas. */
-function openRuns(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>): OpenRun[] {
+function openRuns(states: Map<string, StoredState>, others: ReadonlySet<string>, git: Git): OpenRun[] {
     try {
-        const checkout = checkoutAt(root);
+        const checkout = git.checkout();
         const cycles = cyclesDir(checkout, false);
         if (cycles === null) return [];
         return fs.readdirSync(cycles).flatMap((runId) => {
@@ -122,9 +137,9 @@ function openRuns(root: string, states: Map<string, StoredState>, others: Readon
  * El plan que la ejecución nombra: su último `plan.bound`. Si su auditoría no está aquí o no se
  * lee, no nombra ninguno: el archivo de auditoría no decide por sí mismo el estado.
  */
-function namedPlan(root: string, runId: string): string | null {
+function namedPlan(root: string, runId: string, git: Git): string | null {
     try {
-        const bound = [...readRun(root, runId).events].reverse().find((event) => event.type === 'plan.bound');
+        const bound = [...readRun(root, runId, git.checkout()).events].reverse().find((event) => event.type === 'plan.bound');
         return (bound?.data.planRef as string | undefined) ?? null;
     } catch {
         return null;
@@ -136,15 +151,15 @@ function namedPlan(root: string, runId: string): string | null {
  * abierta más reciente (abrir otra no levanta lo que la vinculada congela). Sin reserva
  * legible, el estado `active`.
  */
-function currentRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>): (OpenRun & { plan: string | null }) | null {
-    const open = openRuns(root, states, others);
+function currentRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>, git: Git): (OpenRun & { plan: string | null }) | null {
+    const open = openRuns(states, others, git);
     if (open.length === 0) {
         const active = [...states].find(([, state]) => state === 'active');
         return active ? { runId: active[0], base: null, pending: false, plan: null } : null;
     }
-    const opened = (run: OpenRun): string => String(readRun(root, run.runId).events[0]?.ts);
+    const opened = (run: OpenRun): string => String(readRun(root, run.runId, git.checkout()).events[0]?.ts);
     const run = open.find((one) => !one.pending) ?? [...open].sort((left, right) => opened(right).localeCompare(opened(left)))[0];
-    return { ...run, plan: namedPlan(root, run.runId) };
+    return { ...run, plan: namedPlan(root, run.runId, git) };
 }
 
 /** Las marcas de un plan en el árbol, o `null` si no es un archivo legible dentro del checkout. */
@@ -182,9 +197,9 @@ function branchBase(root: string): string | null {
 }
 
 /** Si alguna ejecución con sello guardado nombra el plan: el sello vale para su ciclo, no para otro. */
-function sealedFor(root: string, states: Map<string, StoredState>, plan: string): boolean {
+function sealedFor(root: string, states: Map<string, StoredState>, plan: string, git: Git): boolean {
     return [...states].some(([runId, state]) => {
-        return state !== 'active' && (sealedPlan(root, runId) === plan || namedPlan(root, runId) === plan);
+        return state !== 'active' && (sealedPlan(root, runId) === plan || namedPlan(root, runId, git) === plan);
     });
 }
 
@@ -209,7 +224,7 @@ function baseTip(root: string): string | null {
  * Con una ejecución abierta gobierna el plan que nombra (sin nombre, los marcados desde que se
  * abrió). Cualquier marca suya sin sello es `recovery`: no se ha probado de dónde salió.
  */
-function underRun(root: string, states: Map<string, StoredState>, run: OpenRun & { plan: string | null }): PhaseReading {
+function underRun(root: string, states: Map<string, StoredState>, run: OpenRun & { plan: string | null }, git: Git): PhaseReading {
     const since = (): string[] => markedSince(root, run.base ?? branchBase(root));
     if (run.plan === null) {
         const tip = baseTip(root);
@@ -220,21 +235,21 @@ function underRun(root: string, states: Map<string, StoredState>, run: OpenRun &
     if (markers === null) return (markedAt(root, 'HEAD', run.plan) && !markedAt(root, run.base, run.plan)) || since().length > 0 ? frozen('recovery') : { frozen: false };
     if (!markers.qa) return { frozen: false };
     // Marca heredada de un ciclo que ya cerró con su sello, anterior a esta ejecución.
-    return markedAt(root, run.base, run.plan) && sealedFor(root, states, run.plan) ? { frozen: false } : frozen('recovery');
+    return markedAt(root, run.base, run.plan) && sealedFor(root, states, run.plan, git) ? { frozen: false } : frozen('recovery');
 }
 
 /**
  * Si este checkout guarda, o guardó, un ciclo al que pueda pertenecer el plan: un directorio de ciclo
  * o una reserva suya que no sea de otra rama, o de cualquier rama si sella o nombra ese plan.
  */
-function holdsCycle(root: string, others: ReadonlySet<string>, plan: string): boolean {
-    const names = (runId: string): boolean => sealedPlan(root, runId) === plan || namedPlan(root, runId) === plan;
+function holdsCycle(root: string, others: ReadonlySet<string>, plan: string, git: Git): boolean {
+    const names = (runId: string): boolean => sealedPlan(root, runId) === plan || namedPlan(root, runId, git) === plan;
     const cycles = safeDirectory(root, CYCLES, false);
     if (cycles !== null) {
         const found = fs.readdirSync(cycles);
         if (found.length === 0 || found.some((name) => !others.has(name) || names(name))) return true;
     }
-    const checkout = checkoutAt(root);
+    const checkout = git.checkout();
     const reservations = cyclesDir(checkout, false);
     if (reservations === null) return false;
     return fs.readdirSync(reservations).filter(isRunId).some((runId) => {
@@ -250,15 +265,15 @@ function holdsCycle(root: string, others: ReadonlySet<string>, plan: string): bo
  * sin sello es `recovery` donde hubo un ciclo; donde nunca lo hubo (un clon, CI) no hay sello perdido
  * que proteger: calla el hook y deniega la entrega, pero deja pedir la verificación.
  */
-function withoutRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>): PhaseReading {
+function withoutRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>, git: Git): PhaseReading {
     let legacy = false;
     let unproven = false;
     const listings: Listings = new Map();
     for (const plan of repoRoot(root) === null ? [] : markedSince(root, branchBase(root), listings)) {
-        if (sealedFor(root, states, plan)) continue;
+        if (sealedFor(root, states, plan, git)) continue;
         // El protocolo nuevo registra el sello antes de marcar, y una marca sin commit no acredita procedencia.
         if (markersOf(root, plan, listings)?.protocol === true) {
-            if (holdsCycle(root, others, plan)) return frozen('recovery');
+            if (holdsCycle(root, others, plan, git)) return frozen('recovery');
             unproven = true;
         } else if (markedAt(root, 'HEAD', plan)) legacy = true;
         else unproven = true;
@@ -278,13 +293,14 @@ export function readPhaseState(cwd: string): PhaseReading {
     }
     try {
         const root = rootOf(cwd);
-        const others = otherBranchRuns(root);
+        const git = gitAt(root);
+        const others = otherBranchRuns(root, git);
         const states = storedStates(root, others);
         const stored = new Set(states.values());
         if (stored.has('sealing')) return frozen('sealing');
         if (stored.has('sealed')) return frozen('sealed');
-        const run = currentRun(root, states, others);
-        return run === null ? withoutRun(root, states, others) : underRun(root, states, run);
+        const run = currentRun(root, states, others, git);
+        return run === null ? withoutRun(root, states, others, git) : underRun(root, states, run, git);
     } catch {
         return frozen('recovery');
     }

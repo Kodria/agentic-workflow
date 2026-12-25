@@ -23,10 +23,11 @@ export interface RunRead {
  * Registro y log se toman juntos bajo el lock de la ejecución, para no ver una
  * escritura a medias; el contenido se interpreta ya sin lock.
  */
-export function readRun(cwd: string, runId: string): RunRead {
+export function readRun(cwd: string, runId: string, known?: Checkout): RunRead {
     return sanitized(() => {
         const relative = auditRelativePath(runId);
-        const checkout = checkoutAt(cwd);
+        // Quien ya resolvió el checkout lo pasa: resolverlo cuesta dos procesos de Git por ejecución.
+        const checkout = known ?? checkoutAt(cwd);
         const directory = safeDirectory(checkout.commonDir, ['awm', 'cycles', runId], false);
         const snapshot = () => {
             const record = directory === null ? null : readOwner(directory, runId);

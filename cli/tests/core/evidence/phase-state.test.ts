@@ -4,7 +4,7 @@ import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/a
 import { writeApproval } from '../../helpers/approval-fixture';
 import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
 import { makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
-import { bad, posixOnly } from '../changes/helpers';
+import { bad, posixOnly, spyOnGit } from '../changes/helpers';
 
 const OLD = '11111111-1111-4111-8111-111111111111';
 const QA = '<!-- awm-qa-complete: 2026-12-24 -->';
@@ -287,6 +287,39 @@ describe('cycle freeze reader (design 6.2)', () => {
         mark(NEW, 'work', QA);
         expect(phase()).toEqual(UNPROVEN);
         expect(launchBlock(repo.root)).toBeNull();
+    });
+
+    // The reader runs after every edit: runs of other work must not each cost a git process.
+    describe('its cost does not grow with the runs of other branches', () => {
+        const foreign = (name: string, ending: 'closed' | 'sealed'): void => {
+            repo.git('checkout', '-q', '-b', name);
+            const runId = execute('docs/plans/foreign.md');
+            repo.git('add', '-A'); repo.git('commit', '-q', '-m', name);
+            closeRun(repo.root, runId);
+            state(ending, runId);
+            repo.git('checkout', '-q', 'main');
+            repo.git('branch', '-q', '-D', name);
+        };
+        const spawns = (): number => {
+            const git = spyOnGit();
+            try { phase(); return git.calls.length; } finally { git.restore(); }
+        };
+
+        it.each([
+            ['nothing marked', 'closed' as const, false], ['a marked plan', 'closed' as const, true], ['seals of deleted branches', 'sealed' as const, false],
+        ])('with %s', (_name, ending, marked) => {
+            foreign('feat/one', ending);
+            if (marked) mark('docs/plans/here.md', QA, PROTOCOL);
+            const one = spawns();
+            for (const name of ['feat/two', 'feat/three', 'feat/four', 'feat/five']) {
+                // The marked plan is this branch's own and stays out of the foreign commits.
+                if (marked) fs.rmSync(path.join(repo.root, 'docs', 'plans', 'here.md'));
+                foreign(name, ending);
+                if (marked) mark('docs/plans/here.md', QA, PROTOCOL);
+            }
+
+            expect(spawns()).toBeLessThanOrEqual(one);
+        });
     });
 
     describe('the branch of a sealed run', () => {
