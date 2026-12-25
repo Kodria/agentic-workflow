@@ -894,6 +894,55 @@ describe('retro transition: warning vs error', () => {
     expect(markers()).toBe(0);
   });
 
+  // Item: with the record intact on disk, what gets versioned must still be a copy the CLI left after the seal.
+  const linesOf = (content: string): string[] => content.split(/(?<=\n)/);
+  const beforeSeal = (content: string): string => {
+    const lines = linesOf(content);
+    return lines.slice(0, lines.findIndex((line) => line.includes('"qa.approved"'))).join('');
+  };
+  /** Versions `copy` as the record and puts the real one back on disk. */
+  const version = (copy: string, how: 'staged' | 'committed'): void => {
+    const intact = fs.readFileSync(audit(), 'utf8');
+    fs.writeFileSync(audit(), copy);
+    repo.git('add', '-f', audit());
+    if (how === 'committed') repo.git('commit', '-q', '-m', 'chore: record');
+    fs.writeFileSync(audit(), intact);
+  };
+  const foreign = () => ({ canDeliver: false, reasons: ['audit-foreign'], details: [{ paths: [`docs/awm/audit/${repo.runId}.jsonl`] }] });
+
+  const copies: Array<[string, (content: string) => string]> = [
+    ['empty', () => ''],
+    ['cut inside a line', (content) => content.slice(0, -10)],
+    ['cut before the seal', beforeSeal],
+  ];
+  describe.each(['staged', 'committed'] as const)('a %s copy of an intact record', (how) => {
+    test.each(copies)('%s is refused by name', (_name, cut) => {
+      const copy = cut(fs.readFileSync(audit(), 'utf8'));
+      version(copy, how);
+
+      expect(verifyDelivery(repo.root, repo.runId)).toMatchObject(foreign());
+      expect(finish()).toMatchObject({ status: 'rejected', retroComplete: false });
+      expect(markers()).toBe(0);
+    });
+
+    test('left behind by later events of the CLI is accepted', () => {
+      version(fs.readFileSync(audit(), 'utf8'), how);
+
+      expect(finish()).toMatchObject({ status: 'applied', retroComplete: true });
+      expect(retroEvents()).toHaveLength(1);
+      expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
+    });
+
+    test('shorter than the copy already committed is refused', () => {
+      const earlier = fs.readFileSync(audit(), 'utf8');
+      finish();
+      version(fs.readFileSync(audit(), 'utf8'), 'committed');
+      version(earlier, how);
+
+      expect(verifyDelivery(repo.root, repo.runId)).toMatchObject(foreign());
+    });
+  });
+
   test('an audit path that cannot be used warns as unavailable', () => {
     fs.rmSync(audit());
     fs.mkdirSync(audit());

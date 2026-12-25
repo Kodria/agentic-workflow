@@ -290,6 +290,8 @@ Los marcadores son únicos, de formato exacto y específicos de fase. Contrastar
 
 **Precisión del 25-12-2026 (S10, pendiente de auditoría).** Tras la marca de QA, las de docs y retro se añaden en el orden en que se termina cada fase. La entrega acepta los dos órdenes, con una marca de cada fase como mucho.
 
+**Precisión del 25-12-2026 (S10, pendiente de auditoría).** Una copia del registro de auditoría indexada o confirmada después del sello se admite si son líneas enteras de lo que escribió el CLI, llega al menos al evento `qa.approved` del sello y no acorta la copia anterior. Puede ir por detrás del disco, porque el CLI sigue anexando. Que el registro entregado esté completo le corresponde al cierre (§6.4).
+
 **Retro.** Consultar solo existencia segura y tamaño positivo antes de añadir los eventos de retro. Ante ausencia, error o cero bytes, guardar un código de aviso una vez en el estado operativo independiente del archivo de auditoría para trasladarlo a `risks` cuando exista registro. No parsear la auditoría para esta comprobación. Fallar al archivar hallazgos operativos sí impide el marcador. Reanudar con la misma clave. Nunca reponer evidencia ejecutando sensores.
 
 **Precisión del 25-12-2026 (S10, pendiente de auditoría).** Lo anotado después de creado el archivo de la ejecución se añade a ese mismo archivo. Antes se aparta en el temporal propio `.awm/ledger/<rama-segura>-<runId>.pending`, que desaparece al añadirse, para no perder una línea escrita mientras tanto. Un registro de auditoría que no se puede leer solo avisa (`audit-unavailable`) en la retro; la entrega lo sigue rechazando como `audit-unreadable`.

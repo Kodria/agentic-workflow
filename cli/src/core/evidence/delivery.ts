@@ -88,11 +88,39 @@ function planProblem(root: string, approval: Approval, change: Change): string |
     return markedPlanProblem(sealed, current, qa);
 }
 
+/** Hasta dónde llegaba el registro al sellar: el final del evento que aprobó ese commit. */
+function sealedLength(written: string, commit: string): number {
+    let end = 0;
+    for (const line of written.split(/(?<=\n)/)) {
+        end += line.length;
+        const event = JSON.parse(line) as { type?: string; data?: { identity?: string } };
+        if (event.type === 'qa.approved' && event.data?.identity === commit) return end;
+    }
+    // Un sello que no pudo anotarse no fija más suelo que no estar vacío.
+    return 1;
+}
+
+/**
+ * Una copia indexada o confirmada del registro: líneas enteras de lo que el CLI escribió, hasta el
+ * sello al menos y sin acortar la copia anterior. Puede ir por detrás del disco: el CLI sigue anexando.
+ */
+function isRecordCopy(root: string, change: Change, written: string, floor: number): boolean {
+    const current = versionOf(root, change);
+    const previous = change.oldMode === '000000' ? ''
+        : versionOf(root, { ...change, source: change.source === '' ? 'HEAD' : `${change.source}^` });
+    return current !== null && previous !== null && current.endsWith('\n') && current.length >= floor && written.startsWith(current)
+        && !(written.startsWith(previous) && current.length < previous.length);
+}
+
 function authorized(root: string, approval: Approval, policy: PolicyReading, records: Set<string>): (change: Change) => string | null {
     const plan = approval.plan?.ref ?? null;
     const audit = `${AUDIT_DIR}/${approval.runId}.jsonl`;
     let written: string | null = null;
-    try { written = writtenContent(checkoutAt(root), approval.runId); } catch { /* sin custodia no se descuenta */ }
+    let floor = 1;
+    try {
+        written = writtenContent(checkoutAt(root), approval.runId);
+        if (written !== null) floor = sealedLength(written, approval.commit);
+    } catch { /* sin custodia no se descuenta */ }
     return (change) => {
         // Lo que no se lee no se puede dar por bueno: se rechaza con su propio motivo.
         if (change.file === audit && change.newMode === UNREADABLE) return 'audit-unreadable';
@@ -101,9 +129,10 @@ function authorized(root: string, approval: Approval, policy: PolicyReading, rec
         if (!regular || (change.oldMode === '000000' ? change.newMode !== '100644' : change.oldMode !== change.newMode)) return 'forbidden-change';
         if (change.file === plan) return planProblem(root, approval, change);
         if (change.file === audit) {
+            if (change.source !== null) return written !== null && isRecordCopy(root, change, written, floor) ? null : 'audit-foreign';
             const current = versionOf(root, change);
-            // Vacío y sin versionar no aporta nada: es un registro perdido, que la retro avisa. Vaciar el versionado no.
-            const lost = current === '' && change.oldMode === '000000' && change.source === null;
+            // Vacío y sin versionar no aporta nada: es un registro perdido, que la retro avisa.
+            const lost = current === '' && change.oldMode === '000000';
             return lost || (current !== null && written !== null && written.startsWith(current)) ? null : 'audit-foreign';
         }
         // Un solo Change Record, nuevo respecto del sello.
