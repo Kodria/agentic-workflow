@@ -4,6 +4,7 @@ import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/a
 import { writeApproval } from '../../helpers/approval-fixture';
 import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
 import * as planMarkers from '../../../src/core/evidence/plan-markers';
+import * as disk from '../../../src/core/changes/disk';
 import { makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { bad, posixOnly, spyOnGit } from '../changes/helpers';
 import { runCli } from '../../helpers/native-fixture';
@@ -398,14 +399,15 @@ describe('cycle freeze reader (design 6.2)', () => {
     });
 
     describe('the branch of a sealed run', () => {
-        const sealedRun = (): string => {
+        const sealedRun = (worktree = false): string => {
             repo.git('checkout', '-q', '-b', 'feat/sealed');
             repo.git('commit', '-q', '--allow-empty', '-m', 'work');
             const runId = execute();
-            writeApproval(repo.root, runId, repo.git('rev-parse', 'HEAD'));
+            writeApproval(repo.root, runId, repo.git('rev-parse', 'HEAD'), undefined, { worktree });
             state('sealed', runId);
             return runId;
         };
+        const put = (file: string, content: string): void => fs.writeFileSync(path.join(repo.root, file), content);
 
         it('keeps its freeze when it is renamed', () => {
             sealedRun();
@@ -429,8 +431,62 @@ describe('cycle freeze reader (design 6.2)', () => {
             });
 
         it('does not freeze new work on a branch cut from it', () => {
-            sealedRun();
+            sealedRun(true);
             repo.git('checkout', '-q', '-b', 'feat/other');
+            expect(phase()).toEqual({ frozen: true, state: 'sealed' });
+            put('new-work.ts', 'export {};\n');
+            expect(phase()).toEqual({ frozen: false });
+        });
+
+        it('asks git what moved before reading the files of the checkout', () => {
+            put('app.ts', 'export const app = 1;\n');
+            put('other.ts', 'export const other = 1;\n');
+            repo.git('add', 'app.ts', 'other.ts');
+            repo.git('commit', '-q', '-m', 'feat: app');
+            sealedRun(true);
+            repo.git('checkout', '-q', '-b', 'feat/cut');
+            const read = jest.spyOn(disk, 'diskState');
+            try {
+                // A file that was only touched has not changed.
+                fs.utimesSync(path.join(repo.root, 'app.ts'), new Date(), new Date());
+                expect(phase()).toEqual({ frozen: true, state: 'sealed' });
+                expect(read.mock.calls.map((call) => call[1])).not.toContain('other.ts');
+                put('app.ts', 'export const app = 2;\n');
+                expect(phase()).toEqual({ frozen: false });
+            } finally { read.mockRestore(); }
+        });
+
+        it.each([
+            ['state.json', 'garbage'], ['approval.json', 'garbage'], ['worktree.json', 'garbage'], ['approval.json', null], ['worktree.json', null],
+        ])('stays in recovery on a branch cut from a seal whose %s holds %s, and not on an unrelated one', (file, content) => {
+            const trunk = repo.git('rev-parse', '--abbrev-ref', 'HEAD');
+            const runId = sealedRun(true);
+            const damaged = path.join(repo.root, '.awm', 'evidence', 'cycles', runId, file);
+            if (content === null) fs.rmSync(damaged);
+            else fs.writeFileSync(damaged, content);
+
+            repo.git('checkout', '-q', '-b', 'feat/cut');
+            expect(phase()).toMatchObject(RECOVERY);
+            expect(launchBlock(repo.root)).toBe('recovery');
+
+            // A branch that carries none of that work is not held by it.
+            repo.git('checkout', '-q', '-b', 'feat/unrelated', trunk);
+            expect(phase()).toEqual({ frozen: false });
+        });
+
+        it('never judges a seal that a nearer one has replaced', () => {
+            // The older seal has no manifest left: judging it would end in recovery.
+            const older = sealedRun();
+            closeRun(repo.root, older);
+            state('closed', older);
+            repo.git('commit', '-q', '--allow-empty', '-m', 'more work');
+            const runId = execute();
+            writeApproval(repo.root, runId, repo.git('rev-parse', 'HEAD'), undefined, { worktree: true });
+            state('sealed', runId);
+            repo.git('checkout', '-q', '-b', 'feat/cut');
+
+            expect(phase()).toEqual({ frozen: true, state: 'sealed' });
+            put('new-work.ts', 'export {};\n');
             expect(phase()).toEqual({ frozen: false });
         });
 

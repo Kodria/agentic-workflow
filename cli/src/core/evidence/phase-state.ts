@@ -147,35 +147,64 @@ function renamedSeal(root: string, runId: string, branch: string, git: Git): boo
 /** Una ejecución abierta en otra rama. */
 interface Elsewhere { runId: string; branch: string; }
 
+/** Un sello de otra rama, o por qué no se pudo leer la aprobación que debería tener. */
+type Seal = Elsewhere & ({ approval: Approval } | { approval: null; damage: unknown });
+
+/** `null`: esa ejecución no tiene sello. */
+function sealOf(root: string, one: Elsewhere): Seal | null {
+    try {
+        const approval = readApproval(root, one.runId);
+        if (approval !== null) return { ...one, approval };
+        const phase = readPhaseName(root, one.runId);
+        if (phase !== 'sealed' && phase !== 'closed') return null;
+        return { ...one, approval: null, damage: new AuditError('invalid-state', 'a sealed phase without its approval') };
+    } catch (damage) {
+        return { ...one, approval: null, damage };
+    }
+}
+
+/** El sello que no se puede leer, con la ruta que el remedio nombra. */
+const damagedSeal = (runId: string, why: unknown): ReadFailure => new ReadFailure(`${CYCLES.join('/')}/${runId}`, why);
+
 /**
  * Las ejecuciones de otra rama que continúan en esta: su candidato sellado es lo que hay ahora, no se ha
  * entregado y nada técnico cambió desde el sello. Una rama cortada para documentar o aprender no es trabajo
- * nuevo. Solo se juzga el sello más cercano a HEAD: si desde él cambió algo, desde los anteriores también.
+ * nuevo. Solo se juzga el sello más cercano a HEAD: desde los anteriores cambió al menos lo mismo, y juzgar
+ * cada uno costaría preguntas por cada ciclo pasado. Lanza si un sello que podría ser el de aquí no se lee.
  */
 function continuedRuns(root: string, elsewhere: readonly Elsewhere[], git: Git): string[] {
-    const sealed = elsewhere.flatMap(({ runId, branch }): Array<Elsewhere & { approval: Approval }> => {
-        try {
-            const phase = readPhaseName(root, runId);
-            const approval = phase === 'sealed' || phase === 'closed' ? readApproval(root, runId) : null;
-            return approval === null ? [] : [{ runId, branch, approval }];
-        } catch {
-            return [];
-        }
-    });
+    const seals = elsewhere.flatMap((one) => sealOf(root, one) ?? []);
     const head = git.head();
-    if (sealed.length === 0 || head === null) return [];
-    const commits = (range: string): string[] => (runGit(root, ['rev-list', '--topo-order', `--max-count=${MAX_HISTORY}`, range]) ?? '').split('\n');
-    const history = commits(head);
+    if (seals.length === 0 || head === null) return [];
+    // Sin `--topo-order`, que recorre toda la historia: lo que puede continuar llega a HEAD sin merges, y
+    // esa cadena Git la entrega primero y en orden.
+    const commits = (range: string): string[] => (runGit(root, ['rev-list', `--max-count=${MAX_HISTORY}`, range]) ?? '').split('\n').filter(Boolean);
     const base = resolveBaseCommit(root);
     // Entregado es estar ya en la base; en el tronco la base es donde se trabaja y eso no dice nada.
     const trunk = base?.base.replace(/^origin\//, '');
     const undelivered = base === null ? null : new Set(commits(`${base.sha}..${head}`));
-    const live = sealed.filter(({ branch, approval }) => history.includes(approval.commit)
-        && (undelivered === null || branch === trunk || undelivered.has(approval.commit)));
+    // Sin aprobación no hay commit que mirar: puede ser de aquí lo que comparte trabajo sin entregar.
+    for (const one of seals) {
+        // Una rama que ya no existe no comparte nada; la que sigue sellada y se renombró la retiene `renamedSeal`.
+        if (one.approval !== null || !git.heads().has(`refs/heads/${one.branch}`)) continue;
+        if (undelivered === null || one.branch === trunk || commits(`${base!.sha}..refs/heads/${one.branch}`).some((commit) => undelivered.has(commit))) {
+            throw damagedSeal(one.runId, one.damage);
+        }
+    }
+    const history = commits(head);
+    const live = seals.flatMap((one) => (one.approval !== null && history.includes(one.approval.commit)
+        && (undelivered === null || one.branch === trunk || undelivered.has(one.approval.commit)) ? [{ runId: one.runId, approval: one.approval }] : []));
     const nearest = history.find((commit) => live.some((one) => one.approval.commit === commit));
     if (nearest === undefined) return [];
     const fork = base === null ? null : mergeBase(root, base.sha);
-    return live.filter((one) => one.approval.commit === nearest && keepsCandidate(root, one.approval, fork)).map((one) => one.runId);
+    return live.filter((one) => one.approval.commit === nearest).filter((one) => {
+        try {
+            const phase = readPhaseName(root, one.runId);
+            return phase !== 'active' && phase !== null && keepsCandidate(root, one.approval, fork);
+        } catch (damage) {
+            throw damagedSeal(one.runId, damage);
+        }
+    }).map((one) => one.runId);
 }
 
 /**
@@ -183,17 +212,17 @@ function continuedRuns(root: string, elsewhere: readonly Elsewhere[], git: Git):
  * es de aquel trabajo, salvo que su candidato sellado siga aquí) y las abandonadas, que no retienen ya el checkout. Sin rama en alguno de los dos
  * lados, o sin reserva legible, no se descarta ninguna.
  */
-function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned: Set<string> } {
+function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned: Set<string>; elsewhere: Elsewhere[] } {
     const others = new Set<string>();
     const abandoned = new Set<string>();
+    const elsewhere: Elsewhere[] = [];
+    // Una ejecución abierta en esta rama es trabajo nuevo: gobierna ella y ningún sello de otra continúa.
+    let started = false;
     try {
         const branch = currentBranch(root);
         const checkout = git.checkout();
         const cycles = cyclesDir(checkout, false);
-        if (cycles === null) return { others, abandoned };
-        const elsewhere: Elsewhere[] = [];
-        // Una ejecución abierta en esta rama es trabajo nuevo: gobierna ella y ningún sello de otra continúa.
-        let started = false;
+        if (cycles === null) return { others, abandoned, elsewhere };
         for (const runId of fs.readdirSync(cycles).filter(isRunId)) {
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
@@ -205,9 +234,8 @@ function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned:
             } catch { /* una reserva ilegible no descarta nada */ }
         }
         for (const { runId } of elsewhere) others.add(runId);
-        if (!started) for (const runId of continuedRuns(root, elsewhere, git)) others.delete(runId);
     } catch { /* fuera de un repositorio no hay reservas */ }
-    return { others, abandoned };
+    return { others, abandoned, elsewhere: started ? [] : elsewhere };
 }
 
 function storedStates(root: string, others: ReadonlySet<string>): Map<string, StoredState> {
@@ -410,7 +438,8 @@ export function readPhaseState(cwd: string): PhaseReading {
     try {
         const root = rootOf(cwd);
         const git = gitAt(root);
-        const { others, abandoned } = inactiveRuns(root, git);
+        const { others, abandoned, elsewhere } = inactiveRuns(root, git);
+        for (const runId of continuedRuns(root, elsewhere, git)) others.delete(runId);
         const states = storedStates(root, new Set([...others, ...abandoned]));
         const stored = new Set(states.values());
         if (stored.has('sealing')) return frozen('sealing');

@@ -10,7 +10,8 @@ import { readOwner } from '../audit/owner';
 import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
-import { plainGit } from '../changes/disk';
+import { diskState, isRuntimeState, plainGit } from '../changes/disk';
+import type { Listings } from '../changes/fs-safe';
 import { isRecordPath } from '../changes/parse';
 import { RECORD_DIR } from '../changes/types';
 import { headSha, isAncestor, mergeBase, resolveBaseCommit, runGit, runGitBytes } from '../changes/git';
@@ -42,7 +43,7 @@ const RECORD = /^docs\/changes\/[^/]+\.md$/;
 const RAW = ['--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--abbrev=40'];
 
 /** `diff --raw -z`: `:modoViejo modoNuevo objetoViejo objetoNuevo estado\0ruta\0`. */
-function rawChanges(out: string, source: string): Change[] {
+function rawChanges(out: string, source: string | null): Change[] {
     const fields = out.split('\0');
     const changes: Change[] = [];
     for (let i = 0; i + 1 < fields.length; i += 2) {
@@ -52,8 +53,8 @@ function rawChanges(out: string, source: string): Change[] {
     return changes;
 }
 
-/** Todo lo ocurrido desde el commit sellado, o `null` si no puede saberse. */
-function changesSince(root: string, approval: Approval, manifest: WorktreeManifest, audit: string): { changes: Change[]; reasons: string[] } | null {
+/** Cada commit posterior al sellado, o `null` si no puede saberse. */
+function committedSince(root: string, approval: Approval): { changes: Change[]; reasons: string[] } | null {
     const listed = runGit(root, plainGit(['rev-list', '--parents', `${approval.commit}..HEAD`]));
     if (listed === null) return null;
     const commits = listed.split('\n').filter(Boolean).map((line) => line.split(' '));
@@ -66,12 +67,18 @@ function changesSince(root: string, approval: Approval, manifest: WorktreeManife
         if (out === null) return null;
         changes.push(...rawChanges(out, sha));
     }
+    return { changes, reasons: [] };
+}
+
+/** Todo lo ocurrido desde el commit sellado, o `null` si no puede saberse. */
+function changesSince(root: string, approval: Approval, manifest: WorktreeManifest, audit: string): { changes: Change[]; reasons: string[] } | null {
+    const committed = committedSince(root, approval);
+    if (committed === null || committed.reasons.length > 0) return committed;
     try {
-        changes.push(...uncommittedChanges(root, approval.commit, manifest, audit));
+        return { changes: [...committed.changes, ...uncommittedChanges(root, approval.commit, manifest, audit)], reasons: [] };
     } catch {
         return null;
     }
-    return { changes, reasons: [] };
 }
 
 /** El texto de `file` tal como quedó en `source`. */
@@ -186,19 +193,47 @@ function authorized(
 const MOVES_CANDIDATE = ['technical-change', 'forbidden-change', 'plan-changed'];
 
 /**
+ * Lo que el disco tiene de distinto del sello, según Git: compara por stat y solo lo que señala se lee y se
+ * coteja con lo sellado. Lo que a Git se le oculte no se ve aquí, y eso deja el sello puesto.
+ */
+function diskMoved(root: string, commit: string, manifest: WorktreeManifest, moved: (changes: Change[]) => boolean): boolean {
+    const tracked = runGit(root, plainGit(['diff', ...RAW, commit]));
+    const untracked = runGit(root, plainGit(['ls-files', '-z', '--full-name', '--others', '--exclude-standard']));
+    if (tracked === null || untracked === null) return false;
+    const known = new Set(manifest.untracked);
+    const directories = manifest.untracked.filter((entry) => entry.endsWith('/'));
+    const fresh = untracked.split('\0').filter((file) => file !== '' && !known.has(file) && !directories.some((directory) => file.startsWith(directory)))
+        .map((file): Change => ({ file, oldMode: '000000', newMode: '100644', source: null }));
+    const listings: Listings = new Map();
+    return [...rawChanges(tracked, null), ...fresh].some((change) => {
+        if (isRuntimeState(change.file)) return false;
+        try {
+            const now = diskState(root, change.file, listings);
+            const then = Object.prototype.hasOwnProperty.call(manifest.files, change.file) ? manifest.files[change.file] : undefined;
+            if (now === null ? then === undefined : then === `${now.mode} ${now.digest}`) return false;
+            return moved([change.oldMode === '000000' && now !== null ? { ...change, newMode: now.mode } : change]);
+        } catch {
+            return false;
+        }
+    });
+}
+
+/**
  * Si el checkout sigue siendo el candidato que se selló: desde el commit sellado no ocurrió nada técnico.
- * HEAD tiene que contener ese commit; quien pregunta ya lo sabe. Si Git no puede responder, se da por
- * el mismo (ante la duda no se lanza nada); sin el manifiesto del sello no hay con qué probarlo.
+ * HEAD tiene que contener ese commit; quien pregunta ya lo sabe. Corre tras cada edición: no lee el árbol
+ * entero, como sí hace la entrega. Si Git no puede responder, se da por el mismo (ante la duda no se lanza
+ * nada). Lanza si el manifiesto del sello no se puede leer: no hay con qué probarlo.
  */
 export function keepsCandidate(root: string, approval: Approval, base: string | null): boolean {
     const manifest = readWorktree(root, approval);
-    if (manifest === null) return false;
+    if (manifest === null) throw new AuditError('invalid-state', 'the sealed worktree manifest is missing or altered');
     const judge = authorized(root, approval, policyAt(root, approval.commit), new Set(), () => undefined, base);
     const moved = (changes: Change[]): boolean => changes.some((change) => MOVES_CANDIDATE.includes(judge(change) ?? ''));
-    // Primero el neto: donde ya hubo trabajo nuevo basta una pregunta a Git, no una por commit.
+    // De lo más barato a lo que cuesta una pregunta por commit: el neto confirmado, el disco y cada commit.
     const net = runGit(root, plainGit(['diff', ...RAW, approval.commit, 'HEAD']));
     if (net !== null && moved(rawChanges(net, 'HEAD'))) return false;
-    const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${approval.runId}.jsonl`);
+    if (diskMoved(root, approval.commit, manifest, moved)) return false;
+    const since = committedSince(root, approval);
     return since === null || (since.reasons.length === 0 && !moved(since.changes));
 }
 
