@@ -17,6 +17,8 @@ export interface SkeletonInput {
     verification: Verification;
     links?: { plan?: string; issue?: string };
     provenance?: Record<string, string>;
+    /** Risks the cycle already knows, after the pending one. */
+    notices?: string[];
 }
 
 /**
@@ -36,7 +38,7 @@ export function renderSkeleton(input: SkeletonInput): string | null {
         if (isObj(input.links) && Object.keys(input.links).length > 0) front.links = input.links;
         front.verification = input.verification;
         front.manual_validation = [{ step: PENDING_MARKER, expected: PENDING_MARKER }];
-        front.risks = [PENDING_MARKER];
+        front.risks = [PENDING_MARKER, ...(input.notices ?? [])];
         front.rollback = PENDING_MARKER;
         if (isObj(input.provenance) && Object.keys(input.provenance).length > 0) front.provenance = input.provenance;
         const dumped = yaml.dump(front, DUMP);
@@ -90,7 +92,7 @@ const isFiller = (line: string): boolean => {
     return t === '' || t.startsWith('#');
 };
 
-function splice(raw: string, fields: DerivedFields, verification: Verification): string | null {
+function splice(raw: string, fields: DerivedFields, verification: Verification, notices: readonly string[]): string | null {
     if (typeof raw !== 'string' || !isObj(fields) || !isObj(verification)) return null;
     const split = splitRecord(raw);
     if (!split.ok) return null;
@@ -98,6 +100,12 @@ function splice(raw: string, fields: DerivedFields, verification: Verification):
     if (!loaded.ok || !isObj(loaded.value)) return null;
     const before = loaded.value;
     const fresh: Record<string, unknown> = { ...Object.fromEntries(DERIVED_KEYS.map((k) => [k, fields[k]])), verification };
+    // A notice the cycle requires is put back exactly once; the rest of the risks is the author's.
+    const risks = before.risks;
+    if (Array.isArray(risks) && notices.some((notice) => risks.filter((risk) => risk === notice).length !== 1)) {
+        fresh.risks = [...risks.filter((risk) => !notices.includes(risk as string)), ...notices];
+    }
+    const replaced = [...REPLACED, ...('risks' in fresh ? ['risks'] : [])];
 
     // Work on the raw lines, not on the normalized text: each line keeps its own terminator (CRLF, LF or mixed).
     const lines = raw.split('\n');
@@ -116,7 +124,7 @@ function splice(raw: string, fields: DerivedFields, verification: Verification):
     starts.forEach((start, n) => {
         const end = starts[n + 1] ?? close;
         const key = keys[n];
-        if (!REPLACED.includes(key)) { out.push(...lines.slice(start, end)); return; }
+        if (!replaced.includes(key)) { out.push(...lines.slice(start, end)); return; }
         seen.add(key);
         let last = end - 1;
         while (last > start && isFiller(lines[last])) last--;
@@ -125,7 +133,7 @@ function splice(raw: string, fields: DerivedFields, verification: Verification):
         out.push(...dumped, ...lines.slice(last + 1, end));
     });
     out.push(...lines.slice(close));
-    if (!REPLACED.every((k) => seen.has(k))) return null;
+    if (!replaced.every((k) => seen.has(k))) return null;
     const next = out.join('\n');
 
     // Fail closed: the result must parse and hold, for every key of the original, the fresh value (replaced keys) or the old one
@@ -135,7 +143,7 @@ function splice(raw: string, fields: DerivedFields, verification: Verification):
     const after = loadFrontmatter(reread.frontmatterText);
     if (!after.ok || !isObj(after.value)) return null;
     for (const key of Object.keys(before)) {
-        if (!isDeepStrictEqual(after.value[key], REPLACED.includes(key) ? fresh[key] : before[key])) return null;
+        if (!isDeepStrictEqual(after.value[key], replaced.includes(key) ? fresh[key] : before[key])) return null;
     }
     return next;
 }
@@ -145,9 +153,9 @@ function splice(raw: string, fields: DerivedFields, verification: Verification):
  * other keys, the body, each line's own line ending) is preserved. Null when the record is unparseable, a replaced key is
  * missing, the input is unusable, or the result would not read back as intended. Never throws.
  */
-export function refreshDerived(raw: string, fields: DerivedFields, verification: Verification): string | null {
+export function refreshDerived(raw: string, fields: DerivedFields, verification: Verification, notices: readonly string[] = []): string | null {
     try {
-        return splice(raw, fields, verification);
+        return splice(raw, fields, verification, notices);
     } catch {
         return null;
     }

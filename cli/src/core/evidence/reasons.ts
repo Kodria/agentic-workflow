@@ -18,11 +18,13 @@ export function notePaths(found: ReasonPaths, reason: string, ...paths: string[]
     for (const file of paths) of.add(file);
 }
 
-function nextStep(reason: string, runId: string): string | undefined {
+function nextStep(reason: string, runId: string, closed: boolean): string | undefined {
     const seal = `\`awm cycle seal --run ${runId}\``;
     // Con un sistema de archivos que no distingue mayúsculas, restaurar o confirmar no renombra nada.
     const recase = 'a name that differs only in case needs `git mv`, or deleting the file and checking it out again';
-    const reopen = `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`;
+    // Una ejecución cerrada no se reabre.
+    const reopen = closed ? 'open a new run with `awm cycle open --flow <id>` and take the change through QA again'
+        : `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`;
     const afterSeal = `undo the change, or ${reopen}`;
     const afterSealFile = `undo the change (${recase}), or ${reopen}`;
     const retro = `run \`awm cycle finish --run ${runId} --phase retro\` again`;
@@ -62,6 +64,14 @@ function nextStep(reason: string, runId: string): string | undefined {
         'seal-incoherent': reopen,
         'seal-foreign-checkout': `deliver from the checkout that sealed, or ${reopen}`,
         'second-change-record': 'keep a single Change Record',
+        'cycle-closed': `the run is closed: ${reopen}`,
+        'cycle-not-closed': `run \`awm cycle finish --run ${runId} --phase close\` and commit the run record first`,
+        'not-certified': 'a cycle sealed with the limitation not_certified has no certified Change Record; deliver without one',
+        'record-not-authorized': 'only the Change Record this cycle adds under docs/changes/ is written; create it with `awm change new <slug>`',
+        'record-changed': 'read the record again and send its current digest as priorDigest',
+        'record-protected-field': 'keep everything but title, summary_short, manual_validation, risks, rollback and the four body sections; the patch changes',
+        'record-invalid': 'send a record that passes `awm change validate`',
+        'audit-notice': 'keep this entry exactly once in risks',
         'audit-staged': `unstage it with \`git restore --staged -- ${record}\` (the staged copy would be older than the seal), then seal again`,
         'audit-incomplete': `the record lacks lines the CLI wrote: put the complete file back (\`git show :${record}\`, or a stash); `
             + 'lines that exist nowhere cannot be regenerated, so open a new run with `awm cycle open --flow <id>` and take the change through QA again',
@@ -79,11 +89,11 @@ function nextStep(reason: string, runId: string): string | undefined {
 }
 
 /** Un detalle por motivo, en el mismo orden. */
-export function detailsFor(reasons: readonly string[], found: ReasonPaths, runId: string): ReasonDetail[] {
+export function detailsFor(reasons: readonly string[], found: ReasonPaths, runId: string, closed = false): ReasonDetail[] {
     return reasons.map((reason) => {
         const all = [...(found.get(reason) ?? [])].sort();
         const paths = all.slice(0, MAX_PATHS).map((file) => (file.length > MAX_PATH_CHARS ? `${file.slice(0, MAX_PATH_CHARS)}...` : file));
-        const next = nextStep(reason, runId);
+        const next = nextStep(reason, runId, closed);
         return { reason, paths, ...(all.length > paths.length ? { omitted: all.length - paths.length } : {}), ...(next === undefined ? {} : { next }) };
     });
 }

@@ -1,0 +1,253 @@
+// cli/src/core/evidence/finish.ts
+//
+// El cierre de la ejecución sellada (diseño §6.3 y §6.4): el último hecho en la auditoría y el paso a
+// `closed`; qué ciclo gobierna el Change Record de una rama; y la única escritura que admite ese
+// registro. Nada aquí ejecuta sensores, pruebas ni contenido.
+import fs from 'fs';
+import path from 'path';
+import { isDeepStrictEqual } from 'util';
+import { appendRunEvents, closeRun } from '../audit/binding';
+import { checkoutAt, runDir } from '../audit/custody';
+import { operationOf } from '../audit/events';
+import { readOwner } from '../audit/owner';
+import { boundRunsAt } from '../audit/read';
+import { AUDIT_DIR, AuditError, isRunId } from '../audit/schema';
+import { currentBranch, isAncestor, runGit } from '../changes/git';
+import { loadFrontmatter, RECORD_FILE_RE, splitRecord } from '../changes/parse';
+import { isRegularFileInside } from '../changes/fs-safe';
+import { readRecord, replaceRecord, unchangedSince } from '../changes/record-io';
+import { isObj } from '../changes/text-safety';
+import { BODY_HEADINGS, MAX_RECORD_BYTES, RECORD_DIR } from '../changes/types';
+import { validateRecordShape } from '../changes/validate-shape';
+import { detectBranch } from '../ledger/store';
+import { probeAudit } from '../ledger/retro';
+import { sealLocked } from './approval';
+import { cycleDir, readApproval, readPhaseName, rootDigest, type Approval, type SealLevel } from './approval-record';
+import { verifyDelivery } from './delivery';
+import { parsePatch, type PostQaOutcome } from './post-qa';
+import { pinnedPair } from './protocol';
+import { detailsFor, type ReasonDetail } from './reasons';
+import { readRetroRecord, writeRetroRecord, type AuditWarning } from './store';
+import { bytesDigest } from './write-policy';
+
+export const DELIVERY_DECISIONS = ['merged', 'pull-request', 'kept', 'discarded', 'unknown'] as const;
+export type DeliveryDecision = (typeof DELIVERY_DECISIONS)[number];
+
+const auditPath = (runId: string): string => `${AUDIT_DIR}/${runId}.jsonl`;
+
+/** El único aviso de auditoría que lleva el registro del cambio (PRO-02). */
+export const auditNotice = (runId: string): string => `AWM: the execution record ${auditPath(runId)} was missing, empty or unavailable during this cycle.`;
+
+/** Lo que guardaron la retro y el cierre, más lo que el archivo muestra ahora. */
+function cycleWarnings(root: string, runId: string): AuditWarning[] {
+    const now = probeAudit(root, runId);
+    return [...new Set([...(readRetroRecord(root, runId)?.warnings ?? []), ...(now === null ? [] : [now])])];
+}
+
+// ---------------------------------------------------------------------------
+// Cierre
+
+export type CloseOutcome =
+    | { status: 'applied'; phase: 'closed'; level: SealLevel; commit: string; overall: 'pass' | 'not_certified'; audit: string | null; warnings: AuditWarning[]; next: string }
+    | { status: 'rejected'; reasons: string[]; details: ReasonDetail[] };
+
+/** El último hecho observable. Un registro que no se puede escribir se avisa; no se recrea. */
+function appendClose(root: string, runId: string, seal: string, decision: DeliveryDecision): AuditWarning | null {
+    const unusable = probeAudit(root, runId);
+    if (unusable !== null) return unusable;
+    try {
+        appendRunEvents(root, runId, 'cli', [{ type: 'run.close', operationId: operationOf('cycle-close', seal), data: { decision } }]);
+        return null;
+    } catch {
+        return 'audit-unavailable';
+    }
+}
+
+/**
+ * Termina la captura y cierra la ejecución, solo si lo sellado sigue siendo entregable. Repetirlo
+ * completa un cierre a medias sin añadir hechos.
+ */
+export function finishClose(cwd: string, runId: string, options: { decision?: string } = {}): CloseOutcome {
+    const decision = (options.decision ?? 'unknown') as DeliveryDecision;
+    if (!DELIVERY_DECISIONS.includes(decision)) throw new AuditError('invalid-event', `--delivery must be one of ${DELIVERY_DECISIONS.join(', ')}`);
+    const delivery = verifyDelivery(cwd, runId);
+    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
+    const root = checkoutAt(cwd).root.path;
+    const level = delivery.level!;
+    return sealLocked(root, runId, (): CloseOutcome => {
+        let warnings = cycleWarnings(root, runId);
+        if (readPhaseName(root, runId) !== 'closed') {
+            const seal = readApproval(root, runId)!.digest;
+            const failed = appendClose(root, runId, seal, decision);
+            if (failed !== null && !warnings.includes(failed)) warnings = [...warnings, failed];
+            const prior = readRetroRecord(root, runId);
+            writeRetroRecord(root, runId, {
+                seal, branch: prior?.branch ?? detectBranch(root), warnings, complete: prior?.seal === seal && prior.complete,
+            });
+        }
+        closeRun(root, runId);
+        const audit = probeAudit(root, runId) === null ? auditPath(runId) : null;
+        const commit = audit === null ? '' : `commit the run record with \`git add -f -- ${audit}\` and \`git commit\`, then `;
+        const next = level === 'certified' ? `${commit}create the Change Record with \`awm change new <slug>\``
+            : `${commit}deliver without a Change Record: a not_certified cycle has no certified record`;
+        return {
+            status: 'applied', phase: 'closed', level, commit: delivery.commit!, overall: level === 'certified' ? 'pass' : 'not_certified',
+            audit, warnings, next,
+        };
+    });
+}
+
+// ---------------------------------------------------------------------------
+// El ciclo de una rama
+
+export type BranchCycle =
+    | { kind: 'none' }
+    | { kind: 'unsealed'; runId: string }
+    | { kind: 'lost'; runId: string }
+    | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
+
+/** El commit pertenece a `mergeBase..head` (el propio merge-base cuenta: una corrida se abre sobre él). */
+const openedInRange = (root: string, base: string, mergeBase: string, head: string): boolean => (
+    isAncestor(root, mergeBase, base) && isAncestor(root, base, head));
+
+/** La corrida custodiada por este checkout y su rama cuyo sello o estado no se puede leer. */
+function ownsBroken(root: string, runId: string, mergeBase: string, head: string): boolean {
+    try {
+        const checkout = checkoutAt(root);
+        const owner = readOwner(runDir(checkout, runId), runId);
+        return owner !== null && owner !== undefined && owner.root.path === checkout.root.path
+            && (owner.branch === null || owner.branch === currentBranch(root)) && openedInRange(root, owner.base, mergeBase, head);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Qué ejecución gobierna la entrega de la rama `mergeBase..head` en este checkout: la sellada más
+ * reciente cuyo commit está en el rango; si no, una con el sello perdido; si no, una abierta bajo el
+ * protocolo y aún sin sellar. Sin estado local no hay ninguna (límite local de §6.4).
+ */
+export function branchCycle(root: string, mergeBase: string, head: string): BranchCycle {
+    const cycles = path.join(root, '.awm', 'evidence', 'cycles');
+    const names = fs.existsSync(cycles) ? fs.readdirSync(cycles).filter(isRunId).sort() : [];
+    const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
+    let lost: string | null = null;
+    for (const runId of names) {
+        if (cycleDir(root, runId, false) === null) continue;
+        try {
+            const phase = readPhaseName(root, runId);
+            const approval = readApproval(root, runId);
+            if (approval === null) {
+                if ((phase === 'sealed' || phase === 'closed') && ownsBroken(root, runId, mergeBase, head)) lost = runId;
+                continue;
+            }
+            if (approval.rootDigest === rootDigest(root) && isAncestor(root, approval.commit, head) && !isAncestor(root, approval.commit, mergeBase)) {
+                sealed.push({ runId, approval, closed: phase === 'closed' });
+            }
+        } catch {
+            if (ownsBroken(root, runId, mergeBase, head)) lost = runId;
+        }
+    }
+    const newest = sealed.sort((left, right) => left.approval.sealedAt.localeCompare(right.approval.sealedAt)).at(-1);
+    if (newest !== undefined) return { kind: 'sealed', ...newest };
+    if (lost !== null) return { kind: 'lost', runId: lost };
+    const open = boundRunsAt(root).find(({ runId, base }) => pinnedPair(root, runId) !== null && openedInRange(root, base, mergeBase, head));
+    return open === undefined ? { kind: 'none' } : { kind: 'unsealed', runId: open.runId };
+}
+
+export type Closure =
+    | { ok: true; runId: string; verified: string; notices: string[] }
+    | { ok: false; code: string; message: string; remedy: string };
+
+/** Lo que el Change Record de la rama puede certificar; `null` sin ejecución bajo el protocolo. */
+export function branchClosure(root: string, mergeBase: string, head: string): Closure | null {
+    const cycle = branchCycle(root, mergeBase, head);
+    if (cycle.kind === 'none') return null;
+    const { runId } = cycle;
+    const close = `\`awm cycle finish --run ${runId} --phase close\``;
+    const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
+    if (cycle.kind === 'unsealed') {
+        return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`,
+            `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}`);
+    }
+    if (cycle.kind === 'lost') {
+        return refused('seal-lost', `the seal of run ${runId} is lost or unreadable`,
+            `run \`awm cycle reopen --run ${runId}\` to return to execution and QA; a closed run needs a new one (\`awm cycle open --flow <id>\`)`);
+    }
+    if (cycle.approval.level === 'limited') {
+        return refused('not-certified', `run ${runId} was sealed with the limitation not_certified, so there is no certified record`,
+            'deliver without a Change Record; do not add Change-Record: none, which would hide the limitation');
+    }
+    if (!cycle.closed) return refused('cycle-not-closed', `run ${runId} is not closed`, `run ${close}, commit the run record, then try again`);
+    const delivery = verifyDelivery(root, runId, { committed: true });
+    if (!delivery.canDeliver) {
+        const found = delivery.details.map((d) => (d.paths.length === 0 ? d.reason : `${d.reason} (${d.paths.join(', ')})`)).join('; ');
+        return refused('cycle-not-deliverable', `${found} [run ${runId}]`, delivery.details.map((d) => d.next).filter(Boolean).join('; '));
+    }
+    return { ok: true, runId, verified: cycle.approval.commit, notices: cycleWarnings(root, runId).length === 0 ? [] : [auditNotice(runId)] };
+}
+
+// ---------------------------------------------------------------------------
+// La narrativa del registro
+
+/** Lo único del encabezado que escribe el rol de cierre; identidad, procedencia y derivados no. */
+const NARRATIVE: readonly string[] = ['title', 'summary_short', 'manual_validation', 'risks', 'rollback'];
+
+interface Parsed { front: Record<string, unknown>; body: string }
+
+function parsed(text: string): Parsed | null {
+    const split = splitRecord(text);
+    if (!split.ok) return null;
+    const loaded = loadFrontmatter(split.frontmatterText);
+    return loaded.ok && isObj(loaded.value) ? { front: loaded.value as Record<string, unknown>, body: split.body } : null;
+}
+
+/** Qué protege el patch: las claves que no son narrativa y todo cuerpo fuera de las cuatro secciones. */
+function touched(before: Parsed, after: Parsed): string[] {
+    const keys = [...new Set([...Object.keys(before.front), ...Object.keys(after.front)])]
+        .filter((key) => !NARRATIVE.includes(key) && !isDeepStrictEqual(before.front[key], after.front[key]));
+    const lines = after.body.split('\n').map((line) => line.trimEnd());
+    const first = lines.findIndex((line) => line.startsWith('## '));
+    const headings = lines.filter((line) => line.startsWith('## '));
+    const sections = isDeepStrictEqual(headings, [...BODY_HEADINGS]) && lines.slice(0, Math.max(first, 0)).every((line) => line === '');
+    return [...keys, ...(sections ? [] : ['body'])];
+}
+
+/** `cycle apply --phase record`: sustituye la narrativa del único Change Record nuevo de un ciclo certificado y cerrado. */
+export function applyRecord(cwd: string, runId: string, raw: unknown): PostQaOutcome {
+    const patch = parsePatch(raw);
+    const rejected = (reason: string, paths: string[] = [], more?: string): PostQaOutcome => {
+        const [detail] = detailsFor([reason], new Map([[reason, new Set(paths)]]), runId);
+        return { status: 'rejected', reasons: [reason], details: [more === undefined ? detail : { ...detail, next: `${detail.next}: ${more}` }] };
+    };
+    const delivery = verifyDelivery(cwd, runId);
+    if (!delivery.approved) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
+    if (delivery.level === 'limited') return rejected('not-certified');
+    const root = checkoutAt(cwd).root.path;
+    if (readPhaseName(root, runId) !== 'closed') return rejected('cycle-not-closed');
+    const committed = verifyDelivery(cwd, runId, { committed: true });
+    if (!committed.canDeliver) return { status: 'rejected', reasons: committed.reasons, details: committed.details };
+
+    const name = path.posix.basename(patch.path);
+    if (patch.path !== `${RECORD_DIR}/${name}` || !RECORD_FILE_RE.test(name) || !isRegularFileInside(root, patch.path)
+        || runGit(root, ['cat-file', '-e', `${delivery.commit!}:${patch.path}`]) !== null) return rejected('record-not-authorized', [patch.path]);
+    const target = path.join(root, ...patch.path.split('/'));
+    const current = readRecord(target, name);
+    if (!current.ok || bytesDigest(Buffer.from(current.text, 'utf8')) !== patch.priorDigest) return rejected('record-changed', [patch.path]);
+    if (Buffer.byteLength(patch.content, 'utf8') > MAX_RECORD_BYTES) return rejected('record-invalid', [patch.path], 'record-too-large');
+    const before = parsed(current.text);
+    const after = parsed(patch.content);
+    if (before === null || after === null) return rejected('record-invalid', [patch.path], 'unreadable frontmatter');
+    const protectedParts = touched(before, after);
+    if (protectedParts.length > 0) return rejected('record-protected-field', [patch.path], protectedParts.join(', '));
+    const problems = validateRecordShape(name, patch.content, { root }).diagnostics.filter((d) => d.code !== 'pending-content');
+    if (problems.length > 0) return rejected('record-invalid', [patch.path], [...new Set(problems.map((d) => d.code))].join(', '));
+    const risks = after.front.risks;
+    if (cycleWarnings(root, runId).length > 0 && (!Array.isArray(risks) || risks.filter((risk) => risk === auditNotice(runId)).length !== 1)) {
+        return rejected('audit-notice', [patch.path], auditNotice(runId));
+    }
+    if (!unchangedSince(target, current.snapshot)) return rejected('record-changed', [patch.path]);
+    const written = replaceRecord(target, patch.content);
+    if (!written.ok) throw new AuditError('io', `the record could not be written (${written.code})`);
+    return { status: 'applied', path: patch.path };
+}

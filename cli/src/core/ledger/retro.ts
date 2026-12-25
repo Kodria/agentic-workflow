@@ -10,9 +10,9 @@ import { AUDIT_SEGMENTS, checkoutAt } from '../audit/custody';
 import { operationOf } from '../audit/events';
 import { leafStat, safeDirectory } from '../audit/store';
 import { sealLocked } from '../evidence/approval';
-import { readApproval } from '../evidence/approval-record';
+import { readApproval, readPhaseName } from '../evidence/approval-record';
 import { verifyDelivery } from '../evidence/delivery';
-import { insertMarker } from '../evidence/post-qa';
+import { closedRejection, insertMarker } from '../evidence/post-qa';
 import { detailsFor, type ReasonDetail } from '../evidence/reasons';
 import { readRetroRecord, writeRetroRecord, type AuditWarning, type RetroRecord } from '../evidence/store';
 import { reviewsIn, type ReviewStatus } from './reviews';
@@ -145,6 +145,11 @@ export function finishRetro(cwd: string, runId: string, now: () => Date = () => 
             status: 'rejected', retroComplete: false, archiveCount: known === null ? 0 : archiveCount(root, known.branch, runId),
             warnings: known?.warnings ?? [], reasons: delivery.reasons, details: delivery.details,
         };
+    }
+    // Una retro que no llegó a terminar antes del cierre ya no se hace: la entrega está fijada.
+    if (readPhaseName(root, runId) === 'closed' && readRetroRecord(root, runId)?.complete !== true) {
+        const { reasons, details } = closedRejection(runId);
+        return { status: 'rejected', retroComplete: false, archiveCount: 0, warnings: readRetroRecord(root, runId)?.warnings ?? [], reasons, details: details! };
     }
     const unreadable = delivery.reasons.length === 0 ? null : 'audit-unavailable';
     return sealLocked(root, runId, () => transition(root, runId, now, unreadable));

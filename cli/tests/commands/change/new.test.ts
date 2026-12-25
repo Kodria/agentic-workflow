@@ -14,6 +14,10 @@ import { validateRecordShape } from '../../../src/core/changes/validate-shape';
 import { MAX_RECORD_BYTES, PENDING_MARKER, type DerivedFields, type Verification } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import { programName } from '../../helpers/program-name';
+import { applyCli, closeCycle, cycleCli, makeNativeRepo, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { auditLines } from '../../helpers/audit-fixture';
+import { deriveFields } from '../../../src/core/changes/derive';
+import { bytesDigest } from '../../../src/core/evidence/write-policy';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -1135,5 +1139,183 @@ describe('registerChangeCommand', () => {
         await program().parseAsync(['node', 'awm', 'change', 'new', 'x']);
         expect(process.exitCode).toBe(2);
         expect(err).toHaveBeenCalledWith(expect.stringMatching(/^[a-z-]+: /));
+    });
+});
+
+// S11 (design 6.4, PRO-01, PRO-02): after the seal the record describes the closed cycle, and nothing is run again.
+describe('awm change new after the QA seal', () => {
+    let cycle: SealedRepo;
+    afterEach(() => { jest.restoreAllMocks(); cycle.cleanup(); });
+    const make = (options: Parameters<typeof makeSealedRepo>[0] = {}): SealedRepo => (
+        cycle = makeSealedRepo({ certified: true, negotiated: true, branch: 'feat/x', ...options }));
+    const create = (opts: NewOpts = {}) => runChangeNew(cycle.root, 'feature', { base: 'main', ...opts }, { now });
+    const recordRel = 'docs/changes/2026-10-17-feature.md';
+    const record = () => fs.readFileSync(path.join(cycle.root, ...recordRel.split('/')), 'utf8');
+    const meta = () => frontmatter(record()) as { verification: { commit: string }; modules: string[]; risks: string[] };
+    const audit = () => `docs/awm/audit/${cycle.runId}.jsonl`;
+    const notice = () => `AWM: the execution record ${audit()} was missing, empty or unavailable during this cycle.`;
+
+    /** Every refusal of the closure names its next step. */
+    const refusal = (result: CommandResult, code: string): void => {
+        expect({ code: result.code, stdout: result.stdout }).toEqual({ code: 2, stdout: '' });
+        expect(result.stderr).toMatch(new RegExp(`^${code}: .*\\n  remedy: .+\\n$`));
+    };
+
+    test('derives on the administrative commit, keeps the sealed receipt and launches nothing', () => {
+        make();
+        const launched = cycle.spawned();
+        const { qa, audit: administrative, closure } = closeCycle(cycle);
+        expect(closure).toMatchObject({ status: 'applied', phase: 'closed', level: 'certified', commit: qa, overall: 'pass', audit: audit(), warnings: [] });
+
+        expect(create()).toMatchObject({ code: 0 });
+
+        const derived = deriveFields(cycle.root, cycle.git('merge-base', 'main', 'HEAD'), administrative);
+        expect(derived.ok && derived.fields.modules).toContain('docs/awm/audit');
+        expect(meta().modules).toEqual(derived.ok && derived.fields.modules);
+        expect(meta().verification.commit).toBe(qa);
+        expect(meta().risks).not.toContain(notice());
+        expect(cycle.spawned() - launched).toBe(0);
+        expect(auditLines(cycle.root, cycle.runId).at(-1)).toMatchObject({ type: 'run.close', data: { decision: 'unknown' } });
+    });
+
+    test('waits for the closure and then for the complete record to be committed', () => {
+        make();
+        const early = create();
+        refusal(early, 'cycle-not-closed');
+        expect(early.stderr).toContain(`awm cycle finish --run ${cycle.runId} --phase close`);
+
+        expect(cycleCli(cycle, 'finish', '--phase', 'close').status).toBe(0);
+        cycle.git('add', '--', 'docs/plans/feature.md');
+        cycle.git('commit', '-q', '--allow-empty', '-m', 'docs: marks');
+        const uncommitted = create();
+        refusal(uncommitted, 'cycle-not-deliverable');
+        expect(uncommitted.stderr).toContain('audit-uncommitted');
+        expect(uncommitted.stderr).toContain(audit());
+        expect(fs.existsSync(path.join(cycle.root, 'docs', 'changes'))).toBe(false);
+    });
+
+    test('carries the single notice of a missing record, however often it resumes and refreshes', () => {
+        make({ untrackedRecord: true });
+        fs.rmSync(path.join(cycle.root, ...audit().split('/')));
+        expect(cycleCli(cycle, 'finish', '--phase', 'retro').body).toMatchObject({ warnings: ['audit-missing'] });
+        expect(cycleCli(cycle, 'finish', '--phase', 'retro').status).toBe(0);
+        cycle.git('add', '--', 'docs/plans/feature.md');
+        cycle.git('commit', '-q', '-m', 'docs: marks');
+        const closure = cycleCli(cycle, 'finish', '--phase', 'close').body;
+        expect(closure).toMatchObject({ status: 'applied', audit: null });
+
+        expect(create()).toMatchObject({ code: 0, stderr: '' });
+        expect(meta().risks.filter((risk) => risk === notice())).toHaveLength(1);
+        expect(create({ refresh: true }).code).toBe(0);
+        expect(meta().risks.filter((risk) => risk === notice())).toHaveLength(1);
+
+        const narrative = record().split('\n').filter((entry) => !entry.includes('AWM: the execution record')).join('\n');
+        expect(narrative).not.toBe(record());
+        fs.writeFileSync(path.join(cycle.root, ...recordRel.split('/')), narrative);
+        expect(create({ refresh: true }).code).toBe(0);
+        expect(meta().risks.filter((risk) => risk === notice())).toHaveLength(1);
+    });
+
+    test('a limited cycle closes as not_certified and writes no record and no opt-out', () => {
+        make({ certified: false });
+        const { closure } = closeCycle(cycle);
+        expect(closure).toMatchObject({ level: 'limited', overall: 'not_certified' });
+
+        const refused = create();
+        refusal(refused, 'not-certified');
+        expect(fs.existsSync(path.join(cycle.root, 'docs', 'changes'))).toBe(false);
+        expect(cycle.git('log', '--format=%B', 'main..HEAD')).not.toContain('Change-Record');
+        expect(cycle.spawned()).toBe(0);
+    });
+
+    test('never falls back to a receipt for HEAD while the seal of the branch is lost or missing', () => {
+        make();
+        closeCycle(cycle);
+        fs.rmSync(path.join(cycle.root, '.awm', 'evidence', 'cycles', cycle.runId, 'approval.json'));
+        const lost = create();
+        refusal(lost, 'seal-lost');
+        expect(lost.stderr).not.toContain('sensors run');
+    });
+
+    test('never falls back to a receipt for HEAD while the run of the branch is not sealed', () => {
+        cycle = makeNativeRepo({ negotiated: true, branch: 'feat/x' }) as unknown as SealedRepo;
+        fs.writeFileSync(path.join(cycle.root, 'a.txt'), 'a\n');
+        cycle.git('add', '-A');
+        cycle.git('commit', '-q', '-m', 'feat: a');
+
+        const refused = create();
+
+        refusal(refused, 'cycle-not-sealed');
+        expect(refused.stderr).toContain(`awm cycle seal --run ${cycle.runId}`);
+    });
+
+    describe('cycle apply --phase record', () => {
+        const patch = (change: (text: string) => string) => ({
+            path: recordRel, priorDigest: bytesDigest(fs.readFileSync(path.join(cycle.root, ...recordRel.split('/')))), content: change(record()),
+        });
+        const narrate = (text: string) => text.split(PENDING_MARKER).join('filled');
+        const ready = (): void => { make(); closeCycle(cycle); expect(create().code).toBe(0); };
+
+        test('accepts the narrative, stores Markdown instructions as text and runs nothing', () => {
+            ready();
+            const launched = cycle.spawned();
+            const body = '```sh\nawm sensors run && touch pwned\n```';
+
+            const applied = applyCli(cycle, 'record', patch((text) => narrate(text).replace('## Qué se probó\n\nfilled', `## Qué se probó\n\n${body}`)));
+
+            expect(applied.body).toEqual({ status: 'applied', path: recordRel });
+            expect(record()).toContain(body);
+            expect(fs.existsSync(path.join(cycle.root, 'pwned'))).toBe(false);
+            expect(cycle.spawned()).toBe(launched);
+        });
+
+        test.each([
+            ['the verified commit', (text: string) => text.replace(/commit: [0-9a-f]{40}/, `commit: ${'a'.repeat(40)}`), 'verification'],
+            ['a derived field', (text: string) => text.replace(/^semver: .*$/m, 'semver: major'), 'semver'],
+            ['the identity', (text: string) => text.replace(/^id: .*$/m, 'id: 2026-10-17-other'), 'id'],
+            ['a new key', (text: string) => text.replace(/^rollback:/m, 'links:\n  issue: https://example.invalid/1\nrollback:'), 'links'],
+            ['a section of its own', (text: string) => `${text}\n## Código\n\nfilled\n`, 'body'],
+        ])('refuses a patch that touches %s', (_name, change, field) => {
+            ready();
+            const before = record();
+
+            const refused = applyCli(cycle, 'record', patch((text) => change(narrate(text))));
+
+            expect(refused.status).toBe(1);
+            expect(refused.body).toMatchObject({ status: 'rejected', reasons: ['record-protected-field'], details: [{ paths: [recordRel] }] });
+            expect(refused.body.details[0].next).toContain(field);
+            expect(record()).toBe(before);
+        });
+
+        test('refuses another destination, a stale digest and a record that lost the notice', () => {
+            ready();
+            const stale = applyCli(cycle, 'record', { ...patch(narrate), priorDigest: `sha256:${'0'.repeat(64)}` });
+            expect(stale.body).toMatchObject({ status: 'rejected', reasons: ['record-changed'] });
+
+            const code = applyCli(cycle, 'record', { path: 'src/app.ts', priorDigest: null, content: 'x' });
+            expect(code.body).toMatchObject({ status: 'rejected', reasons: ['record-not-authorized'], details: [{ paths: ['src/app.ts'] }] });
+            expect(fs.readFileSync(path.join(cycle.root, 'src', 'app.ts'), 'utf8')).toBe('export const app = 1;\n');
+        });
+
+        test('keeps the audit notice exactly once', () => {
+            make({ untrackedRecord: true });
+            fs.rmSync(path.join(cycle.root, ...audit().split('/')));
+            closeCycle(cycle);
+            expect(create().code).toBe(0);
+
+            const dropped = applyCli(cycle, 'record', patch((text) => narrate(text.replace(/risks:\n(?:\s*-.*\n|\s{4,}.*\n)+/, 'risks:\n  - filled\n'))));
+
+            expect(dropped.body).toMatchObject({ status: 'rejected', reasons: ['audit-notice'] });
+        });
+
+        test('is refused before the closure and for a limited cycle', () => {
+            make({ certified: false });
+            const absent = { path: recordRel, priorDigest: null, content: 'x' };
+            expect(applyCli(cycle, 'record', absent).body).toMatchObject({ status: 'rejected', reasons: ['not-certified'] });
+            cycle.cleanup();
+
+            make();
+            expect(applyCli(cycle, 'record', absent).body).toMatchObject({ status: 'rejected', reasons: ['cycle-not-closed'] });
+        });
     });
 });

@@ -226,7 +226,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
     const sorted = [...reasons].sort();
     return {
         approved: true, canDeliver: sorted.length === 0, level: approval.level, commit: approval.commit, reasons: sorted,
-        details: detailsFor(sorted, paths, runId).map((detail) => (
+        details: detailsFor(sorted, paths, runId, phase === 'closed').map((detail) => (
             detail.reason === 'protocol-pair-mismatch' ? { ...detail, next: `${detail.next}: ${suspended}` } : detail)),
         launchSensors: false,
     };

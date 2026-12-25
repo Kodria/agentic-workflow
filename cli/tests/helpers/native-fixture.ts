@@ -66,8 +66,10 @@ export function openCycle(root: string): { runId: string; protocol: string | nul
  * Isolated repository with a run bound to the main checkout or to a linked worktree. `negotiated` installs a registry
  * that declares the protocol and opens the run through the CLI, which pins the pair.
  */
-export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean } = {}): NativeRepo & { registry?: InstalledRegistry } {
+export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean; branch?: string } = {}): NativeRepo & { registry?: InstalledRegistry } {
     const repo = makeAuditRepo();
+    // The run records its branch when it opens.
+    if (options.branch) repo.git('checkout', '-q', '-b', options.branch);
     const registry = options.negotiated ? installRegistry(repo) : undefined;
     const { runId } = registry ? openCycle(repo.root) : openRun(repo.root, openOptions());
     const bound = options.linked ? repo.worktree('feature') : repo.root;
@@ -179,15 +181,17 @@ export function makeSealedRepo(options: {
     negotiated?: boolean;
     /** Feature branch the candidate is committed on, so the cycle has a base to deliver against. */
     branch?: string;
+    /** Leaves the run record untracked until the closure, as a controller that commits exact paths does. */
+    untrackedRecord?: boolean;
 } = {}): SealedRepo {
-    const repo = makeNativeRepo({ negotiated: options.negotiated });
-    if (options.branch) repo.git('checkout', '-q', '-b', options.branch);
+    const repo = makeNativeRepo({ negotiated: options.negotiated, branch: options.branch });
     const counter = path.join(repo.home, 'sensor-launches');
     const write = (file: string, content: string): void => {
         fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
         fs.writeFileSync(path.join(repo.root, file), content);
     };
-    const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
+    const everything = options.untrackedRecord ? ['-A', '--', '.', ':(exclude)docs/awm/audit'] : ['-A'];
+    const commit = (message: string): void => { repo.git('add', ...everything); repo.git('commit', '-q', '-m', message); };
     write(SEALED_PLAN, '# Feature\n\n- [x] work\n');
     write('.awm/sensors.json', JSON.stringify(options.certified ? {
         schemaVersion: 3, mode: 'project-sensors', sensors: {
@@ -221,4 +225,41 @@ export function makeSealedRepo(options: {
     const sealed = sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN });
     if (sealed.status !== 'sealed') throw new Error(`fixture not sealed: ${sealed.reasons.join(', ')}`);
     return built;
+}
+
+/** `awm cycle <args> --run <id>` as the controller runs it; a rejection is returned, not thrown. */
+export function cycleCli(repo: SealedRepo, ...args: string[]): { status: number | null; stderr: string; body: Record<string, any> } {
+    const result = runCli(['cycle', ...args, '--run', repo.runId], repo.root);
+    const body = result.stdout.trim() === '' ? {} : JSON.parse(result.stdout) as Record<string, any>;
+    return { status: result.status, stderr: result.stderr, body };
+}
+
+/** Submits `patch` to `awm cycle apply --phase <phase>`. */
+export function applyCli(repo: SealedRepo, phase: string, patch: { path: string; priorDigest: string | null; content: string }) {
+    const file = path.join(repo.home, `patch-${phase}.json`);
+    fs.writeFileSync(file, JSON.stringify(patch));
+    return cycleCli(repo, 'apply', '--phase', phase, '--file', file);
+}
+
+const must = (step: ReturnType<typeof cycleCli>): Record<string, any> => {
+    if (step.status !== 0) throw new Error(`cycle step failed: ${JSON.stringify(step.body)}${step.stderr}`);
+    return step.body;
+};
+
+/**
+ * The post-QA path of design 6.4: the docs and retro marks, their commit, the closure and the commit of the run record.
+ * Returns the sealed commit, the administrative commit and what the closure reported.
+ */
+export function closeCycle(repo: SealedRepo, options: { delivery?: string } = {}): { qa: string; audit: string; closure: Record<string, any> } {
+    const qa = repo.git('rev-parse', 'HEAD');
+    must(cycleCli(repo, 'finish', '--phase', 'docs'));
+    must(cycleCli(repo, 'finish', '--phase', 'retro'));
+    repo.git('add', '--', SEALED_PLAN);
+    repo.git('commit', '-q', '-m', 'docs: phase marks');
+    const closure = must(cycleCli(repo, 'finish', '--phase', 'close', ...(options.delivery ? ['--delivery', options.delivery] : [])));
+    if (closure.audit) {
+        repo.git('add', '-f', '--', closure.audit as string);
+        repo.git('commit', '-q', '-m', 'chore: run record');
+    }
+    return { qa, audit: repo.git('rev-parse', 'HEAD'), closure };
 }

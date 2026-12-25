@@ -10,6 +10,7 @@ import { AuditError, isRunId } from '../../core/audit/schema';
 import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/approval';
 import { readPhaseState } from '../../core/evidence/phase-state';
 import { verifyDelivery } from '../../core/evidence/delivery';
+import { applyRecord, DELIVERY_DECISIONS, finishClose } from '../../core/evidence/finish';
 import { detailsFor } from '../../core/evidence/reasons';
 import { assertPair, pinnedPair, suspension } from '../../core/evidence/protocol';
 import { applyPatch, finishPhase, type PostQaOutcome } from '../../core/evidence/post-qa';
@@ -132,28 +133,34 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
 
     cycle
         .command('apply')
-        .description('after the seal, replace one destination the approved policy grants to the phase')
+        .description('after the seal, replace one destination the approved policy grants to the phase, or the narrative of the Change Record')
         .requiredOption('--run <id>', 'run id returned by open')
-        .requiredOption('--phase <phase>', 'docs or retro')
+        .requiredOption('--phase <phase>', 'docs, retro or record')
         .requiredOption('--file <path>', 'JSON {path, priorDigest, content}')
         .action((options: { run?: string; phase?: string; file?: string }) => guarded('apply', () => {
             const id = run(options.run);
             const phase = required(options.phase, '--phase');
-            if (phase !== 'docs' && phase !== 'retro') throw new AuditError('invalid-event', '--phase must be docs or retro');
+            if (phase !== 'docs' && phase !== 'retro' && phase !== 'record') throw new AuditError('invalid-event', '--phase must be docs, retro or record');
             const patch = readDocument(required(options.file, '--file'), 2 * MAX_WRITE_BYTES);
-            writeFailure(() => outcome(applyPatch(process.cwd(), id, phase, patch)));
+            writeFailure(() => outcome(phase === 'record' ? applyRecord(process.cwd(), id, patch) : applyPatch(process.cwd(), id, phase, patch)));
         }));
 
     cycle
         .command('finish')
-        .description('after the seal, complete a phase: mark the bound plan; retro archives the branch ledger first')
+        .description('after the seal, complete a phase: mark the bound plan (retro archives the branch ledger first) or close the run')
         .requiredOption('--run <id>', 'run id returned by open')
-        .requiredOption('--phase <phase>', 'docs or retro')
-        .action((options: { run?: string; phase?: string }) => guarded('finish', () => {
+        .requiredOption('--phase <phase>', 'docs, retro or close')
+        .option('--delivery <decision>', `with close, the chosen delivery: ${DELIVERY_DECISIONS.join(', ')}`)
+        .action((options: { run?: string; phase?: string; delivery?: string }) => guarded('finish', () => {
             const id = run(options.run);
             const phase = required(options.phase, '--phase');
             if (phase === 'docs') return outcome(finishPhase(process.cwd(), id, 'docs'));
-            if (phase !== 'retro') throw new AuditError('invalid-event', '--phase must be docs or retro');
+            if (phase === 'close') {
+                const closed = finishClose(process.cwd(), id, { decision: options.delivery });
+                if (closed.status === 'applied') for (const warning of closed.warnings) process.stderr.write(`awm cycle finish: warning: ${warning}\n`);
+                return outcome(closed);
+            }
+            if (phase !== 'retro') throw new AuditError('invalid-event', '--phase must be docs, retro or close');
             const result = finishRetro(process.cwd(), id);
             for (const warning of result.warnings) process.stderr.write(`awm cycle finish: warning: ${warning}\n`);
             outcome(result);

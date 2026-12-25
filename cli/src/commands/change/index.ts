@@ -8,6 +8,7 @@ import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
+import { branchClosure } from '../../core/evidence/finish';
 import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
 import { hasOptOut } from '../../core/changes/trailers';
@@ -107,16 +108,22 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const range = resolveRange(root, opts.base);
     if (!range.ok) return failed(range.failure);
     const { head } = range;
+    // Under the protocol the record describes the closed cycle: its sealed commit is the verified one, and nothing is run again.
+    const cycle = branchClosure(root, range.mergeBase, head);
+    if (cycle !== null && !cycle.ok) return fail(cycle.code, cycle.message, cycle.remedy);
+    const notices = cycle === null ? [] : cycle.notices;
     const derived = deriveFields(root, range.mergeBase, head);
     if (!derived.ok) return fail(derived.diagnostic.code, derived.diagnostic.message);
     const movedAfterDerive = headMovedFailure(root, head);
     if (movedAfterDerive) return failed(movedAfterDerive);
 
-    // R3.6: the tree equals HEAD (apart from docs/changes and the runtime state) and a receipt vouches for HEAD.
+    // R3.6: the tree equals HEAD (apart from docs/changes and the runtime state) and a receipt vouches for HEAD,
+    // or for the commit the cycle sealed, whose later commits the delivery check has already judged.
     const own = ownAuditDelta(root);
     if (isDirtyOutside(root, own === null ? [RECORD_DIR] : [RECORD_DIR, own])) return fail('tree-dirty', `working tree has uncommitted changes outside ${RECORD_DIR}/`, REMEDY_RECEIPT);
-    const receipt = readReceipt(root, head);
-    if (!receipt.ok) return fail(receipt.code, `no valid sensor receipt for HEAD ${head.slice(0, 12)}`, REMEDY_RECEIPT);
+    const verified = cycle === null ? head : cycle.verified;
+    const receipt = readReceipt(root, verified);
+    if (!receipt.ok) return fail(receipt.code, `no valid sensor receipt for ${cycle === null ? 'HEAD' : 'the sealed commit'} ${verified.slice(0, 12)}`, REMEDY_RECEIPT);
     const verification: Verification = { commit: receipt.receipt.commit, overall: receipt.receipt.overall, sensors: receipt.receipt.sensors, receipt_digest: receipt.receipt.digest };
 
     let dir = inspectRecordDir(root);
@@ -125,7 +132,7 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const existing = dir.kind === 'ok' ? recordsWithSlug(dir.dir, slug) : [];
     if (existing === null) return fail('io-failed', `could not list ${RECORD_DIR}`);
 
-    if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root });
+    if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices });
 
     if (existing.length > 0) return fail('record-exists', `a record for slug "${slug}" already exists (${existing[0]})`, 'use --refresh to update derived fields');
     const date = utcDate(deps);
@@ -134,7 +141,7 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const links: { plan?: string; issue?: string } = {};
     if (opts.plan !== undefined) links.plan = opts.plan;
     if (opts.issue !== undefined) links.issue = opts.issue;
-    const content = renderSkeleton({ id, fields: derived.fields, verification, links, provenance: provenance(root, opts) });
+    const content = renderSkeleton({ id, fields: derived.fields, verification, links, provenance: provenance(root, opts), notices });
     if (content === null) return fail('skeleton-invalid', 'the record skeleton could not be rendered');
     // R3.4: a change touching thousands of directories (or a huge receipt) outgrows the record bound: say so, instead of a validation code.
     if (Buffer.byteLength(content, 'utf8') > MAX_RECORD_BYTES) return fail('record-too-large', `the generated record would exceed ${MAX_RECORD_BYTES} bytes`, tooLargeRemedy(derived.fields, verification));
@@ -152,17 +159,17 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     return { code: 0, stdout: `Created ${RECORD_DIR}/${id}.md\n`, stderr: '' };
 }
 
-interface RefreshInput { dir: RecordDir; existing: string[]; slug: string; fields: DerivedFields; verification: Verification; head: string; root: string }
+interface RefreshInput { dir: RecordDir; existing: string[]; slug: string; fields: DerivedFields; verification: Verification; head: string; root: string; notices: string[] }
 
 /** R3.11: rewrites only the derived fields and verification of the one existing record. */
-function refresh({ dir, existing, slug, fields, verification, head, root }: RefreshInput): CommandResult {
+function refresh({ dir, existing, slug, fields, verification, head, root, notices }: RefreshInput): CommandResult {
     if (dir.kind !== 'ok' || existing.length === 0) return fail('record-missing', `no record found for slug "${slug}"`, `run awm change new ${slug} to create it`);
     if (existing.length > 1) return fail('record-ambiguous', `${existing.length} records exist for slug "${slug}"; keep one`);
     const name = existing[0];
     const target = path.join(dir.dir, name);
     const current = readRecord(target, name);
     if (!current.ok) return fail(current.code, current.message);
-    const next = refreshDerived(current.text, fields, verification);
+    const next = refreshDerived(current.text, fields, verification, notices);
     if (next !== null && Buffer.byteLength(next, 'utf8') > MAX_RECORD_BYTES) return fail('record-too-large', `${esc(name)} would exceed ${MAX_RECORD_BYTES} bytes once refreshed`, tooLargeRemedy(fields, verification));
     if (next === null) return fail('record-invalid', `${esc(name)} has unparseable frontmatter, misses a derived key, or cannot be refreshed safely`);
     const moved = headMovedFailure(root, head);
