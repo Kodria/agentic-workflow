@@ -10,7 +10,7 @@ import * as gitModule from '../../../src/core/changes/git';
 import { buildReceipt, writeReceipt } from '../../../src/core/changes/receipt';
 import { MAX_RECORD_BYTES, PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
-import { applyCli, closeCycle, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { applyCli, closeCycle, cycleCli, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { auditFile, auditLines } from '../../helpers/audit-fixture';
 import { bytesDigest } from '../../../src/core/evidence/write-policy';
 
@@ -20,7 +20,7 @@ const realBefore = listReal();
 // The command only reads the throwaway repository: the real checkout is never touched.
 afterEach(() => expect(listReal()).toEqual(realBefore));
 
-interface Diag { code: string; message: string; field?: string }
+interface Diag { code: string; message: string; field?: string; remedy?: string }
 interface Rec { path: string; state: string; diagnostics: Diag[] }
 interface Report { state: string; records: Rec[] }
 
@@ -1244,6 +1244,32 @@ describe('awm change validate after the QA seal', () => {
         expect(source.code).toBe(2);
         expect(codes(source.report)).toContain('cycle-not-deliverable');
         expect(messages(source.report)).toContain(named);
+    });
+
+    test('reports the whole next step of a cycle refusal, apart from the clipped message', () => {
+        delivered();
+        cycle.put('src/app.ts', 'export const app = 2;\n');
+        fs.rmSync(path.join(cycle.root, 'docs', 'guide.md'));
+
+        const source = validate();
+        const [refusal] = source.report.records[0].diagnostics.filter((d) => d.code === 'cycle-not-deliverable');
+
+        expect(refusal.message).toContain('src/app.ts');
+        expect(refusal.remedy!.length).toBeGreaterThan(300);
+        expect(refusal.remedy).not.toContain('…');
+        expect(refusal.remedy!.match(/take the change through QA again/g)).toHaveLength(2);
+        expect(runChangeValidate(cycle.root, undefined, { base: 'main' }).stdout).toContain(`remedy: ${refusal.remedy}`);
+    });
+
+    test('a limited cycle with an uncommitted run record is not reported as ready to deliver', () => {
+        cycle = makeSealedRepo({ negotiated: true, branch: 'feat/x', untrackedRecord: true });
+        for (const phase of ['docs', 'retro', 'close']) expect(cycleCli(cycle, 'finish', '--phase', phase).status).toBe(0);
+        cycle.git('commit', '-q', '-m', 'docs: marks', '--', 'docs/plans/feature.md');
+
+        const report = validate().report;
+
+        expect(codes(report)).toEqual(['cycle-not-deliverable']);
+        expect(messages(report)).toContain('audit-uncommitted');
     });
 
     test('rejects a record commit that carries anything else', () => {

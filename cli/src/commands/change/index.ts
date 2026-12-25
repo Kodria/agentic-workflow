@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { Command } from 'commander';
 import type { CommandResult } from '../../core/command-result';
-import { fail, failed, inCwd as inCwdShared, line } from '../../core/changes/command';
+import { fail, failed, failWithStep, inCwd as inCwdShared, line } from '../../core/changes/command';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
@@ -16,7 +16,7 @@ import { readReceipt, sensorPairs } from '../../core/changes/receipt';
 import { refreshDerived, renderSkeleton } from '../../core/changes/render';
 import { isRegularFileInside } from '../../core/changes/fs-safe';
 import { createExclusive, createRecordDir, inspectRecordDir, readRecord, recordsWithSlug, replaceRecord, unchangedSince, type RecordDir } from '../../core/changes/record-io';
-import { esc, isCanonicalIso, isHttpsUrl, isObj, isSingleLine, isWellFormed, sliceNoSplit } from '../../core/changes/text-safety';
+import { cleanText, esc, isCanonicalIso, isHttpsUrl, isObj, isSingleLine, isWellFormed, sliceNoSplit } from '../../core/changes/text-safety';
 import { DERIVED_KEYS, MAX_RECORD_BYTES, RECORD_DIR, type ChangeRecord, type DerivedFields, type Diagnostic, type Verification } from '../../core/changes/types';
 import { validateRecordShape } from '../../core/changes/validate-shape';
 
@@ -110,7 +110,7 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const { head } = range;
     // Under the protocol the record describes the closed cycle: its sealed commit is the verified one, and nothing is run again.
     const cycle = branchClosure(root, range.mergeBase, head);
-    if (cycle !== null && !cycle.ok) return fail(cycle.code, cycle.message, cycle.remedy);
+    if (cycle !== null && !cycle.ok) return failWithStep(cycle.code, cycle.message, cycle.remedy);
     const notices = cycle === null ? [] : cycle.notices;
     const derived = deriveFields(root, range.mergeBase, head);
     if (!derived.ok) return fail(derived.diagnostic.code, derived.diagnostic.message);
@@ -205,10 +205,11 @@ const MAX_LATE_PATHS = 20;
 /** Each half of a `derived-mismatch` message gets this many UTF-16 units, so the recorded and the derived value are both always visible. */
 const MAX_SHOWN_VALUE = 120;
 
-const safeDiagnostic = (d: Diagnostic): Diagnostic => {
-    const base: Diagnostic = { code: line(d.code), message: line(d.message) };
-    return d.field === undefined ? base : { ...base, field: line(d.field) };
-};
+const safeDiagnostic = (d: Diagnostic): Diagnostic => ({
+    code: line(d.code), message: line(d.message),
+    ...(d.field === undefined ? {} : { field: line(d.field) }),
+    ...(d.remedy === undefined ? {} : { remedy: cleanText(d.remedy) }),
+});
 
 /**
  * One record's report: every text field made single-line and bounded, at most 20 diagnostics. `dropped` counts the diagnostics
@@ -227,7 +228,10 @@ function formatText(state: RunState, records: RecordReport[]): string {
     const lines = [`Change Record validation: ${state}${state === 'exempt' ? ' (Change-Record: none)' : ''}`];
     for (const r of records) {
         lines.push(line(`- ${r.path}: ${r.state}`));
-        for (const d of r.diagnostics) lines.push(line(`  - ${d.code}${d.field === undefined ? '' : ` (${d.field})`}: ${d.message}`));
+        for (const d of r.diagnostics) {
+            lines.push(line(`  - ${d.code}${d.field === undefined ? '' : ` (${d.field})`}: ${d.message}`));
+            if (d.remedy !== undefined) lines.push(`    remedy: ${d.remedy}`);
+        }
     }
     return `${lines.join('\n')}\n`;
 }
@@ -341,7 +345,7 @@ function checkCycle(run: ValidateRun, rel: string, record: ChangeRecord, out: Di
     const { closure } = run;
     if (closure === null || runGit(run.root, ['cat-file', '-e', `${run.mergeBaseSha}:${rel}`]) !== null) return false;
     if (closure.ok) out.push(...closedRecordProblems(run.root, rel, record, closure, run.mergeBaseSha, run.head));
-    else out.push({ code: closure.code, message: `${closure.message}; ${closure.remedy}` });
+    else out.push({ code: closure.code, message: closure.message, remedy: closure.remedy });
     return true;
 }
 
@@ -412,9 +416,9 @@ function branchVerdict(run: ValidateRun): { state: RunState; records: RecordRepo
     const names = added.filter(isRecordPath);
     if (names.length === 0) {
         if (hasOptOut(run.root, [`${run.mergeBaseSha}..${run.head}`])) return { state: 'exempt', records: [] };
-        // A limited cycle has no certified record to add: saying so is not the same as a forgotten one.
+        // What holds the cycle is not a forgotten record: an undeliverable or limited one has none to add.
         const { closure } = run;
-        if (closure !== null && !closure.ok && closure.code === 'not-certified') return verdict([finish(RECORD_DIR, [{ code: closure.code, message: `${closure.message}; ${closure.remedy}` }])]);
+        if (closure !== null && !closure.ok) return verdict([finish(RECORD_DIR, [{ code: closure.code, message: closure.message, remedy: closure.remedy }])]);
         return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: 'this branch adds no Change Record and no commit carries Change-Record: none' }])]);
     }
     const records = names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true));

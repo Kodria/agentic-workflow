@@ -829,6 +829,24 @@ describe('quality-evidence/v1 negotiation and reversion', () => {
         } finally { repo.cleanup(); }
     });
 
+    // Design 7 gates resume, dispatch and empirical admission. What a person or the edit hook asks for is not the cycle.
+    it('a suspended unsealed run leaves explicit sensors and the edit hook running', () => {
+        const repo = makeNativeRepo({ negotiated: true });
+        const counter = path.join(repo.home, 'sensor-launches');
+        try {
+            fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'project-sensors', sensors: { unit: {
+                source: 'project', enabled: true, fast: true, formatter: 'exit-code',
+                command: { executable: 'node', resolution: 'path', args: ['-e', `require('fs').appendFileSync(${JSON.stringify(counter)}, 'x')`] },
+            } } }));
+            repo.registry!.publish({ protocols: [PROTOCOL], note: 'updated' });
+
+            for (const args of [['sensors', 'hook-fast'], ['sensors', 'run']]) runCli(args, repo.root);
+
+            expect(fs.readFileSync(counter, 'utf8')).toHaveLength(2);
+        } finally { repo.cleanup(); }
+    });
+
     it('suspends an unsealed run too, with or without a journal, before any sensor runs', async () => {
         const repo = makeNativeRepo({ negotiated: true });
         try {

@@ -1222,12 +1222,12 @@ While frozen nothing is launched and the output is `overall: "skipped"` with tha
 
 ## Quality cycle (`awm cycle`)
 
-`awm cycle open --flow <id>` negotiates the `quality-evidence/v1` protocol with the configured registries. A registry declares it with `"protocols": ["quality-evidence/v1"]` in its `awm-registry.json`; the run then pins the CLI version and that registry's commit (`protocol` in the output, `null` when none declares it). While the installed pair differs from the pinned one the run is suspended (`incompatible-pair`, `protocol-pair-mismatch`, `ADMISSION_PROTOCOL_PAIR_MISMATCH`): nothing is dispatched and no sensor runs; restoring the pair resumes the same run id. A run that negotiated nothing cannot be sealed (`protocol-not-negotiated`).
+`awm cycle open --flow <id>` negotiates the `quality-evidence/v1` protocol with the configured registries. A registry declares it with `"protocols": ["quality-evidence/v1"]` in its `awm-registry.json`; the run then pins the CLI version and that registry's commit (`protocol` in the output, `null` when none declares it). Until the run is closed, while the installed pair differs from the pinned one it is suspended (`incompatible-pair`, `protocol-pair-mismatch`, `ADMISSION_PROTOCOL_PAIR_MISMATCH`): it is not resumed, nothing is dispatched and no plan is admitted; restoring the pair resumes the same run id. A sealed run stays frozen, so no sensor runs. On a run not yet sealed, an explicit `awm sensors run` and the edit hook keep working: they neither resume nor admit the cycle. A closed run no longer depends on the pair. A run that negotiated nothing cannot be sealed (`protocol-not-negotiated`).
 
 After the seal, in this order:
 
 1. `awm cycle apply --run <id> --phase docs|retro --file <patch.json>` for the guides the approved policy grants, then `awm cycle finish --run <id> --phase docs` and `--phase retro`. Commit those changes.
-2. `awm cycle finish --run <id> --phase close [--delivery merged|pull-request|kept|discarded|unknown]` checks the delivery, records `run.close` and closes the run. A closed run takes no further phase writes and is not reopened.
+2. `awm cycle finish --run <id> --phase close [--delivery merged|pull-request|kept|discarded|unknown]` checks the delivery, records `run.close` and closes the run. A closed run takes no further phase writes and is not reopened. Run the same command again after step 3: on a closed run it checks that HEAD holds the complete record and that nothing else moved since the seal, and rejects by name otherwise. This is the delivery check of a `not_certified` run.
 3. Commit the complete record by its exact path: `git add -f -- docs/awm/audit/<id>.jsonl` and `git commit`. A missing or empty record is only warned about; one that lost lines (`audit-incomplete`) or is not committed (`audit-uncommitted`) blocks delivery.
 4. For a certified run: `awm change new <slug>`, then `awm cycle apply --run <id> --phase record --file <patch.json>` for the narrative (`title`, `summary_short`, `manual_validation`, `risks`, `rollback` and the four body sections; nothing else), commit the record alone, and `awm change validate --strict` with the same `--base`.
 
@@ -1354,7 +1354,7 @@ Change Record validation: valid
 - docs/changes/2026-10-17-add-b.md: valid
 ```
 
-`--json` prints `{"state": ..., "records": [{"path", "state", "diagnostics": [{"code", "message", "field"?}]}]}` on one line; `state` is `valid`, `invalid` or `exempt`:
+`--json` prints `{"state": ..., "records": [{"path", "state", "diagnostics": [{"code", "message", "field"?, "remedy"?}]}]}` on one line (`remedy`, the whole next step, accompanies a refusal of the quality cycle and is not clipped); `state` is `valid`, `invalid` or `exempt`:
 
 ```json
 {"state":"invalid","records":[{"path":"docs/changes/2026-10-17-add-b.md","state":"invalid","diagnostics":[{"code":"code-changed-after-verification","message":"1 file changed after b8526c39b085: src/c.js"}]}]}
@@ -1375,7 +1375,7 @@ What is checked, in this order (the checks that read record fields run only once
 
 | Code | Meaning |
 |---|---|
-| `record-missing` | No record added and no opt-out trailer; or the named file is not a regular file in the working tree. |
+| `record-missing` | No record added and no opt-out trailer; or the named file is not a regular file in the working tree. When the branch adds none and a quality cycle holds it, that cycle's refusal is reported instead. |
 | `record-uncommitted` | Without `[path]`: the record has uncommitted changes, so the verdict would not describe the committed file. |
 | `name-invalid`, `frontmatter-missing`, `yaml-invalid`, `yaml-alias`, `unknown-field`, `field-invalid`, `body-section-missing`, `record-too-large`, `input-invalid` | The record does not follow the format `awm.change-record/v1` (allowed keys, field rules, the four body sections in order, at most 64 KiB, YAML without anchors or aliases). |
 | `pending-content` | A `<!-- awm:pending -->` marker is left. |

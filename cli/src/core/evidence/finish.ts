@@ -70,9 +70,11 @@ function appendClose(root: string, runId: string, seal: string, decision: Delive
 export function finishClose(cwd: string, runId: string, options: { decision?: string } = {}): CloseOutcome {
     const decision = (options.decision ?? 'unknown') as DeliveryDecision;
     if (!DELIVERY_DECISIONS.includes(decision)) throw new AuditError('invalid-event', `--delivery must be one of ${DELIVERY_DECISIONS.join(', ')}`);
-    const delivery = verifyDelivery(cwd, runId);
-    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const root = checkoutAt(cwd).root.path;
+    // Sobre una ejecución ya cerrada comprueba la entrega confirmada: es lo único que la mira en una limitada.
+    const repeated = readPhaseName(root, runId) === 'closed';
+    const delivery = verifyDelivery(cwd, runId, { committed: repeated });
+    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const level = delivery.level!;
     return sealLocked(root, runId, (): CloseOutcome => {
         let warnings = cycleWarnings(root, runId);
@@ -87,9 +89,10 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
         }
         closeRun(root, runId);
         const audit = probeAudit(root, runId) === null ? auditPath(runId) : null;
-        const commit = audit === null ? '' : `commit the run record with \`git add -f -- ${audit}\` and \`git commit\`, then `;
+        const commit = audit === null || repeated ? '' : `commit the run record with \`git add -f -- ${audit}\` and \`git commit\`, then `;
+        const check = repeated ? '' : `check the delivery with \`awm cycle finish --run ${runId} --phase close\`, then `;
         const next = level === 'certified' ? `${commit}create the Change Record with \`awm change new <slug>\``
-            : `${commit}deliver without a Change Record: a not_certified cycle has no certified record`;
+            : `${commit}${check}deliver without a Change Record: a not_certified cycle has no certified record`;
         return {
             status: 'applied', phase: 'closed', level, commit: delivery.commit!, overall: level === 'certified' ? 'pass' : 'not_certified',
             audit, warnings, next,
@@ -104,7 +107,7 @@ export type BranchCycle =
     | { kind: 'none' }
     | { kind: 'unsealed'; runId: string }
     | { kind: 'lost'; runId: string }
-    | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean }
+    | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean; unrecorded: boolean }
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
 
 /** El commit pertenece a `mergeBase..head` (el propio merge-base cuenta: una corrida se abre sobre él). */
@@ -133,6 +136,22 @@ function carriedWithoutItsCommit(root: string, runId: string, mergeBase: string,
 }
 
 /**
+ * Cerrada en esta rama sin que ninguna referencia contenga su registro: nada prueba que se entregó,
+ * así que perder el commit sellado no la suelta. Una ejecución sin rama no retiene a ninguna.
+ */
+function closedUnrecorded(root: string, runId: string): boolean {
+    try {
+        const checkout = checkoutAt(root);
+        const owner = readOwner(runDir(checkout, runId), runId);
+        if (!owner || !samePlace(owner.root, checkout.root) || owner.branch === null || owner.branch !== currentBranch(root)) return false;
+    } catch {
+        return false;
+    }
+    const recorded = runGit(root, ['log', '--all', '-1', '--format=%H', '--', `:(literal)${auditPath(runId)}`]);
+    return recorded === null || recorded.trim() === '';
+}
+
+/**
  * Qué ejecución gobierna la entrega de la rama `mergeBase..head` en este checkout: la sellada más
  * reciente cuyo commit está en el rango; si no, una cuyo commit sellado se perdió de la historia o
  * con el sello perdido; si no, una abierta bajo el protocolo y aún sin sellar. Sin estado local no hay ninguna (límite local de §6.4).
@@ -144,7 +163,7 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
     const names = fs.existsSync(cycles) ? fs.readdirSync(cycles).filter(isRunId).sort() : [];
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
     let lost: string | null = null;
-    let rewritten: { runId: string; approval: Approval; closed: boolean } | null = null;
+    let rewritten: { runId: string; approval: Approval; closed: boolean; unrecorded: boolean } | null = null;
     for (const runId of names) {
         try {
             const phase = readPhaseName(root, runId);
@@ -156,7 +175,8 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
             if (approval.rootDigest !== rootDigest(root)) continue;
             const found = { runId, approval, closed: phase === 'closed' };
             if (!isAncestor(root, approval.commit, head)) {
-                if (carriedWithoutItsCommit(root, runId, mergeBase, head)) rewritten = found;
+                if (carriedWithoutItsCommit(root, runId, mergeBase, head)) rewritten = { ...found, unrecorded: false };
+                else if (found.closed && closedUnrecorded(root, runId)) rewritten = { ...found, unrecorded: true };
             } else if (!isAncestor(root, approval.commit, mergeBase)) sealed.push(found);
         } catch {
             if (ownsBroken(root, runId, mergeBase, head)) lost = runId;
@@ -191,18 +211,19 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
     }
     if (cycle.kind === 'rewritten') {
         return refused('history-rewritten', `the commit run ${runId} sealed (${cycle.approval.commit.slice(0, 12)}) is no longer part of this branch`,
-            cycle.closed ? 'open a new run with `awm cycle open --flow <id>` and take the change through QA again'
+            cycle.closed ? `open a new run with \`awm cycle open --flow <id>\` and take the change through QA again${cycle.unrecorded
+                ? `; if this branch no longer carries that work (a reused branch name), delete \`.awm/evidence/cycles/${runId}\`` : ''}`
                 : `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`);
-    }
-    if (cycle.approval.level === 'limited') {
-        return refused('not-certified', `run ${runId} was sealed with the limitation not_certified, so there is no certified record`,
-            'deliver without a Change Record; do not add Change-Record: none, which would hide the limitation');
     }
     if (!cycle.closed) return refused('cycle-not-closed', `run ${runId} is not closed`, `run ${close}, commit the run record, then try again`);
     const delivery = verifyDelivery(root, runId, { committed: true });
     if (!delivery.canDeliver) {
         const found = delivery.details.map((d) => (d.paths.length === 0 ? d.reason : `${d.reason} (${d.paths.join(', ')})`)).join('; ');
         return refused('cycle-not-deliverable', `${found} [run ${runId}]`, delivery.details.map((d) => d.next).filter(Boolean).join('; '));
+    }
+    if (cycle.approval.level === 'limited') {
+        return refused('not-certified', `run ${runId} was sealed with the limitation not_certified, so there is no certified record`,
+            'deliver without a Change Record; do not add Change-Record: none, which would hide the limitation');
     }
     return { ok: true, runId, verified: cycle.approval.commit, notices: cycleWarnings(root, runId).length === 0 ? [] : [auditNotice(runId)] };
 }

@@ -11,7 +11,8 @@ import { finishClose } from '../../../src/core/evidence/finish';
 import { sealCycle } from '../../../src/core/evidence/approval';
 import { bytesDigest } from '../../../src/core/evidence/write-policy';
 import { accreditReviews, applyCli, cycleCli, makeNativeRepo, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
-import { auditLines } from '../../helpers/audit-fixture';
+import { auditLines, commonCycleDir } from '../../helpers/audit-fixture';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -230,6 +231,44 @@ describe('cycle finish --phase close on every route', () => {
     const closes = () => auditLines(cycle.root, cycle.runId).filter((event) => event.type === 'run.close');
     const guide = () => fs.readFileSync(path.join(cycle.root, 'docs', 'guide.md'), 'utf8');
 
+    const record = () => `docs/awm/audit/${cycle.runId}.jsonl`;
+    const commitRecord = () => { cycle.git('add', '-f', '--', record()); cycle.git('commit', '-q', '-m', 'chore: run record'); };
+
+    test('repeating the closure of a limited run checks that HEAD holds the whole record and nothing else moved', () => {
+        make();
+        const first = close();
+        expect(first.body.next).toContain(`awm cycle finish --run ${cycle.runId} --phase close`);
+
+        const uncommitted = close();
+        expect(uncommitted.status).toBe(1);
+        expect(uncommitted.body).toMatchObject({ status: 'rejected', reasons: ['audit-uncommitted'], details: [{ paths: [record()] }] });
+        expect(uncommitted.body.details[0].next).toContain(`git add -f -- ${record()}`);
+
+        commitRecord();
+        expect(close().body).toMatchObject({ status: 'applied', level: 'limited', overall: 'not_certified' });
+
+        cycle.put('src/app.ts', 'export const app = 4;\n');
+        cycle.git('commit', '-q', '-m', 'feat: later', '--', 'src/app.ts');
+        const moved = close();
+        expect(moved.body).toMatchObject({ status: 'rejected', reasons: ['technical-change'], details: [{ paths: ['src/app.ts'] }] });
+        expect(closes()).toHaveLength(1);
+    });
+
+    test('a closed run keeps delivering after the CLI or the registry is updated', () => {
+        make({ certified: true });
+        expect(close().status).toBe(0);
+        commitRecord();
+
+        cycle.registry!.publish({ protocols: ['quality-evidence/v1'], minCliVersion: '1.0.0' });
+        const owner = path.join(commonCycleDir(cycle.root, cycle.runId), 'owner.json');
+        const changed = JSON.parse(fs.readFileSync(owner, 'utf8'));
+        changed.pair.cli = '0.0.1';
+        fs.writeFileSync(owner, JSON.stringify(changed));
+
+        expect(verifyDelivery(cycle.root, cycle.runId, { committed: true })).toMatchObject({ canDeliver: true, reasons: [] });
+        expect(close().body).toMatchObject({ status: 'applied' });
+    });
+
     test.each(['opt-out', 'native-gate'])('a %s project closes as not_certified', (mode) => {
         make({ files: { '.awm/sensors.json': JSON.stringify({ schemaVersion: 3, mode, reason: 'declared' }) } });
 
@@ -256,6 +295,7 @@ describe('cycle finish --phase close on every route', () => {
         expect(unknown.stderr).toContain('pull-request');
 
         expect(close().body).toMatchObject({ status: 'applied' });
+        commitRecord();
         expect(close('--delivery', 'merged').body).toMatchObject({ status: 'applied', phase: 'closed', warnings: [] });
         expect(closes()).toEqual([expect.objectContaining({ data: { decision: 'unknown' } })]);
     });

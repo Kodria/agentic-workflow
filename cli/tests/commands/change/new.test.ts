@@ -1242,6 +1242,47 @@ describe('awm change new after the QA seal', () => {
         expect(refused.stderr).toContain(closed ? 'awm cycle open' : `awm cycle reopen --run ${cycle.runId}`);
     });
 
+    test('keeps the whole next step of a refusal, however many reasons it has', () => {
+        make();
+        closeCycle(cycle);
+        cycle.git('reset', '-q', 'HEAD~1');
+        cycle.put('src/app.ts', 'export const app = 2;\n');
+        fs.rmSync(path.join(cycle.root, 'docs', 'guide.md'));
+
+        const refused = create();
+
+        refusal(refused, 'cycle-not-deliverable');
+        const remedy = refused.stderr.split('\n')[1];
+        expect(remedy.length).toBeGreaterThan(300);
+        expect(remedy).not.toContain('…');
+        expect(remedy).toContain(`git add -f -- ${audit()}`);
+        expect(remedy.match(/take the change through QA again/g)).toHaveLength(2);
+    });
+
+    test('refuses a closed run whose record was never committed once history drops its commit', () => {
+        make({ untrackedRecord: true });
+        fs.appendFileSync(path.join(cycle.root, '.git', 'info', 'exclude'), 'docs/awm/audit/\n');
+        for (const phase of ['docs', 'retro']) expect(cycleCli(cycle, 'finish', '--phase', phase).status).toBe(0);
+        cycle.git('add', '--', 'docs/plans/feature.md');
+        cycle.git('commit', '-q', '-m', 'docs: marks');
+        expect(cycleCli(cycle, 'finish', '--phase', 'close').status).toBe(0);
+        cycle.git('reset', '-q', '--soft', 'main');
+        cycle.git('commit', '-q', '-m', 'feat: squashed');
+
+        const refused = create();
+
+        refusal(refused, 'history-rewritten');
+        expect(refused.stderr).toContain('awm cycle open');
+        expect(refused.stderr).toContain(`.awm/evidence/cycles/${cycle.runId}`);
+        // Another branch is not held by it.
+        cycle.git('checkout', '-q', '-b', 'feat/other');
+        expect(create().stderr).toMatch(/^receipt-missing:/);
+        cycle.git('checkout', '-q', 'feat/x');
+        // The run was dropped on purpose: with its local state gone nothing holds the branch.
+        fs.rmSync(path.join(cycle.root, '.awm', 'evidence', 'cycles', cycle.runId), { recursive: true });
+        expect(create().stderr).toMatch(/^receipt-missing:/);
+    });
+
     test('a later branch is not held by a cycle that was already merged by squash', () => {
         make();
         closeCycle(cycle);

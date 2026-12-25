@@ -219,7 +219,8 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
         const problem = recordProblem(root, runId, options.committed === true);
         if (problem !== null) add(problem, audit);
     }
-    const suspended = suspension(root, runId);
+    // La pareja se exige hasta el cierre: actualizar después no invalida lo ya cerrado (diseño §7).
+    const suspended = phase === 'closed' ? null : suspension(root, runId);
     if (suspended !== null) reasons.add('protocol-pair-mismatch');
     const sensors = sensorEvidence(root, approval);
     if (sensors !== null) add(sensors, sensors === 'sensors-receipt-changed' ? `.awm/sensors/runs/${approval.commit}.json` : '.awm/sensors.json');
