@@ -4,7 +4,7 @@ import path from 'path';
 import { Command } from 'commander';
 import childProcess from 'child_process';
 import { cloneRepo, importCommits, makeRepo, nonRepoDir, posixOnly, type TestRepo } from '../../core/changes/helpers';
-import { registerChangeCommand, runChangeNew, type NewOpts } from '../../../src/commands/change';
+import { registerChangeCommand, runChangeNew, type NewOpts, runChangeValidate } from '../../../src/commands/change';
 import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import * as ledgerStore from '../../../src/core/ledger/store';
 import { buildReceipt, writeReceipt, type SensorReceipt } from '../../../src/core/changes/receipt';
@@ -17,7 +17,7 @@ import { approvalDigest, type Approval } from '../../../src/core/evidence/approv
 import { MAX_RECORD_BYTES, PENDING_MARKER, type DerivedFields, type Verification } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import { programName } from '../../helpers/program-name';
-import { applyCli, closeCycle, cycleCli, makeNativeRepo, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { applyCli, closeCycle, cycleCli, makeNativeRepo, makeSealedRepo, type NativeRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { auditLines } from '../../helpers/audit-fixture';
 import { deriveFields } from '../../../src/core/changes/derive';
 import { bytesDigest } from '../../../src/core/evidence/write-policy';
@@ -1423,22 +1423,24 @@ describe('awm change new after the QA seal', () => {
             expect(refused.stderr).toContain(cycle.runId);
         });
 
-        test('holds neither another branch nor a recreated one after a bind to a branch cut later', () => {
+        // Bound at a commit of main: a branch cut from main afterwards cannot be told apart from the branch of the work.
+        test('holds every branch that descends from the commit the run was bound at, a recreated one too', () => {
             bindBranchCutLater(false);
             advanceMain();
 
             cycle.git('checkout', '-q', '-b', 'feat/other', 'main');
             commit('other.txt', 'feat: other');
-            expect(create().stderr).toMatch(/^receipt-missing:/);
+            refusal(create(), 'cycle-not-sealed');
 
             cycle.git('branch', '-q', '-D', 'feat/y');
             cycle.git('checkout', '-q', '-b', 'feat/y', 'main');
             commit('again.txt', 'feat: again');
-            expect(create().stderr).toMatch(/^receipt-missing:/);
+            refusal(create(), 'cycle-not-sealed');
         });
 
         test('does not hold another branch, nor a new branch that reuses the name', () => {
-            openRunOnBranch(false);
+            // Bound at a commit only the branch of the cycle has: main never descends from it.
+            openRunOnBranch(true);
             advanceMain();
 
             cycle.git('checkout', '-q', '-b', 'feat/other', 'main');
@@ -1449,6 +1451,70 @@ describe('awm change new after the QA seal', () => {
             cycle.git('checkout', '-q', '-b', 'feat/x', 'main');
             commit('again.txt', 'feat: again');
             expect(create().stderr).toMatch(/^receipt-missing:/);
+        });
+    });
+
+    describe('a branch cut after bind', () => {
+        const commit = (root: string, file: string): void => {
+            fs.writeFileSync(path.join(root, file), `${file}\n`);
+            cycle.git('-C', root, 'add', '-A');
+            cycle.git('-C', root, 'commit', '-q', '-m', `feat: ${file}`);
+        };
+        const bound = (options: Parameters<typeof makeNativeRepo>[0] = {}): NativeRepo => {
+            const repo = makeNativeRepo({ negotiated: true, ...options });
+            cycle = repo as unknown as SealedRepo;
+            return repo;
+        };
+        const held = (result: CommandResult): void => {
+            refusal(result, 'cycle-not-sealed');
+            expect(result.stderr).toContain(cycle.runId);
+        };
+
+        test('from main, where the run was opened and bound, is not certified without the seal', () => {
+            bound();
+            cycle.git('checkout', '-q', '-b', 'feat/y');
+            commit(cycle.root, 'work.txt');
+
+            held(create());
+            const verdict = runChangeValidate(cycle.root, undefined, { base: 'main', json: true });
+            expect(verdict.code).toBe(2);
+            expect(verdict.stdout).toContain('cycle-not-sealed');
+        });
+
+        test('stacked on the branch of the run is held, and so is a detached HEAD there', () => {
+            bound({ branch: 'feat/x', beforeOpen: (repo) => { repo.commit({ 'first.txt': 'first\n' }, 'feat: first'); } });
+            cycle.git('checkout', '-q', '-b', 'feat/stacked');
+            commit(cycle.root, 'work.txt');
+            held(create());
+
+            cycle.git('checkout', '-q', '--detach');
+            held(create());
+        });
+
+        test('in a repository with no detectable default branch is held all the same', () => {
+            bound({ beforeOpen: (repo) => { repo.git('branch', '-m', 'main', 'trunk'); } });
+            cycle.git('checkout', '-q', '-b', 'feat/y');
+            commit(cycle.root, 'work.txt');
+
+            expect(create({ base: undefined }).stderr).toMatch(/^base-unresolved:/);
+            held(create({ base: 'trunk' }));
+        });
+
+        test('that carries the work of a run bound in a linked worktree is held in every checkout, others are not', () => {
+            const repo = bound({ linked: true });
+            commit(repo.bound, 'work.txt');
+
+            cycle.git('checkout', '-q', '-b', 'feat/unrelated');
+            commit(cycle.root, 'other.txt');
+            expect(create().stderr).toMatch(/^receipt-missing:/);
+
+            cycle.git('checkout', '-q', '-b', 'feat/copy', 'feature');
+            held(create());
+
+            // The worktree goes away: its branch, checked out here, still carries the work.
+            cycle.git('worktree', 'remove', '--force', repo.bound);
+            cycle.git('checkout', '-q', 'feature');
+            held(create());
         });
     });
 

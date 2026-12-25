@@ -25,8 +25,8 @@ import { sealLocked } from './approval';
 import { readApproval, readPhaseName, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { branchRecord, forkPoint, verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
-import { pinnedPair } from './protocol';
 import { detailsFor, type ReasonDetail } from './reasons';
+import { heldByOpenRun, stillOnBranch, type Held } from './run-hold';
 import { readRetroRecord, writeRetroRecord, type AuditWarning } from './store';
 import { bytesDigest } from './write-policy';
 
@@ -106,39 +106,10 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
 
 export type BranchCycle =
     | { kind: 'none' }
-    | { kind: 'unsealed'; runId: string }
+    | ({ kind: 'unsealed' } & Held)
     | { kind: 'lost'; runId: string; closed: boolean }
     | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean; unrecorded: boolean }
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
-
-/** El commit pertenece a `mergeBase..head` (el propio merge-base cuenta: una corrida se abre sobre él). */
-const openedInRange = (root: string, base: string, mergeBase: string, head: string): boolean => (
-    isAncestor(root, mergeBase, base) && isAncestor(root, base, head));
-
-/** Los commits por los que pasó la rama desde que existe: borrada y vuelta a crear, empieza de nuevo. */
-const branchTips = (root: string, branch: string): string[] => (
-    runGit(root, ['log', '-g', '--format=%H', `refs/heads/${branch}`, '--'])?.split('\n').filter(Boolean) ?? []);
-
-/**
- * La corrida sigue siendo de esta rama. Abierta o vinculada dentro de `mergeBase..head` lo es sin más.
- * Si la base avanzó por debajo (merge o rebase), lo es mientras su registro no esté en la base, la
- * nombre la rama actual y esta encarnación de la rama haya pasado por el commit donde se vinculó (una
- * rama puede cortarse después de abrir). Sin reflog no se descarta.
- */
-function stillOnBranch(
-    root: string, runId: string, owner: { branch: string | null; base: string; boundAt?: string }, mergeBase: string, head: string,
-): boolean {
-    const at = owner.boundAt ?? owner.base;
-    if (openedInRange(root, owner.base, mergeBase, head) || openedInRange(root, at, mergeBase, head)) return true;
-    if (runGit(root, ['cat-file', '-e', `${mergeBase}:${auditPath(runId)}`]) !== null) return false;
-    const own = (): boolean => isAncestor(root, at, head) && !isAncestor(root, at, mergeBase);
-    const branch = currentBranch(root);
-    // Sin nombre que comparar solo se reconoce un commit propio de la rama.
-    if (owner.branch === null || branch === null) return own();
-    if (owner.branch !== branch) return false;
-    const tips = branchTips(root, branch);
-    return tips.length === 0 || tips.includes(at) || own();
-}
 
 /** La corrida custodiada por este checkout y su rama cuyo sello o estado no se puede leer. */
 function ownsBroken(root: string, runId: string, mergeBase: string, head: string): boolean {
@@ -185,7 +156,7 @@ function isClosed(root: string, runId: string): boolean {
 /**
  * Qué ejecución gobierna la entrega de la rama `mergeBase..head` en este checkout: la sellada más
  * reciente cuyo commit está en el rango; si no, una cuyo commit sellado se perdió de la historia o
- * con el sello perdido; si no, una abierta bajo el protocolo y aún sin sellar. Sin estado local no hay ninguna (límite local de §6.4).
+ * con el sello perdido; si no, una abierta bajo el protocolo y aún sin sellar (ver `run-hold`). Sin estado local no hay ninguna (límite local de §6.4).
  */
 export function branchCycle(checkout: string, mergeBase: string, head: string): BranchCycle {
     // La ruta con la que se selló: Git puede escribir la misma carpeta de otra forma.
@@ -217,8 +188,8 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
     if (newest !== undefined) return { kind: 'sealed', ...newest };
     if (rewritten !== null) return { kind: 'rewritten', ...rewritten };
     if (lost !== null) return { kind: 'lost', ...lost };
-    const open = boundRunsAt(root).find((run) => pinnedPair(root, run.runId) !== null && stillOnBranch(root, run.runId, run, mergeBase, head));
-    return open === undefined ? { kind: 'none' } : { kind: 'unsealed', runId: open.runId };
+    const open = heldByOpenRun(root, mergeBase, head);
+    return open === null ? { kind: 'none' } : { kind: 'unsealed', ...open };
 }
 
 export type Closure =
@@ -233,8 +204,14 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
     const close = `\`awm cycle finish --run ${runId} --phase close\``;
     const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
     if (cycle.kind === 'unsealed') {
-        return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`,
-            `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}`);
+        const finishIt = `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}`;
+        if (cycle.via === 'branch') return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`, finishIt);
+        if (cycle.via === 'descends') {
+            return refused('cycle-not-sealed', `this branch descends from the commit run ${runId} was bound at (${cycle.boundAt.slice(0, 12)}), `
+                + 'so it may carry the work of that unsealed run', finishIt);
+        }
+        return refused('cycle-not-sealed', `run ${runId}, bound to another checkout of this repository, is not closed and this branch carries its work`,
+            `from that checkout, ${finishIt}`);
     }
     if (cycle.kind === 'lost') {
         const [{ next }] = detailsFor(['seal-lost'], new Map(), runId, cycle.closed);
