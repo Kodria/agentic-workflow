@@ -7,39 +7,49 @@ export const MARKER_LINE = /^\s*<!--\s*awm-(qa|docs|retro)-complete(?:\s*-->\s*$
 export const QA_MARKER = /^\s*<!--\s*awm-qa-complete(?:\s*-->\s*$|\s*:[^\r\n]*?-->\s*$)/;
 export const PROTOCOL_MARKER = /^\s*<!--\s*AWM:PROTOCOL quality-evidence\/v1\s*-->\s*$/;
 
+/**
+ * Qué líneas están citadas en un bloque de código: cercado (lo cierra la misma marca, al menos igual
+ * de larga y sin nada detrás) o sangrado cuatro columnas. Una cerca sin cerrar cita hasta el final.
+ */
+function quoted(lines: readonly string[]): boolean[] {
+    let fence: { mark: string; length: number } | null = null;
+    return lines.map((line) => {
+        const body = line.replace(/\r?\n$/, '');
+        const indented = /^(?: {4}| {0,3}\t)/.test(body);
+        const [, mark, rest] = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body) ?? [];
+        if (fence !== null) {
+            if (mark !== undefined && mark[0] === fence.mark && mark.length >= fence.length && rest.trim() === '') fence = null;
+            return true;
+        }
+        if (mark === undefined || (mark[0] === '`' && rest.includes('`'))) return indented;
+        fence = { mark: mark[0], length: mark.length };
+        return true;
+    });
+}
+
+/** Las líneas de `text` que pueden llevar una marca. */
+function unquoted(text: string): string[] {
+    const lines = text.split(/\r?\n/);
+    const skip = quoted(lines);
+    return lines.filter((_line, at) => !skip[at]);
+}
+
 /** Las marcas en líneas que no están citadas dentro de un bloque de código. */
 export function markersIn(text: string): { qa: boolean; protocol: boolean } {
-    let fenced = false;
-    const found = { qa: false, protocol: false };
-    for (const line of text.split(/\r?\n/)) {
-        if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue; }
-        if (fenced) continue;
-        found.qa ||= QA_MARKER.test(line);
-        found.protocol ||= PROTOCOL_MARKER.test(line);
-    }
-    return found;
+    const lines = unquoted(text);
+    return { qa: lines.some((line) => QA_MARKER.test(line)), protocol: lines.some((line) => PROTOCOL_MARKER.test(line)) };
 }
 
 /** El texto sin las líneas de marca de esas fases. Las citadas en un bloque de código y los finales de línea quedan como están. */
 export function withoutMarkers(text: string, phases: readonly string[]): string {
-    let fenced = false;
-    return text.split(/(?<=\n)/).filter((line) => {
-        const body = line.replace(/\r?\n$/, '');
-        if (/^\s*(?:```|~~~)/.test(body)) { fenced = !fenced; return true; }
-        return fenced || !phases.includes(MARKER_LINE.exec(body)?.[1] ?? '');
-    }).join('');
+    const lines = text.split(/(?<=\n)/);
+    const skip = quoted(lines);
+    return lines.filter((line, at) => skip[at] || !phases.includes(MARKER_LINE.exec(line.replace(/\r?\n$/, ''))?.[1] ?? '')).join('');
 }
 
 /** Las fases marcadas, una por línea de marca fuera de los bloques de código. */
 export function markerPhases(text: string): string[] {
-    let fenced = false;
-    const phases: string[] = [];
-    for (const line of text.split(/\r?\n/)) {
-        if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue; }
-        const found = fenced ? null : MARKER_LINE.exec(line);
-        if (found) phases.push(found[1]);
-    }
-    return phases;
+    return unquoted(text).flatMap((line) => MARKER_LINE.exec(line)?.[1] ?? []);
 }
 
 /** La línea exacta que escribe AWM: la fase y la fecha, nada más. */
