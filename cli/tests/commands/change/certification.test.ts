@@ -348,6 +348,77 @@ describe('a seal certifies only what its QA reviewed', () => {
     });
 });
 
+describe('what reaches the delivery base after the run opened', () => {
+    /** The base changes `shared.txt` after `open` and the branch merges it; `then` runs before the candidate is sealed. */
+    const merged = (then: (built: SealedRepo, upstream: string) => void = () => undefined): SealedRepo => {
+        const made = sealed({
+            beforeSeal: (built) => {
+                built.git('checkout', '-q', 'main');
+                built.put('shared.txt', 'upstream\n');
+                built.snapshot('feat: upstream');
+                const upstream = built.git('rev-parse', 'HEAD');
+                built.git('checkout', '-q', 'feat/x');
+                built.git('merge', '-q', '--no-edit', 'main');
+                then(built, upstream);
+            },
+        });
+        closeCycle(made);
+        return made;
+    };
+    const undone = (): SealedRepo => merged((built, upstream) => { built.git('revert', '--no-edit', upstream); });
+
+    it('certifies a branch that merged the base', () => {
+        const made = merged();
+
+        expect(runChangeNew(made.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0, stderr: '' });
+    });
+
+    it('refuses one that undid what the base brought: the file is not in what QA read, and the refusal names it', () => {
+        const made = undone();
+        const mergeBase = made.git('merge-base', 'main', 'HEAD');
+        const approval = readApproval(made.root, made.runId)!;
+        expect(Object.keys(candidateChanges(made.root, approval.base))).not.toContain('shared.txt');
+
+        for (const refresh of [false, true]) {
+            const refused = runChangeNew(made.root, 'feature', { base: 'main', ...(refresh ? { refresh: true } : {}) }, { now });
+            uncertified(refused);
+            expect(refused.stderr).toContain('shared.txt');
+            expect(refused.stderr).toContain(`awm cycle open --flow <id> --base ${mergeBase}`);
+        }
+        const verdict = runChangeValidate(made.root, undefined, { base: 'main', json: true });
+        expect(verdict.code).toBe(2);
+        expect(verdict.stdout).toContain('shared.txt');
+    });
+
+    it('still refuses it after the base moves again and is merged after the seal with only an authorized document', () => {
+        const made = undone();
+        made.git('checkout', '-q', 'main');
+        made.put('AGENTS.md', '# Agents, upstream\n');
+        made.snapshot('docs: upstream notes');
+        made.git('checkout', '-q', 'feat/x');
+        made.git('merge', '-q', '--no-edit', 'main');
+
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+        uncertified(refused);
+        expect(refused.stderr).toContain('shared.txt');
+        expect(refused.stderr).not.toContain('AGENTS.md');
+    });
+});
+
+describe('a trunk without a remote', () => {
+    it('names --base when HEAD is the delivery base itself, and certifies from where the work starts', () => {
+        const made = sealed({ branch: undefined });
+        closeCycle(made);
+        const start = made.git('rev-list', '--max-parents=0', 'HEAD');
+
+        const refused = runChangeNew(made.root, 'feature', {}, { now });
+        uncertified(refused);
+        expect(refused.stderr).toMatch(/remedy: .*--base <ref>/);
+
+        expect(runChangeNew(made.root, 'feature', { base: start }, { now })).toMatchObject({ code: 0, stderr: '' });
+    });
+});
+
 describe('a seal held by this checkout under another path', () => {
     it('neither certifies nor lets a trailer exempt the branch after the checkout is renamed', () => {
         const made = sealed({
