@@ -1319,6 +1319,80 @@ describe('awm change new after the QA seal', () => {
         expect(refused.stderr).toContain(`awm cycle seal --run ${cycle.runId}`);
     });
 
+    describe('a base branch that moved on under the branch of the cycle', () => {
+        const commit = (file: string, message: string): void => {
+            fs.mkdirSync(path.dirname(path.join(cycle.root, file)), { recursive: true });
+            fs.writeFileSync(path.join(cycle.root, file), `${message}\n`);
+            cycle.git('add', '--', file);
+            cycle.git('commit', '-q', '-m', message);
+        };
+        const advanceMain = (): void => {
+            cycle.git('checkout', '-q', 'main');
+            commit('src/upstream.ts', 'feat: upstream');
+            cycle.git('checkout', '-q', 'feat/x');
+        };
+        const bring = { merge: () => cycle.git('merge', '-q', '--no-edit', 'main'), rebase: () => cycle.git('rebase', '-q', 'main') };
+        const openRunOnBranch = (ownCommitFirst: boolean): void => {
+            cycle = makeNativeRepo({
+                negotiated: true, branch: 'feat/x',
+                beforeOpen: (repo) => {
+                    if (!ownCommitFirst) return;
+                    fs.writeFileSync(path.join(repo.root, 'first.txt'), 'first\n');
+                    repo.git('add', '--', 'first.txt');
+                    repo.git('commit', '-q', '-m', 'feat: first');
+                },
+            }) as unknown as SealedRepo;
+            commit('a.txt', 'feat: a');
+            cycle.git('add', '-A');
+            cycle.git('commit', '-q', '--allow-empty', '-m', 'chore: rest');
+        };
+
+        test.each([
+            ['merge', 'at branch creation', false], ['rebase', 'at branch creation', false],
+            ['merge', 'after a commit of the branch', true], ['rebase', 'after a commit of the branch', true],
+        ] as const)('keeps holding the unsealed run after a %s of it (opened %s)', (how, _when, ownCommitFirst) => {
+            openRunOnBranch(ownCommitFirst);
+            advanceMain();
+            bring[how]();
+
+            const refused = create();
+
+            refusal(refused, 'cycle-not-sealed');
+            expect(refused.stderr).toContain(cycle.runId);
+        });
+
+        test.each([['merge', true], ['rebase', true], ['merge', false]] as const)('keeps holding a lost seal after a %s (closed: %s)', (how, closed) => {
+            make();
+            if (closed) closeCycle(cycle);
+            fs.rmSync(path.join(cycle.root, '.awm', 'evidence', 'cycles', cycle.runId, 'approval.json'));
+            cycle.git('add', '-A');
+            cycle.git('commit', '-q', '--allow-empty', '-m', 'chore: rest');
+            advanceMain();
+            bring[how]();
+
+            const refused = create();
+
+            refusal(refused, 'seal-lost');
+            // A closed run is not reopened.
+            expect(refused.stderr).toContain(closed ? 'awm cycle open' : `awm cycle reopen --run ${cycle.runId}`);
+            expect(refused.stderr.includes('cycle reopen')).toBe(!closed);
+        });
+
+        test('does not hold another branch, nor a new branch that reuses the name', () => {
+            openRunOnBranch(false);
+            advanceMain();
+
+            cycle.git('checkout', '-q', '-b', 'feat/other', 'main');
+            commit('other.txt', 'feat: other');
+            expect(create().stderr).toMatch(/^receipt-missing:/);
+
+            cycle.git('branch', '-q', '-D', 'feat/x');
+            cycle.git('checkout', '-q', '-b', 'feat/x', 'main');
+            commit('again.txt', 'feat: again');
+            expect(create().stderr).toMatch(/^receipt-missing:/);
+        });
+    });
+
     describe('cycle apply --phase record', () => {
         const patch = (change: (text: string) => string) => ({
             path: recordRel, priorDigest: bytesDigest(fs.readFileSync(path.join(cycle.root, ...recordRel.split('/')))), content: change(record()),

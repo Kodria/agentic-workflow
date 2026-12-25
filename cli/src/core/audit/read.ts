@@ -91,7 +91,7 @@ function blobAt(root: string, list: string[], file: string): string | null {
 }
 
 /** Las ejecuciones abiertas que custodian este checkout en su rama actual. Lo ilegible no aparece. */
-export function boundRunsAt(root: string): Array<{ runId: string; base: string }> {
+export function boundRunsAt(root: string): Array<{ runId: string; base: string; branch: string | null }> {
     try {
         const checkout = checkoutAt(root);
         const cycles = cyclesDir(checkout, false);
@@ -101,7 +101,7 @@ export function boundRunsAt(root: string): Array<{ runId: string; base: string }
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
                 if (!owner || owner.state !== 'bound' || !samePlace(owner.root, checkout.root)) return [];
-                return owner.branch !== null && branch !== null && owner.branch !== branch ? [] : [{ runId, base: owner.base }];
+                return owner.branch !== null && branch !== null && owner.branch !== branch ? [] : [{ runId, base: owner.base, branch: owner.branch }];
             } catch {
                 return [];
             }

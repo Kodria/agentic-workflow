@@ -6,7 +6,7 @@
 import path from 'path';
 import { checkoutAt } from '../audit/custody';
 import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
-import { AUDIT_DIR, sha256 } from '../audit/schema';
+import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
 import { plainGit } from '../changes/disk';
 import { headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
@@ -113,18 +113,36 @@ function isRecordCopy(root: string, change: Change, written: string, floor: numb
         && !(written.startsWith(previous) && current.length < previous.length);
 }
 
-function authorized(root: string, approval: Approval, policy: PolicyReading, records: Set<string>): (change: Change) => string | null {
+/**
+ * Por qué no se pudo leer el registro (un lock ocupado, sus permisos), o `null` si lo que falta es la
+ * custodia, que ya no vuelve: lo primero se reintenta, lo segundo no da el registro por completo.
+ */
+function unreadableCause(error: unknown): string | null {
+    const code = (error as { code?: unknown }).code;
+    if (code === 'run-not-found' || code === 'ENOENT') return null;
+    if (error instanceof AuditError) return error.message;
+    return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `reading it failed with ${code}` : 'reading it failed';
+}
+
+function authorized(
+    root: string, approval: Approval, policy: PolicyReading, records: Set<string>, unreadable: (cause: string) => void,
+): (change: Change) => string | null {
     const plan = approval.plan?.ref ?? null;
     const audit = `${AUDIT_DIR}/${approval.runId}.jsonl`;
     let written: string | null = null;
     let floor = 1;
+    let blocked = false;
     try {
         written = writtenContent(checkoutAt(root), approval.runId);
         if (written !== null) floor = sealedLength(written, approval.commit);
-    } catch { /* sin custodia no se descuenta */ }
+    } catch (error) {
+        // Sin lo escrito por el CLI no se descuenta nada; si solo no se pudo leer, se dice.
+        const cause = unreadableCause(error);
+        if (cause !== null) { blocked = true; unreadable(cause); }
+    }
     return (change) => {
         // Lo que no se lee no se puede dar por bueno: se rechaza con su propio motivo.
-        if (change.file === audit && change.newMode === UNREADABLE) return 'audit-unreadable';
+        if (change.file === audit && (change.newMode === UNREADABLE || blocked)) return 'audit-unreadable';
         // Ni borrados, ni cambios de modo, ni enlaces o submódulos: solo archivos corrientes.
         const regular = change.newMode === '100644' || change.newMode === '100755';
         if (!regular || (change.oldMode === '000000' ? change.newMode !== '100644' : change.oldMode !== change.newMode)) return 'forbidden-change';
@@ -160,9 +178,15 @@ function sensorEvidence(root: string, approval: Approval): string | null {
  * Que el registro no haya perdido líneas y, para entregar (`committed`), que HEAD lo lleve entero
  * (diseño §6.4). Un registro ausente o vacío solo se avisa; sin custodia no se da por completo.
  */
-function recordProblem(root: string, runId: string, committed: boolean): string | null {
+function recordProblem(root: string, runId: string, committed: boolean, unreadable: (cause: string) => void): string | null {
     let copy: AuditCopy | null;
-    try { copy = auditCopy(checkoutAt(root), runId); } catch { copy = committed ? 'incomplete' : null; }
+    try {
+        copy = auditCopy(checkoutAt(root), runId);
+    } catch (error) {
+        const cause = unreadableCause(error);
+        if (committed && cause !== null) { unreadable(cause); return 'audit-unreadable'; }
+        copy = committed ? 'incomplete' : null;
+    }
     if (copy === 'incomplete') return 'audit-incomplete';
     return committed && copy === 'uncommitted' ? 'audit-uncommitted' : null;
 }
@@ -170,11 +194,15 @@ function recordProblem(root: string, runId: string, committed: boolean): string 
 /** `committed` es la comprobación de entrega: además, el registro completo tiene que estar confirmado. */
 export function verifyDelivery(cwd: string, runId: string, options: { committed?: boolean } = {}): Delivery {
     const root = checkoutAt(cwd).root.path;
+    let phase: string | null = null;
+    // Una ejecución cerrada no se reabre: su paso siguiente es otra.
     const refused = (...reasons: string[]): Delivery => ({
-        approved: false, canDeliver: false, level: null, commit: null, reasons, details: detailsFor(reasons, new Map(), runId), launchSensors: false,
+        approved: false, canDeliver: false, level: null, commit: null, reasons,
+        details: detailsFor(reasons, new Map(), runId, phase === 'closed'), launchSensors: false,
     });
     let approval: Approval | null = null;
-    let phase: string | null = null;
+    let unreadable: string | null = null;
+    const noteUnreadable = (cause: string): void => { unreadable = cause; };
     try {
         phase = readPhaseName(root, runId);
         approval = readApproval(root, runId);
@@ -200,7 +228,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
         else {
             since.reasons.forEach((reason) => reasons.add(reason));
             const records = new Set<string>();
-            const judge = authorized(root, approval, policy, records);
+            const judge = authorized(root, approval, policy, records, noteUnreadable);
             for (const change of since.changes) {
                 const reason = judge(change);
                 if (reason !== null) add(reason, change.file);
@@ -216,7 +244,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
     // Aparte de lo que ya se le haya reprochado: restaurar el registro a un commit anterior no deja cambio que juzgar.
     const audit = `${AUDIT_DIR}/${runId}.jsonl`;
     if (![...paths.values()].some((files) => files.has(audit))) {
-        const problem = recordProblem(root, runId, options.committed === true);
+        const problem = recordProblem(root, runId, options.committed === true, noteUnreadable);
         if (problem !== null) add(problem, audit);
     }
     // La pareja se exige hasta el cierre: actualizar después no invalida lo ya cerrado (diseño §7).
@@ -227,8 +255,10 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
     const sorted = [...reasons].sort();
     return {
         approved: true, canDeliver: sorted.length === 0, level: approval.level, commit: approval.commit, reasons: sorted,
-        details: detailsFor(sorted, paths, runId, phase === 'closed').map((detail) => (
-            detail.reason === 'protocol-pair-mismatch' ? { ...detail, next: `${detail.next}: ${suspended}` } : detail)),
+        details: detailsFor(sorted, paths, runId, phase === 'closed').map((detail) => {
+            const cause = detail.reason === 'protocol-pair-mismatch' ? suspended : detail.reason === 'audit-unreadable' ? unreadable : null;
+            return cause === null ? detail : { ...detail, next: `${detail.next}: ${cause}` };
+        }),
         launchSensors: false,
     };
 }

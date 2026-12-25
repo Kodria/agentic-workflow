@@ -13,6 +13,11 @@ import { bytesDigest } from '../../../src/core/evidence/write-policy';
 import { accreditReviews, applyCli, cycleCli, makeNativeRepo, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
 import { auditLines, commonCycleDir } from '../../helpers/audit-fixture';
 import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { readApproval } from '../../../src/core/evidence/approval-record';
+import { appendRunEvents } from '../../../src/core/audit/binding';
+import { operationOf } from '../../../src/core/audit/events';
+import * as auditRead from '../../../src/core/audit/read';
+import { AuditError } from '../../../src/core/audit/schema';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -267,6 +272,47 @@ describe('cycle finish --phase close on every route', () => {
 
         expect(verifyDelivery(cycle.root, cycle.runId, { committed: true })).toMatchObject({ canDeliver: true, reasons: [] });
         expect(close().body).toMatchObject({ status: 'applied' });
+    });
+
+    test('retrying a cut closure with another delivery decision adds nothing and warns of nothing', () => {
+        make({ certified: true });
+        // The cut: the closing event was appended and the run never got closed.
+        appendRunEvents(cycle.root, cycle.runId, 'cli', [{
+            type: 'run.close', operationId: operationOf('cycle-close', readApproval(cycle.root, cycle.runId)!.digest), data: { decision: 'merged' },
+        }]);
+
+        const retried = close('--delivery', 'kept');
+
+        expect(retried.body).toMatchObject({ status: 'applied', warnings: [] });
+        expect(closes()).toHaveLength(1);
+    });
+
+    test.each([['before', false], ['after', true]])('a record that cannot be read %s it is committed says so, not that lines are lost', (_when, committed) => {
+        make({ certified: true });
+        expect(close().status).toBe(0);
+        if (committed) commitRecord();
+        const busy = () => { throw new AuditError('busy', 'cycle lock is held; retry'); };
+        jest.spyOn(auditRead, 'auditCopy').mockImplementation(busy);
+        jest.spyOn(auditRead, 'writtenContent').mockImplementation(busy);
+
+        const delivery = verifyDelivery(cycle.root, cycle.runId, { committed: true });
+
+        expect(delivery.reasons).toEqual(['audit-unreadable']);
+        expect(delivery.details[0]).toMatchObject({ paths: [record()] });
+        expect(delivery.details[0].next).toContain('cycle lock is held; retry');
+        expect(delivery.details[0].next).not.toContain('awm cycle open');
+    });
+
+    test('a lost seal of a closed run is answered with a new run, which works, and not with a reopening', () => {
+        make();
+        expect(close().status).toBe(0);
+        fs.rmSync(path.join(cycle.root, '.awm', 'evidence', 'cycles', cycle.runId, 'approval.json'));
+
+        const delivery = verifyDelivery(cycle.root, cycle.runId);
+
+        expect(delivery.reasons).toEqual(['seal-lost']);
+        expect(delivery.details[0].next).toContain('awm cycle open');
+        expect(delivery.details[0].next).not.toContain('cycle reopen');
     });
 
     test.each(['opt-out', 'native-gate'])('a %s project closes as not_certified', (mode) => {

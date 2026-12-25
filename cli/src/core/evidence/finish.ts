@@ -58,8 +58,9 @@ function appendClose(root: string, runId: string, seal: string, decision: Delive
     try {
         appendRunEvents(root, runId, 'cli', [{ type: 'run.close', operationId: operationOf('cycle-close', seal), data: { decision } }]);
         return null;
-    } catch {
-        return 'audit-unavailable';
+    } catch (error) {
+        // El mismo cierre ya anotado con otra decisión: un corte anterior lo dejó escrito.
+        return error instanceof AuditError && error.code === 'event-conflict' ? null : 'audit-unavailable';
     }
 }
 
@@ -106,7 +107,7 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
 export type BranchCycle =
     | { kind: 'none' }
     | { kind: 'unsealed'; runId: string }
-    | { kind: 'lost'; runId: string }
+    | { kind: 'lost'; runId: string; closed: boolean }
     | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean; unrecorded: boolean }
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
 
@@ -114,13 +115,34 @@ export type BranchCycle =
 const openedInRange = (root: string, base: string, mergeBase: string, head: string): boolean => (
     isAncestor(root, mergeBase, base) && isAncestor(root, base, head));
 
+/** Los commits por los que pasó la rama desde que existe: borrada y vuelta a crear, empieza de nuevo. */
+const branchTips = (root: string, branch: string): string[] => (
+    runGit(root, ['log', '-g', '--format=%H', `refs/heads/${branch}`, '--'])?.split('\n').filter(Boolean) ?? []);
+
+/**
+ * La corrida sigue siendo de esta rama. Abierta dentro de `mergeBase..head` lo es sin más. Si la base
+ * avanzó por debajo (merge o rebase), lo es mientras su registro no esté en la base, la nombre la rama
+ * actual y esta encarnación de la rama haya pasado por su commit de apertura. Sin reflog no se descarta.
+ */
+function stillOnBranch(root: string, runId: string, owner: { branch: string | null; base: string }, mergeBase: string, head: string): boolean {
+    if (openedInRange(root, owner.base, mergeBase, head)) return true;
+    if (runGit(root, ['cat-file', '-e', `${mergeBase}:${auditPath(runId)}`]) !== null) return false;
+    const own = (): boolean => isAncestor(root, owner.base, head) && !isAncestor(root, owner.base, mergeBase);
+    const branch = currentBranch(root);
+    // Sin nombre que comparar solo se reconoce un commit propio de la rama.
+    if (owner.branch === null || branch === null) return own();
+    if (owner.branch !== branch) return false;
+    const tips = branchTips(root, branch);
+    return tips.length === 0 || tips.includes(owner.base) || own();
+}
+
 /** La corrida custodiada por este checkout y su rama cuyo sello o estado no se puede leer. */
 function ownsBroken(root: string, runId: string, mergeBase: string, head: string): boolean {
     try {
         const checkout = checkoutAt(root);
         const owner = readOwner(runDir(checkout, runId), runId);
         return owner !== null && owner !== undefined && samePlace(owner.root, checkout.root)
-            && (owner.branch === null || owner.branch === currentBranch(root)) && openedInRange(root, owner.base, mergeBase, head);
+            && (owner.branch === null || owner.branch === currentBranch(root)) && stillOnBranch(root, runId, owner, mergeBase, head);
     } catch {
         return false;
     }
@@ -151,6 +173,11 @@ function closedUnrecorded(root: string, runId: string): boolean {
     return recorded === null || recorded.trim() === '';
 }
 
+/** `false` si ni el estado se puede leer: se ofrece reabrir, y la negativa de `reopen` dirá lo demás. */
+function isClosed(root: string, runId: string): boolean {
+    try { return readPhaseName(root, runId) === 'closed'; } catch { return false; }
+}
+
 /**
  * Qué ejecución gobierna la entrega de la rama `mergeBase..head` en este checkout: la sellada más
  * reciente cuyo commit está en el rango; si no, una cuyo commit sellado se perdió de la historia o
@@ -162,14 +189,14 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
     const cycles = path.join(root, '.awm', 'evidence', 'cycles');
     const names = fs.existsSync(cycles) ? fs.readdirSync(cycles).filter(isRunId).sort() : [];
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
-    let lost: string | null = null;
+    let lost: { runId: string; closed: boolean } | null = null;
     let rewritten: { runId: string; approval: Approval; closed: boolean; unrecorded: boolean } | null = null;
     for (const runId of names) {
         try {
             const phase = readPhaseName(root, runId);
             const approval = readApproval(root, runId);
             if (approval === null) {
-                if ((phase === 'sealed' || phase === 'closed') && ownsBroken(root, runId, mergeBase, head)) lost = runId;
+                if ((phase === 'sealed' || phase === 'closed') && ownsBroken(root, runId, mergeBase, head)) lost = { runId, closed: phase === 'closed' };
                 continue;
             }
             if (approval.rootDigest !== rootDigest(root)) continue;
@@ -179,14 +206,14 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
                 else if (found.closed && closedUnrecorded(root, runId)) rewritten = { ...found, unrecorded: true };
             } else if (!isAncestor(root, approval.commit, mergeBase)) sealed.push(found);
         } catch {
-            if (ownsBroken(root, runId, mergeBase, head)) lost = runId;
+            if (ownsBroken(root, runId, mergeBase, head)) lost = { runId, closed: isClosed(root, runId) };
         }
     }
     const newest = sealed.sort((left, right) => left.approval.sealedAt.localeCompare(right.approval.sealedAt)).at(-1);
     if (newest !== undefined) return { kind: 'sealed', ...newest };
     if (rewritten !== null) return { kind: 'rewritten', ...rewritten };
-    if (lost !== null) return { kind: 'lost', runId: lost };
-    const open = boundRunsAt(root).find(({ runId, base }) => pinnedPair(root, runId) !== null && openedInRange(root, base, mergeBase, head));
+    if (lost !== null) return { kind: 'lost', ...lost };
+    const open = boundRunsAt(root).find((run) => pinnedPair(root, run.runId) !== null && stillOnBranch(root, run.runId, run, mergeBase, head));
     return open === undefined ? { kind: 'none' } : { kind: 'unsealed', runId: open.runId };
 }
 
@@ -206,8 +233,8 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
             `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}`);
     }
     if (cycle.kind === 'lost') {
-        return refused('seal-lost', `the seal of run ${runId} is lost or unreadable`,
-            `run \`awm cycle reopen --run ${runId}\` to return to execution and QA; a closed run needs a new one (\`awm cycle open --flow <id>\`)`);
+        const [{ next }] = detailsFor(['seal-lost'], new Map(), runId, cycle.closed);
+        return refused('seal-lost', `the seal of run ${runId} is lost or unreadable`, next!);
     }
     if (cycle.kind === 'rewritten') {
         return refused('history-rewritten', `the commit run ${runId} sealed (${cycle.approval.commit.slice(0, 12)}) is no longer part of this branch`,
