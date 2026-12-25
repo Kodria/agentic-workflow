@@ -26,6 +26,7 @@ type StoredState = PhaseName;
 
 const CYCLES = ['.awm', 'evidence', 'cycles'];
 const PLANS = 'docs/plans';
+const RESERVATIONS = '<git-common-dir>/awm/cycles';
 const MAX_PLAN_BYTES = 1024 * 1024;
 const frozen = (state: FrozenState): PhaseReading => ({ frozen: true, state });
 
@@ -50,14 +51,25 @@ function causeOf(error: unknown): string {
     return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `reading it failed with ${code}` : 'it could not be read';
 }
 
+/**
+ * El remedio nombra lo que falló y nunca manda quitar estado del sello: borrarlo pierde la aprobación
+ * y deja intacto lo dañado.
+ */
 function unreadable(error: unknown): PhaseReading {
-    const where = error instanceof ReadFailure ? error.where : '.awm/evidence';
-    const runId = where.split('/').find(isRunId) ?? '<id>';
-    return {
-        frozen: true, state: 'recovery',
-        remedy: `${where}: ${causeOf(error instanceof ReadFailure ? error.why : error)}; repair or remove that path, then try again; `
-            + `a lost seal goes back to QA with \`awm cycle reopen --run ${runId}\``,
-    };
+    const failed = error instanceof ReadFailure ? error : null;
+    const cause = causeOf(failed === null ? error : failed.why);
+    const where = failed?.where;
+    const runId = where?.split('/').find(isRunId);
+    let next: string;
+    if (where === undefined) next = 'fix what stops the read, then try again; keep `.awm/evidence`, it holds the seals';
+    else if (where.startsWith(RESERVATIONS)) {
+        next = runId === undefined ? 'repair that path, then try again'
+            : `repair that file, or move ${RESERVATIONS}/${runId} aside, then try again`;
+    } else if (where.startsWith(CYCLES.join('/'))) {
+        next = 'repair that path without deleting it, it holds the seals, then try again'
+            + (runId === undefined ? '' : `; a lost seal goes back to QA with \`awm cycle reopen --run ${runId}\``);
+    } else next = 'repair that path, then try again';
+    return { frozen: true, state: 'recovery', remedy: `${where === undefined ? 'the freeze state' : where}: ${cause}; ${next}` };
 }
 
 /**
@@ -299,16 +311,17 @@ function underRun(root: string, states: Map<string, StoredState>, run: OpenRun &
  */
 function holdsCycle(root: string, others: ReadonlySet<string>, plan: string, git: Git): boolean {
     const names = (runId: string): boolean => sealedPlan(root, runId) === plan || namedPlan(root, runId, git) === plan;
-    const cycles = cycleStates(root);
+    const local = CYCLES.join('/');
+    const cycles = reading(local, () => cycleStates(root));
     if (cycles !== null) {
-        const found = fs.readdirSync(cycles);
+        const found = reading(local, () => fs.readdirSync(cycles));
         if (found.length === 0 || found.some((name) => !others.has(name) || names(name))) return true;
     }
     const checkout = git.checkout();
-    const reservations = cyclesDir(checkout, false);
+    const reservations = reading(RESERVATIONS, () => cyclesDir(checkout, false));
     if (reservations === null) return false;
-    return fs.readdirSync(reservations).filter(isRunId).some((runId) => {
-        const owner = readOwner(runDir(checkout, runId), runId);
+    return reading(RESERVATIONS, () => fs.readdirSync(reservations)).filter(isRunId).some((runId) => {
+        const owner = reading(`${RESERVATIONS}/${runId}/owner.json`, () => readOwner(runDir(checkout, runId), runId));
         // Una reserva que no se lee cuenta como propia.
         if (owner === null) return !others.has(runId);
         return samePlace(owner.root, checkout.root) && (!others.has(runId) || names(runId));

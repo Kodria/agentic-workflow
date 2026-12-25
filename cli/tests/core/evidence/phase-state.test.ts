@@ -3,6 +3,7 @@ import path from 'path';
 import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
 import { writeApproval } from '../../helpers/approval-fixture';
 import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
+import * as planMarkers from '../../../src/core/evidence/plan-markers';
 import { makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { bad, posixOnly, spyOnGit } from '../changes/helpers';
 import { runCli } from '../../helpers/native-fixture';
@@ -56,7 +57,8 @@ describe('cycle freeze reader (design 6.2)', () => {
         damage();
         const reading = phase() as { remedy?: string };
         expect(reading).toMatchObject({ frozen: true, state: 'recovery' });
-        expect(reading.remedy).toMatch(new RegExp(`^\\.awm/evidence/cycles/${OLD}: [^/]+; .*awm cycle reopen`));
+        expect(reading.remedy).toMatch(new RegExp(`^\\.awm/evidence/cycles/${OLD}: [^/]+; .*without deleting it.*awm cycle reopen --run ${OLD}`));
+        expect(reading.remedy).not.toMatch(/remove|<id>/);
         expect(reading.remedy).not.toContain(repo.root);
     });
 
@@ -77,7 +79,37 @@ describe('cycle freeze reader (design 6.2)', () => {
         state('sealed');
         const reading = phase() as { remedy?: string };
         expect(reading).toMatchObject({ frozen: true, state: 'recovery' });
-        expect(reading.remedy).toMatch(/^\.awm\/evidence\/cycles: .*link.*; .*awm cycle reopen/);
+        expect(reading.remedy).toMatch(/^\.awm\/evidence\/cycles: .*link.*; .*without deleting it/);
+        expect(reading.remedy).not.toMatch(/remove|<id>/);
+    });
+
+    // The reservation is what cannot be read: advising anything about the local seals would lose them and keep the damage.
+    it('names the damaged reservation itself, with its run, and never the seal state', () => {
+        const reservation = path.join(repo.root, '.git', 'awm', 'cycles', OLD);
+        fs.mkdirSync(reservation, { recursive: true });
+        fs.writeFileSync(path.join(reservation, 'owner.json'), '{');
+        fs.mkdirSync(path.join(repo.root, 'docs', 'plans'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, 'docs', 'plans', 'x.md'), plan(PROTOCOL, QA));
+
+        const reading = phase() as { remedy?: string };
+
+        expect(reading).toMatchObject({ frozen: true, state: 'recovery' });
+        expect(reading.remedy!.startsWith(`<git-common-dir>/awm/cycles/${OLD}/owner.json: `)).toBe(true);
+        expect(reading.remedy).toContain(`move <git-common-dir>/awm/cycles/${OLD} aside`);
+        expect(reading.remedy).not.toMatch(/remove|delete|\.awm\/evidence|<id>/);
+        expect(reading.remedy).not.toContain(repo.root);
+    });
+
+    it('a failure no path can be given for does not advise removing anything', () => {
+        fs.mkdirSync(path.join(repo.root, 'docs', 'plans'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, 'docs', 'plans', 'x.md'), plan(QA));
+        jest.spyOn(planMarkers, 'markersIn').mockImplementation(() => { throw new Error('boom'); });
+        try {
+            const reading = phase() as { remedy?: string };
+            expect(reading).toMatchObject({ frozen: true, state: 'recovery' });
+            expect(reading.remedy).toContain('keep `.awm/evidence`');
+            expect(reading.remedy).not.toMatch(/remove that|<id>/);
+        } finally { jest.restoreAllMocks(); }
     });
 
     it('sensors run through a linked `.awm/evidence` leave their receipt, and a damaged cycle state says what to repair', () => {
