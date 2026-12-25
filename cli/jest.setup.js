@@ -1,5 +1,16 @@
 // jest.setup.js
 //
+// Jest workers run test files side by side: each gets its own suite root and homes under the
+// one global-setup created, so two files never write the same HOME or AWM_HOME at once.
+const path = require('path');
+const suiteRoot = process.env.AWM_JEST_TMPDIR;
+const workerDir = `worker-${process.env.JEST_WORKER_ID}`;
+if (suiteRoot && path.basename(suiteRoot) !== workerDir) {
+  process.env.AWM_JEST_TMPDIR = path.join(suiteRoot, workerDir);
+  process.env.HOME = path.join(process.env.AWM_JEST_TMPDIR, 'home');
+  process.env.AWM_HOME = path.join(process.env.AWM_JEST_TMPDIR, 'awm-home');
+}
+
 // Forces deterministic, colorless output for every test run, regardless of the
 // runner's own TTY/CI detection. picocolors (src/**'s color library) treats being
 // on win32 OR having a `CI` env var set as automatic color support:

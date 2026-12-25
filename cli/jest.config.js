@@ -6,6 +6,8 @@ module.exports = {
   globalTeardown: '<rootDir>/jest.global-teardown.js',
   setupFiles: ['<rootDir>/jest.setup.js'],
   setupFilesAfterEnv: ['<rootDir>/jest.after-env.js'],
+  // CI splits the suite with `--shard`; this decides which files each shard takes (see the file).
+  testSequencer: '<rootDir>/jest.sequencer.js',
   // El default de jest son 5s, pensado para tests puros. Esta suite no lo es: 24
   // archivos clonan repos git de verdad, spawnean procesos y consultan si un pid sigue
   // vivo — y en Windows cada una de esas consultas spawnea `tasklist`, cientos de ms
