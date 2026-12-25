@@ -104,8 +104,8 @@ export function assertRunId(runId: string): void {
 export interface Bound { root: string; base: string; openedAt: string; auditExclude: string | null; withoutQa: boolean; }
 
 /**
- * Desde dónde se mide el candidato de QA ahora: donde `HEAD` se separa de la base de entrega, para que QA lea
- * exactamente el diff que se entrega. Si `HEAD` no va por delante de ella (el tronco), desde la base de la ejecución.
+ * Desde dónde se mide el candidato de QA ahora: donde `HEAD` se separa de la base de entrega. Si la ref guardada
+ * la sigue, QA lee el diff que se entrega; si `HEAD` no va por delante de ella (el tronco), rige la base de la ejecución.
  */
 function candidateBase(owner: Owner): string {
     if (owner.baseRef === undefined) return owner.base;

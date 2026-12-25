@@ -467,6 +467,91 @@ describe('what reaches the delivery base after the run opened', () => {
     });
 });
 
+describe('a delivery base that moved under a QA base that did not follow it', () => {
+    const open = (args: string[]): string => {
+        const opened = runCli(['cycle', 'open', '--flow', 'development-process', ...args], repo.root);
+        expect({ status: opened.status, stderr: opened.stderr }).toEqual({ status: 0, stderr: '' });
+        const { runId } = JSON.parse(opened.stdout) as { runId: string };
+        bindRun(repo.root, runId, repo.root);
+        return runId;
+    };
+    const qa = (runId: string): void => {
+        expect(JSON.parse(runCli(['sensors', 'run'], repo.root).stdout)).toMatchObject({ overall: 'pass' });
+        accreditReviews(repo.root, runId);
+        expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed', approval: { level: 'certified' } });
+    };
+    const close = (runId: string): void => {
+        expect(runCli(['cycle', 'finish', '--phase', 'close', '--run', runId], repo.root).status).toBe(0);
+        git('add', '-A', '--', 'docs/awm');
+        git('commit', '-q', '-m', 'chore: record');
+    };
+    const deliver = (): CommandResult => runChangeNew(repo.root, 'feature', { base: 'trunk' }, { now });
+
+    /**
+     * A repository whose base is no default candidate. After `open`, `trunk` changes two lines, the branch merges it
+     * and puts one of them back; then the run is reviewed and sealed.
+     */
+    function undone(args: (fork: string) => string[]): { fork: string; runId: string } {
+        repo = makeAuditRepo();
+        installRegistry(repo);
+        git('branch', '-m', 'main', 'trunk');
+        put('.awm/sensors.json', JSON.stringify({
+            schemaVersion: 3, mode: 'project-sensors', sensors: {
+                unit: { source: 'project', enabled: true, fast: true, formatter: 'exit-code', command: { executable: 'node', resolution: 'path', args: ['-e', '0'] } },
+            },
+        }));
+        put('shared.txt', 'one\ntwo\n');
+        git('add', '-f', '.awm/sensors.json', 'shared.txt');
+        git('commit', '-q', '-m', 'chore: base');
+        const fork = git('rev-parse', 'HEAD');
+        git('checkout', '-q', '-b', 'feat/x');
+        const runId = open(args(fork));
+        git('checkout', '-q', 'trunk');
+        put('shared.txt', 'one upstream\ntwo upstream\n');
+        git('commit', '-q', '-m', 'feat: upstream', 'shared.txt');
+        git('checkout', '-q', 'feat/x');
+        commit('work.txt');
+        git('merge', '-q', '--no-edit', 'trunk');
+        put('shared.txt', 'one\ntwo upstream\n');
+        git('commit', '-q', '-m', 'fix: put one line back', 'shared.txt');
+        qa(runId);
+        return { fork, runId };
+    }
+
+    it.each<[string, (fork: string) => string[], boolean]>([
+        ['a QA base pinned to a commit', (fork) => ['--base', fork], true],
+        ['no delivery base to follow', () => [], true],
+        ['a seal not closed yet', (fork) => ['--base', fork], false],
+    ])('refuses a partial revert of what the base brought, with %s, and its remedy gets out', (_name, args, closed) => {
+        const { fork, runId } = undone(args);
+        expect(readApproval(repo.root, runId)!.base).toBe(fork);
+        if (closed) close(runId);
+        const mergeBase = git('merge-base', 'trunk', 'HEAD');
+
+        const refused = deliver();
+
+        uncertified(refused);
+        expect(refused.stderr).toContain('shared.txt');
+        expect(refused.stderr).not.toContain('work.txt');
+        expect(refused.stderr).toContain(`also changed in the delivery base after ${fork.slice(0, 12)}`);
+        const verdict = runChangeValidate(repo.root, undefined, { base: 'trunk', json: true });
+        expect(verdict.code).toBe(2);
+        expect(verdict.stdout).toContain('shared.txt');
+
+        // Exactly what the refusal prints: close first when it says so, then a run from the base it names.
+        const closing = /awm cycle finish --run ([0-9a-f-]{36}) --phase close/.exec(refused.stderr);
+        expect(closing?.[1]).toBe(closed ? undefined : runId);
+        if (closing) close(closing[1]);
+        const named = /awm cycle open --flow <id> --base ([0-9a-f]{40})/.exec(refused.stderr)?.[1];
+        expect(named).toBe(mergeBase);
+        const again = open(['--base', named!]);
+        qa(again);
+        close(again);
+
+        expect(deliver()).toMatchObject({ code: 0, stderr: '' });
+    });
+});
+
 describe('a trunk without a remote', () => {
     it('names --base when HEAD is the delivery base itself, and certifies from where the work starts', () => {
         const made = sealed({ branch: undefined });

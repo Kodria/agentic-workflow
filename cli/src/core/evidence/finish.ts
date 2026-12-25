@@ -202,17 +202,18 @@ export type Closure =
 const OPEN_AND_SEAL = 'open a run with `awm cycle open --flow <id>`, bind it, take the change through QA, seal and close it';
 
 /**
- * Lo que la rama entrega respecto de `mergeBase` y el diff que QA leyó no trae: ocurre cuando la base de
- * entrega avanzó sobre la rama después del sello y el resto de ella deshizo parte de lo tomado. Compara el
- * sello con el candidato, desde donde el commit sellado se separa de la entrega. `null` si Git no puede compararlos.
+ * Lo que la rama cambia respecto de `mergeBase` y la base de entrega también cambió después del punto desde el
+ * que midió QA: su diff lo mostraba contra lo de antes, así que no vio qué hace la rama con lo que la base tiene
+ * ahora. Pasa con una base de QA que no siguió a la de entrega (`--base` a un commit, o ninguna que resolver) o
+ * cuando esta tomó commits de la rama después del sello. `null` si Git no puede compararlos.
  */
 function unseenPaths(root: string, approval: Approval, mergeBase: string): string[] | null {
     const from = runGit(root, ['merge-base', mergeBase, approval.commit])?.trim();
-    const delivered = from ? changedFiles(root, from, approval.commit) : null;
-    const reviewed = changedFiles(root, approval.base, approval.commit);
-    if (delivered === null || reviewed === null) return null;
-    const seen = new Set(reviewed);
-    return delivered.filter((file) => !seen.has(file));
+    const moved = from ? changedFiles(root, approval.base, from) : null;
+    if (moved === null) return null;
+    if (moved.length === 0) return [];
+    const advanced = new Set(moved);
+    return changedFiles(root, from!, approval.commit)?.filter((file) => advanced.has(file)) ?? null;
 }
 
 const listed = (items: readonly string[]): string => `${items.slice(0, 10).join(', ')}${items.length > 10 ? ', ...' : ''}`;
@@ -249,7 +250,8 @@ export function branchClosure(root: string, mergeBase: string, head: string, opt
         const unseen = unseenPaths(root, cycle.approval, mergeBase);
         if (unseen === null) return refused('cycle-not-deliverable', `what run ${runId} reviewed cannot be compared with this branch`, reviewAgain);
         if (unseen.length > 0) {
-            return refused('cycle-not-sealed', `${unseen.length} path(s) of this branch are as they were where QA of run ${runId} read from, so it never saw them change: `
+            return refused('cycle-not-sealed', `${unseen.length} path(s) this branch changes also changed in the delivery base after `
+                + `${cycle.approval.base.slice(0, 12)}, where QA of run ${runId} read from, so it did not see what the branch does to what the base holds now: `
                 + listed(unseen.map(esc)), reviewAgain);
         }
     }
