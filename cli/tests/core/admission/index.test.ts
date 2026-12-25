@@ -663,6 +663,13 @@ describe('bound approval: declared-limited admission', () => {
             fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
             expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked' } });
         });
+
+        it('with a journal too, a lost seal does not fall back to launching sensors', async () => {
+            initJournal(repo.root, 'main');
+            fs.rmSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'));
+
+            expect(await admit()).toMatchObject({ spawned: 0, report: { state: 'blocked' } });
+        });
     });
 });
 
@@ -744,6 +751,18 @@ describe('quality-evidence/v1 negotiation and reversion', () => {
             expect({ status: sealed.status, reasons: JSON.parse(sealed.stdout).reasons }).toEqual({ status: 1, reasons: ['protocol-not-negotiated'] });
             expect(JSON.parse(sealed.stdout).details[0].next).toContain('awm cycle open');
             expect(fs.existsSync(path.join(audit.root, '.awm', 'evidence', 'cycles', opened.runId, 'approval.json'))).toBe(false);
+        } finally { audit.cleanup(); }
+    });
+
+    it('refuses to open against a registry whose declaration cannot be read, naming it and the field', () => {
+        const audit = makeAuditRepo();
+        try {
+            installRegistry(audit, { protocols: PROTOCOL });
+
+            const opened = runCli(['cycle', 'open', '--flow', 'development-process'], audit.root);
+
+            expect(opened.status).toBe(1);
+            expect(opened.stderr).toMatch(/incompatible-pair: .*baseline.*"protocols" must be an array of strings/);
         } finally { audit.cleanup(); }
     });
 

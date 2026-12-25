@@ -34,8 +34,10 @@ export function negotiatePair(cli: string = cliVersion()): ProtocolPair | null {
         let manifest: ReturnType<typeof readRegistryManifest>;
         try {
             manifest = readRegistryManifest(registry.contentRoot);
-        } catch {
-            throw refused(`registry ${registry.name} has an unreadable awm-registry.json: repair it (\`awm update\`), then open again`);
+        } catch (error) {
+            // La causa sin la ruta absoluta del manifiesto.
+            const cause = (error as Error).message.replace(/^.*awm-registry\.json: /, '');
+            throw refused(`registry ${registry.name} has an unreadable awm-registry.json (${cause}): repair it (\`awm update\`), then open again`);
         }
         if (!manifest.protocols?.includes(SEAL_PROTOCOL)) continue;
         if (manifest.minCliVersion !== undefined && compareSemver(cli, manifest.minCliVersion) < 0) {

@@ -263,9 +263,9 @@ export function applyRecord(cwd: string, runId: string, raw: unknown): PostQaOut
     };
     const delivery = verifyDelivery(cwd, runId);
     if (!delivery.approved) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
-    if (delivery.level === 'limited') return rejected('not-certified');
+    if (delivery.level === 'limited') return rejected('not-certified', [patch.path]);
     const root = checkoutAt(cwd).root.path;
-    if (readPhaseName(root, runId) !== 'closed') return rejected('cycle-not-closed');
+    if (readPhaseName(root, runId) !== 'closed') return rejected('cycle-not-closed', [patch.path]);
     const committed = verifyDelivery(cwd, runId, { committed: true });
     if (!committed.canDeliver) return { status: 'rejected', reasons: committed.reasons, details: committed.details };
 
