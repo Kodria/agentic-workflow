@@ -1327,9 +1327,10 @@ describe('awm change new after the QA seal', () => {
             cycle.git('commit', '-q', '-m', message);
         };
         const advanceMain = (): void => {
+            const branch = cycle.git('branch', '--show-current');
             cycle.git('checkout', '-q', 'main');
             commit('src/upstream.ts', 'feat: upstream');
-            cycle.git('checkout', '-q', 'feat/x');
+            cycle.git('checkout', '-q', branch);
         };
         const bring = { merge: () => cycle.git('merge', '-q', '--no-edit', 'main'), rebase: () => cycle.git('rebase', '-q', 'main') };
         const openRunOnBranch = (ownCommitFirst: boolean): void => {
@@ -1376,6 +1377,61 @@ describe('awm change new after the QA seal', () => {
             // A closed run is not reopened.
             expect(refused.stderr).toContain(closed ? 'awm cycle open' : `awm cycle reopen --run ${cycle.runId}`);
             expect(refused.stderr.includes('cycle reopen')).toBe(!closed);
+        });
+
+        /** Design 4: opened on main, main moves on, and only then is the branch of the work cut from the new tip and bound. */
+        const bindBranchCutLater = (linked: boolean): void => {
+            const repo = makeNativeRepo({
+                negotiated: true,
+                beforeBind: (before) => {
+                    fs.writeFileSync(path.join(before.root, 'later.txt'), 'later\n');
+                    before.git('add', '--', 'later.txt');
+                    before.git('commit', '-q', '-m', 'feat: later');
+                    if (linked) return before.worktree('feat/y');
+                    before.git('checkout', '-q', '-b', 'feat/y');
+                },
+            });
+            // Everything below happens in the bound checkout.
+            cycle = { ...repo, root: repo.bound, git: (...args: string[]) => repo.git('-C', repo.bound, ...args) } as unknown as SealedRepo;
+            commit('a.txt', 'feat: a');
+            cycle.git('add', '-A');
+            cycle.git('commit', '-q', '--allow-empty', '-m', 'chore: rest');
+        };
+
+        test.each([
+            ['its own checkout', false, undefined], ['its own checkout', false, 'merge'], ['its own checkout', false, 'rebase'],
+            ['a linked worktree', true, undefined], ['a linked worktree', true, 'merge'], ['a linked worktree', true, 'rebase'],
+        ] as const)('holds the unsealed run bound in %s to a branch cut after main moved (linked: %s, then: %s)', (_where, linked, how) => {
+            bindBranchCutLater(linked);
+            if (how !== undefined) {
+                // In a linked worktree main stays checked out in the first one.
+                if (linked) {
+                    const main = path.dirname(path.resolve(cycle.root, cycle.git('rev-parse', '--git-common-dir')));
+                    fs.writeFileSync(path.join(main, 'upstream.txt'), 'upstream\n');
+                    cycle.git('-C', main, 'add', '--', 'upstream.txt');
+                    cycle.git('-C', main, 'commit', '-q', '-m', 'feat: upstream');
+                } else advanceMain();
+                bring[how]();
+            }
+
+            const refused = create();
+
+            refusal(refused, 'cycle-not-sealed');
+            expect(refused.stderr).toContain(cycle.runId);
+        });
+
+        test('holds neither another branch nor a recreated one after a bind to a branch cut later', () => {
+            bindBranchCutLater(false);
+            advanceMain();
+
+            cycle.git('checkout', '-q', '-b', 'feat/other', 'main');
+            commit('other.txt', 'feat: other');
+            expect(create().stderr).toMatch(/^receipt-missing:/);
+
+            cycle.git('branch', '-q', '-D', 'feat/y');
+            cycle.git('checkout', '-q', '-b', 'feat/y', 'main');
+            commit('again.txt', 'feat: again');
+            expect(create().stderr).toMatch(/^receipt-missing:/);
         });
 
         test('does not hold another branch, nor a new branch that reuses the name', () => {

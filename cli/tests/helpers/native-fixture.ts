@@ -66,14 +66,18 @@ export function openCycle(root: string): { runId: string; protocol: string | nul
  * Isolated repository with a run bound to the main checkout or to a linked worktree. `negotiated` installs a registry
  * that declares the protocol and opens the run through the CLI, which pins the pair.
  */
-export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean; branch?: string; beforeOpen?: (repo: ReturnType<typeof makeAuditRepo>) => void } = {}): NativeRepo & { registry?: InstalledRegistry } {
+export function makeNativeRepo(options: { linked?: boolean; negotiated?: boolean; branch?: string; beforeOpen?: (repo: ReturnType<typeof makeAuditRepo>) => void;
+    /** Runs between `open` and `bind`; a path it returns is bound instead of the main checkout. */
+    beforeBind?: (repo: ReturnType<typeof makeAuditRepo>) => string | void;
+} = {}): NativeRepo & { registry?: InstalledRegistry } {
     const repo = makeAuditRepo();
     // The run records its branch when it opens.
     if (options.branch) repo.git('checkout', '-q', '-b', options.branch);
     options.beforeOpen?.(repo);
     const registry = options.negotiated ? installRegistry(repo) : undefined;
     const { runId } = registry ? openCycle(repo.root) : openRun(repo.root, openOptions());
-    const bound = options.linked ? repo.worktree('feature') : repo.root;
+    const chosen = options.beforeBind?.(repo);
+    const bound = chosen ?? (options.linked ? repo.worktree('feature') : repo.root);
     bindRun(repo.root, runId, bound);
     return { ...repo, runId, bound, ...(registry ? { registry } : {}) };
 }

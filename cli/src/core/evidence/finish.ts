@@ -120,20 +120,24 @@ const branchTips = (root: string, branch: string): string[] => (
     runGit(root, ['log', '-g', '--format=%H', `refs/heads/${branch}`, '--'])?.split('\n').filter(Boolean) ?? []);
 
 /**
- * La corrida sigue siendo de esta rama. Abierta dentro de `mergeBase..head` lo es sin más. Si la base
- * avanzó por debajo (merge o rebase), lo es mientras su registro no esté en la base, la nombre la rama
- * actual y esta encarnación de la rama haya pasado por su commit de apertura. Sin reflog no se descarta.
+ * La corrida sigue siendo de esta rama. Abierta o vinculada dentro de `mergeBase..head` lo es sin más.
+ * Si la base avanzó por debajo (merge o rebase), lo es mientras su registro no esté en la base, la
+ * nombre la rama actual y esta encarnación de la rama haya pasado por el commit donde se vinculó (una
+ * rama puede cortarse después de abrir). Sin reflog no se descarta.
  */
-function stillOnBranch(root: string, runId: string, owner: { branch: string | null; base: string }, mergeBase: string, head: string): boolean {
-    if (openedInRange(root, owner.base, mergeBase, head)) return true;
+function stillOnBranch(
+    root: string, runId: string, owner: { branch: string | null; base: string; boundAt?: string }, mergeBase: string, head: string,
+): boolean {
+    const at = owner.boundAt ?? owner.base;
+    if (openedInRange(root, owner.base, mergeBase, head) || openedInRange(root, at, mergeBase, head)) return true;
     if (runGit(root, ['cat-file', '-e', `${mergeBase}:${auditPath(runId)}`]) !== null) return false;
-    const own = (): boolean => isAncestor(root, owner.base, head) && !isAncestor(root, owner.base, mergeBase);
+    const own = (): boolean => isAncestor(root, at, head) && !isAncestor(root, at, mergeBase);
     const branch = currentBranch(root);
     // Sin nombre que comparar solo se reconoce un commit propio de la rama.
     if (owner.branch === null || branch === null) return own();
     if (owner.branch !== branch) return false;
     const tips = branchTips(root, branch);
-    return tips.length === 0 || tips.includes(owner.base) || own();
+    return tips.length === 0 || tips.includes(at) || own();
 }
 
 /** La corrida custodiada por este checkout y su rama cuyo sello o estado no se puede leer. */

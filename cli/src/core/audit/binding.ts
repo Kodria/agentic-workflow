@@ -167,6 +167,7 @@ export function bindRun(cwd: string, runId: string, worktree: string): RunHandle
                 data: { fromBranch: sanitizeBranch(owner.branch), toBranch: to.branch, fromCommit: headSha(checkout.root.path), toCommit: head, generation },
             }, { ...to, seq: owner.cursor.seq + 1 }));
             owner.state = 'moving';
+            owner.boundAt = head;
             owner.transfer = {
                 target: target.root, branch: currentBranch(target.root.path), line,
                 prefix: sha256(Buffer.concat([synced.content, Buffer.from(line, 'utf8')])),
