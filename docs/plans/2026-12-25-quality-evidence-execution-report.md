@@ -2,7 +2,7 @@
 
 **Destinatario:** agente planificador y auditores.
 **Objetivo:** decidir qué se corrige, idealmente antes de cerrar este ciclo, para que la calidad cueste menos tiempo sin perder garantías.
-**Corte:** 2026-12-25, con una última corrección todavía en curso (rama creada después de `bind` y abandono de corridas).
+**Corte:** secciones 1 a 7 al 2026-12-25 sobre `d0833b3`; la sección 8 agrega el ciclo de A1.
 
 ## 1. Conclusión
 
@@ -101,3 +101,26 @@ Son hipótesis: ninguna está medida todavía.
 2. ¿Qué evidencia sustituye a la suite local cuando la CI no alcanza una plataforma (macOS arm64 no tuvo runner)?
 3. ¿Qué presupuesto de tiempo y despachos es aceptable para un ciclo de este tamaño?
 4. ¿Se mide el ahorro con los registros que ya deja este PR, sin ciclos extra con modelos?
+
+## 8. Ciclo de A1 (certificar solo con sello), 25-12
+
+Posterior al corte de las secciones anteriores, que no incluyen nada de esto.
+
+**Recorrido.** Se intentó primero retener ramas caso por caso (`9317ad2`, `ff5e922`): la revisión encontró 5 bloqueantes y el propietario aprobó sustituirlo por A1. De la enmienda (13:29 UTC) a la primera versión aprobada con CI en verde (`ebc66fc`, 17:00) pasaron unas 3,5 horas; después vino la revisión global de cuatro lentes, que A1 no había tenido.
+
+| Etapa | Rondas | Bloqueantes | Importantes |
+|---|---|---|---|
+| Revisión de especificación | 2 | 1 | 2 |
+| Revisión de calidad | 3 | 1 | 3 |
+| Revisión global y revalidación | 3 | 0 | 2 |
+
+Las filas salen de los informes de los revisores; no incluyen menores.
+
+La lente de pruebas (131 alteraciones deliberadas del código: 73 detectadas, 50 no, 8 sin ejecutar) añadió 6 importantes sobre pruebas ausentes o débiles, sin fallo de producto. Tardó algo más de una hora y hubo que acotarla: otra cosa a presupuestar en P8.
+
+**Qué dice sobre el coste:**
+
+- La regla «certificar solo lo que QA leyó» no estaba definida en la enmienda. Con «la base de la corrida es el HEAD al abrir» se certificaba trabajo sin revisar; cada arreglo cambió qué es la base, y de ahí salieron la mayoría de las rondas. Refuerza P6.
+- Al menos un importante lo introdujo la propia corrección (`cycle apply` rechazando registros válidos).
+- Mi estimación inicial para A1 fue de 1 a 2 horas. Fue errónea.
+- Coste operativo que queda (propuesta P10): toda corrida nueva vuelve a revisar la rama entera. **P10. Encadenar sellos:** que QA revise solo lo cambiado desde el sello anterior. Requiere decisión del propietario; no está implementado.
