@@ -66,6 +66,19 @@ describe('Context Kernel v1 inspection', () => {
         return index;
     }
 
+    it.each([
+        ['an anchor after other text', 'CONSTITUTION.md', '<!-- awm-context:CTX-PROCESS-001 -->', 'see <!-- awm-context:CTX-PROCESS-001 -->'],
+        ['an indented anchor', 'CONSTITUTION.md', '<!-- awm-context:CTX-PROCESS-001 -->', '  <!-- awm-context:CTX-PROCESS-001 -->'],
+        ['an inline card anchor', 'docs/awm/context/releases.md', '<!-- awm-context:CTX-RELEASE-001 -->', '## Releases <!-- awm-context:CTX-RELEASE-001 -->'],
+        ['an indented start marker', 'AGENTS.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->', '  <!-- AWM:CONTEXT-KERNEL:START v1 -->'],
+    ])('says %s has to be on its own line', (_name, file, marker, replacement) => {
+        writeValidKernel();
+        const target = path.join(root, file);
+        fs.writeFileSync(target, fs.readFileSync(target, 'utf8').replace(marker, replacement));
+        expect(inspect()(root)).toMatchObject({ state: 'invalid', detail: expect.stringMatching(/on its own line, with no indentation or other text/) });
+        expect((inspect()(root) as { detail: string }).detail).toContain(file);
+    });
+
     function mutateFixture(mutation: string): void {
         const constitution = path.join(root, 'CONSTITUTION.md');
         if (mutation === 'start marker missing') {

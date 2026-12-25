@@ -53,6 +53,13 @@ function markerLines(contents: string): Line[] {
     return found;
 }
 
+/** A marker that shares its line, or is indented, is read as prose: say so instead of only counting. */
+function ownLineHint(lines: Line[], ...markers: string[]): string {
+    const misplaced = markers.filter((marker) => lines.some((line) => line.text !== marker && line.text.includes(marker))
+        && !lines.some((line) => line.text === marker));
+    return misplaced.length === 0 ? '' : `; put ${misplaced.join(' and ')} on its own line, with no indentation or other text`;
+}
+
 /** Bounded, guarded read of a project context file. */
 function readContext(file: string): { contents?: string; detail?: string } {
     try {
@@ -278,7 +285,7 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
         const read = readContext(target.file);
         if (read.contents === undefined) return invalid(`${kernelFile}: ${read.detail}`);
         const lines = markerLines(read.contents);
-        if (!markerBounds(lines)) return invalid(`${kernelFile}: requires exactly one ordered Context Kernel v1 marker pair`);
+        if (!markerBounds(lines)) return invalid(`${kernelFile}: requires exactly one ordered Context Kernel v1 marker pair${ownLineHint(lines, START_MARKER, END_MARKER)}`);
         files.set(kernelFile, lines);
     }
 
@@ -293,7 +300,7 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
         }
         const marker = `<!-- ${entry.anchor} -->`;
         const anchored = lines.filter((line) => line.text === marker);
-        if (anchored.length !== 1) return invalid(`${entry.path}: anchor ${entry.anchor} must appear exactly once`);
+        if (anchored.length !== 1) return invalid(`${entry.path}: anchor ${entry.anchor} must appear exactly once${ownLineHint(lines, marker)}`);
         const anchor = anchored[0].offset;
         const bounds = files.has(entry.path) ? markerBounds(lines) : null;
         if (entry.tier === 'kernel') {
