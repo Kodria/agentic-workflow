@@ -461,12 +461,11 @@ describe('what reaches the delivery base after the run opened', () => {
     });
 
     it('keeps measuring from where the run started on a trunk whose remote already carries the work', () => {
-        let start = '';
-        const made = sealed({
-            branch: undefined,
-            beforeSeal: (built) => { built.git('update-ref', 'refs/remotes/origin/main', 'HEAD'); },
-        });
-        start = made.git('rev-list', '--max-parents=0', 'HEAD');
+        const published = (built: { git: (...args: string[]) => string }) => { built.git('update-ref', 'refs/remotes/origin/main', 'HEAD'); };
+        // The remote exists at `open`, so it is the delivery ref the run follows; then it receives the work.
+        const made = sealed({ branch: undefined, beforeOpen: published, beforeSeal: published });
+        const start = made.git('rev-list', '--max-parents=0', 'HEAD');
+        expect(JSON.parse(fs.readFileSync(path.join(commonCycleDir(made.root, made.runId), 'owner.json'), 'utf8')).baseRef).toBe('refs/remotes/origin/main');
 
         expect(readApproval(made.root, made.runId)!.base).toBe(start);
     });
@@ -867,6 +866,29 @@ describe('a seal held by this checkout under another path', () => {
             const refused = runChangeNew(renamed, 'feature', { base: 'main' }, { now });
             expect(refused.stderr).toMatch(/^cycle-not-deliverable: .*seal-foreign-checkout/);
         } finally { fs.renameSync(renamed, original); }
+    });
+});
+
+describe('what cannot be read requires the seal or counts as lost', () => {
+    it('requires the seal when the registry configuration cannot be read', () => {
+        historicProject();
+        fs.mkdirSync(process.env.AWM_HOME!, { recursive: true });
+        fs.writeFileSync(path.join(process.env.AWM_HOME!, 'registries.json'), 'not json');
+
+        const refused = create();
+
+        uncertified(refused);
+        expect(refused.stderr).toContain('the registry configuration cannot be read');
+    });
+
+    it.each(['state.json', 'approval.json'])('reports the seal of the branch as lost when its %s cannot be read', (file) => {
+        const made = sealed();
+        closeCycle(made);
+        fs.writeFileSync(path.join(made.root, '.awm', 'evidence', 'cycles', made.runId, file), 'broken');
+
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+
+        expect(refused.stderr).toMatch(new RegExp(`^seal-lost: the seal of run ${made.runId}`));
     });
 });
 

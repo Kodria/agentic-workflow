@@ -112,12 +112,15 @@ describe('both QA tracks stay required', () => {
 
     it.each<[string, TestFlow]>([
         ['development-process, whatever its steps', { id: 'development-process' }],
+        ['development-process installed without a QA step', { id: 'development-process', steps: debugging.steps }],
         ['a flow with a QA step that applies', withQa('always')],
         ['a flow whose QA step may apply', withQa('qa.required')],
         ['a flow that could not be reconstructed (not installed)', { id: 'never-installed' }],
     ])('for %s', (_name, flow) => {
         candidate(flow);
         oneReview(repo.root, repo.runId);
+        // Only a reconstructed flow could be mistaken for one without QA.
+        if (flow.steps !== undefined) expect(flowFromEvents(readRun(repo.root, repo.runId).events)).toMatchObject({ state: 'selected', flowId: flow.id });
 
         expect(seal()).toEqual(['verdicts-missing']);
 

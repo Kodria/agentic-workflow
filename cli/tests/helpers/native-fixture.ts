@@ -207,10 +207,11 @@ export function makeSealedRepo(options: {
     /** Leaves the run record untracked until the closure, as a controller that commits exact paths does. */
     untrackedRecord?: boolean;
     flow?: TestFlow;
+    beforeOpen?: NonNullable<Parameters<typeof makeNativeRepo>[0]>['beforeOpen'];
     /** The reviews of the candidate; both QA tracks unless replaced. */
     reviews?: (root: string, runId: string) => void;
 } = {}): SealedRepo {
-    const repo = makeNativeRepo({ negotiated: options.negotiated, branch: options.branch, flow: options.flow });
+    const repo = makeNativeRepo({ negotiated: options.negotiated, branch: options.branch, flow: options.flow, beforeOpen: options.beforeOpen });
     const counter = path.join(repo.home, 'sensor-launches');
     const write = (file: string, content: string): void => {
         fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });

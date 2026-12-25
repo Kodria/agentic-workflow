@@ -4,7 +4,8 @@ import path from 'path';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import type { CommandResult } from '../../../src/core/command-result';
 import { sealCycle } from '../../../src/core/evidence/approval';
-import { readApproval } from '../../../src/core/evidence/approval-record';
+import { readApproval, writePhase } from '../../../src/core/evidence/approval-record';
+import * as changesGit from '../../../src/core/changes/git';
 import { candidateChanges } from '../../../src/core/evidence/candidate';
 import { branchCycle } from '../../../src/core/evidence/finish';
 import { launchHold, readPhaseState } from '../../../src/core/evidence/phase-state';
@@ -97,6 +98,24 @@ describe('what abandoning records and releases', () => {
         expect(abandonments()).toEqual([]);
     });
 
+    test.each<[string, (root: string, runId: string) => void]>([
+        ['caught sealing, with no approval yet', (root, runId) => writePhase(root, runId, 'sealing')],
+        ['whose seal state cannot be read', (root, runId) => {
+            writePhase(root, runId, 'active');
+            fs.writeFileSync(path.join(root, '.awm', 'evidence', 'cycles', runId, 'state.json'), 'broken');
+        }],
+    ])('refuses a run %s', (_name, tamper) => {
+        make({ branch: 'feat/x' });
+        tamper(repo.root, repo.runId);
+
+        const refused = abandon(repo.root, '--run', repo.runId, '--reason', 'x');
+
+        expect(refused.status).toBe(1);
+        expect(refused.stderr).toContain('sealed or its seal state cannot be read');
+        expect(ownerOf()).not.toHaveProperty('abandoned');
+        expect(abandonments()).toEqual([]);
+    });
+
     test('accepts a run whose seal was reopened', () => {
         repo = makeSealedRepo({ negotiated: true, branch: 'feat/x' });
         expect(runCli(['cycle', 'reopen', '--run', repo.runId], repo.root).status).toBe(0);
@@ -184,6 +203,21 @@ describe('abandoned work is never certified by the historic rules', () => {
         repo.git('reset', '-q', '--hard', 'main');
         repo.git('commit', '-q', '--allow-empty', '-m', 'chore: declared\n\nChange-Record: none');
         expect(runChangeValidate(repo.root, undefined, { base: 'main', json: true })).toMatchObject({ code: 2 });
+    });
+
+    test.each([['abandoned', true], ['still open', false]])('until the record of the run, %s, reaches the base', (_name, drop) => {
+        make({ branch: 'feat/x' });
+        commit('work.txt');
+        if (drop) dropped();
+        repo.git('add', '-A', '--', 'docs/awm');
+        repo.git('commit', '-q', '--allow-empty', '-m', 'chore: record');
+        expect(create().stderr).toContain(repo.runId);
+
+        // The base holds the record: that work was delivered, and what the branch does next is not tied to it.
+        repo.git('branch', '-q', '-f', 'main', 'HEAD');
+        commit('more.txt');
+
+        unsealed(create());
     });
 
     test('on any other branch, which the protocol leaves without a seal', () => {
@@ -344,6 +378,26 @@ describe('a checkout counts as lost only when that is certain', () => {
         fs.mkdirSync(held, { recursive: true });
 
         stands(lost(), /checkout-present.*local state/);
+    });
+
+    test('not one whose state another registered worktree holds', () => {
+        make({ linked: true });
+        const other = elsewhere('other');
+        repo.git('worktree', 'add', '-q', '--detach', other);
+        repo.git('worktree', 'remove', '--force', repo.bound);
+        fs.mkdirSync(path.join(other, '.awm', 'evidence', 'cycles', repo.runId), { recursive: true });
+
+        stands(lost(), /checkout-present.*local state/);
+    });
+
+    test('not while the registered worktrees cannot be listed', () => {
+        make({ linked: true });
+        repo.git('worktree', 'remove', '--force', repo.bound);
+        const spy = jest.spyOn(changesGit, 'listWorktreeRoots').mockReturnValue(null);
+        try {
+            expect(() => abandonRun(repo.root, repo.runId, 'x', { checkoutLost: true })).toThrow('cannot be listed');
+        } finally { spy.mockRestore(); }
+        expect(ownerOf()).toMatchObject({ state: 'bound' });
     });
 
     test('not a locked worktree whose directory is gone, and says how to unlock it', () => {
