@@ -20,7 +20,7 @@ import { parseJsonNoDuplicate } from '../../core/plan/json';
 import { buildCapsule, type CapsuleRequest, type JournalRepair } from '../../core/evidence/capsule';
 import { boundRun } from '../../core/evidence/dispatch-record';
 import { currentBranch, repoRoot } from '../../core/changes/git';
-import { computeFingerprint } from '../../core/journal/fingerprint';
+import { treeFingerprinter } from '../../core/journal/fingerprint';
 import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
 import { registerPolicyVerbs, registerSealVerbs } from './quality';
@@ -82,8 +82,15 @@ function journalRepair(run: string, verdictId: string): JournalRepair {
     if (!state || !verdict || !task || !obligation || verdict.result === 'pass') {
         throw new AuditError('invalid-event', '--repairs must name an adverse verdict of this journal or a review dispatch of this run');
     }
+    // Un árbol por alcance: cada veredicto sobre el mismo se sella sin volver a leerlo.
+    const trees = new Map<string, ReturnType<typeof treeFingerprinter>>();
     const affected = affectedEvidence(state, (argv, paths, cwd) => {
-        try { return computeFingerprint(root, argv, paths, cwd).fingerprint; } catch { return null; }
+        const scope = JSON.stringify([paths, cwd]);
+        try {
+            const tree = trees.get(scope) ?? treeFingerprinter(root, paths, cwd);
+            trees.set(scope, tree);
+            return tree(argv).fingerprint;
+        } catch { return null; }
     });
     return {
         verdictId, judged: verdict.fingerprint, obligationId: obligation.id, reviewer: obligation.kind === 'spec' ? 'specification' : 'code-quality',

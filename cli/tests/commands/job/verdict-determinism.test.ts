@@ -4,6 +4,8 @@ import os from 'os';
 import { execFileSync } from 'child_process';
 import { Command } from 'commander';
 import { registerJobCommand } from '../../../src/commands/job';
+import { registerCycleCommand } from '../../../src/commands/cycle';
+import { spyOnGit } from '../../core/changes/helpers';
 import { initJournal, readJournal } from '../../../src/core/journal/store';
 import { emitRequest, listPendingRequests } from '../../../src/core/journal/requests';
 import { consumePendingRequests } from '../../../src/commands/watch/apply';
@@ -192,6 +194,34 @@ describe('repair delta (EJE-06)', () => {
         });
         consumePendingRequests(repo.root, branch, 'g0');
     };
+
+    it('a repair reads the tree once however many passing verdicts it has to check', async () => {
+        initJournal(repo.root, branch);
+        register('S1');
+        register('S2');
+        repo.write('src/feature.ts', 'export const feature = 1;\n');
+        await verdict('g1', 'S2-quality', 'pass');
+        const failed = await verdict('g1', 'S1-quality', 'fail');
+        const treeReads = async (): Promise<number> => {
+            const out: string[] = [];
+            const stdout = jest.spyOn(process.stdout, 'write').mockImplementation((chunk) => { out.push(String(chunk)); return true; });
+            const cwd = jest.spyOn(process, 'cwd').mockReturnValue(repo.root);
+            const git = spyOnGit();
+            try {
+                const program = new Command().exitOverride();
+                registerCycleCommand(program);
+                await program.parseAsync(['node', 'awm', 'cycle', 'capsule', '--run', repo.runId, '--plan', PLAN, '--context', 'none',
+                    '--slice', 'S1', '--role', 'code-quality', '--repairs', failed]);
+                expect(JSON.parse(out.join(''))).toHaveProperty('renew');
+                return git.calls.filter((args) => args.includes('ls-files') && args.includes('--stage')).length;
+            } finally { git.restore(); cwd.mockRestore(); stdout.mockRestore(); }
+        };
+
+        const one = await treeReads();
+        for (const obligation of ['S1-spec', 'S2-spec']) await verdict('g1', obligation, 'pass');
+
+        expect(await treeReads()).toBe(one);
+    });
 
     it('a changed dependency invalidates the other task verdict and widens the examined scope', async () => {
         initJournal(repo.root, branch);
