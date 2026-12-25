@@ -89,6 +89,29 @@ Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs 
 - Diseño §6.3: `cycle seal` escribe además `L/worktree.json`.
 - Aplazado, falla cerrado: en checkouts parciales o con archivos `skip-worktree` distintos, `sensors run` no emite recibo. Requiere aceptación del propietario.
 
+## Enmienda · 25-12-2026 · certificación solo con sello (A1)
+
+Decisión del propietario sobre los hallazgos `ebb17a114836`, `bac3dd99ca20`, `ecf57f66db99`, `965e15e5a9c3`, `7b944226d4e2`, `6440844d3aa3` y `0fab467ebaba`, más `773de7262e4b` (elevado a importante). Los nueve puntos normativos están en la enmienda A1 del diseño. Corrige entregas de S9 y S11; no añade requisitos ni slices, los 67 requisitos conservan su propietario, y el resto de hallazgos diferidos sigue sin aceptar.
+
+Superficies: `cli/src/core/evidence/{finish,abandon,approval,freeze}*`, `cli/src/core/evidence/run-hold.ts` (se elimina), `cli/src/commands/{change,cycle}/`, `cli/src/core/audit/`, `docs/cli-reference.md`.
+
+Pruebas de aceptación (cada una falla sin la corrección):
+
+- Rama creada después de `bind`, otro worktree, y rebase, squash y cherry-pick sin sello aplicable: no hay registro certificado.
+- Sello ajeno seguido de cambios técnicos propios: se rechaza.
+- `change new` y `change new --refresh` con la misma garantía.
+- `Change-Record: none`: exime solo según el punto 6, nunca oculta una ejecución limitada, incompleta o no entregable.
+- Registro existente en la rama base.
+- Cambio o desaparición del registry durante una ejecución.
+- Checkout movido, renombrado, eliminado o inaccesible.
+- Ejecución abandonada que intenta continuar.
+- Flujo legítimo de `systematic-debugging`, sellado y cerrado sin las fases del ciclo completo.
+- Convivencia de proyectos históricos y protocolo activo.
+- Permiso de ejecución cambiado tras el sello.
+- Cero ejecuciones de sensores o pruebas después del sello de QA.
+
+Verificación local: pruebas afectadas, CMD-S9, CMD-S11 y sensores; la suite completa la corre la CI. El PR sigue en borrador.
+
 ## Mapa de ejecución
 
 | Slice | Resultado | Contexto | IDs de la base v1.10 |
