@@ -233,6 +233,7 @@
     "tests/core/discovery.test.ts": 6,
     "tests/core/environments/resolve.test.ts": 6,
     "tests/core/environments/store.test.ts": 6,
+    "tests/core/evidence/capsule-base.test.ts": 15,
     "tests/core/evidence/capture.test.ts": 6,
     "tests/core/evidence/command.test.ts": 9,
     "tests/core/evidence/flow-obligations.test.ts": 117,

@@ -1283,7 +1283,7 @@ report instead, where each detail names the next step.
 | [`abandon --run <id> --reason <text>`](#abandon) | Drop a run for good: an unsealed one from its checkout, or with `--checkout-lost` one whose checkout is gone. It certifies nothing. |
 | `observe --run <id>` | Record one typed fact, a JSON object read from stdin, as an agent declaration. |
 | `reserve --run <id> --scope <id> ...` | Reserve one delegated dispatch (see below). |
-| `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. With `--slice`, `--base <commit>` narrows the diff to the slice; with `--branch` it may only be the QA base of the run or an ancestor of it, since the seal certifies from there. |
+| `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. With `--slice`, `--base <commit>` narrows the diff to the slice; with `--branch` it may only be the QA base of the run: the seal certifies from there, and a two-point diff from an earlier commit would hide what the branch reverts or deletes. |
 | `verdict --run <id> --dispatch <id>` | Read what was accredited for a dispatch. Codex adds `--parent-thread <id>`. |
 | `policy propose --file <path>` | Show the change of a proposed write policy and its approval digest; writes nothing. |
 | `policy accept --file <path> --approve <digest>` | Write and commit `docs/awm/workflow.json`. Run only with the owner's explicit approval, before the seal. |

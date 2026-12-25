@@ -61,8 +61,8 @@ export interface CapsuleRepo extends NativeRepo {
     write: (file: string, content: string) => void;
 }
 
-/** `kernel: false` leaves a legacy project (no Context Kernel index). */
-export function makeCapsuleRepo(options: { kernel?: boolean } = {}): CapsuleRepo {
+/** `kernel: false` leaves a legacy project (no Context Kernel index). `files` adds to the commit the run is opened on. */
+export function makeCapsuleRepo(options: { kernel?: boolean; files?: Record<string, string> } = {}): CapsuleRepo {
     const repo = makeAuditRepo();
     const write = (file: string, content: string): void => {
         const full = path.join(repo.root, file);
@@ -77,6 +77,7 @@ export function makeCapsuleRepo(options: { kernel?: boolean } = {}): CapsuleRepo
         'src/feature.ts': "import { dep } from './dep';\nexport const feature = dep;\n",
         'src/consumer.ts': "import { dep } from './dep';\nexport const consumer = dep;\n",
         ...(options.kernel === false ? {} : KERNEL_FILES),
+        ...options.files,
     }, 'fixture');
     const { runId } = openRun(repo.root, openOptions());
     bindRun(repo.root, runId, repo.root);
