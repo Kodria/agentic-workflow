@@ -1263,6 +1263,8 @@ What the `PostToolUse` hook runs: the fast sensors, unless the quality cycle of 
 
 A linked `.awm` or `.awm/evidence` does not freeze by itself: only cycle state behind the link does. When `recovery` comes from something that could not be read, `remedy` names the path, the cause and the next step.
 
+A seal keeps freezing on a branch cut from the one that sealed (for documentation, retrospective or close) while HEAD holds the sealed commit, the delivery base has not taken it (on the trunk, being in the base is not delivery) and nothing technical changed since, committed or not. A technical change, a merge after the seal or a run opened on that branch is new work.
+
 While frozen nothing is launched and the output is `overall: "skipped"` with that reason, never a pass, and the command exits `0` so the host does not report an error on every edit (`awm sensors run --fast` keeps its usual exit code). Known limit: a marker committed directly to the base branch, with no open run or phase record, cannot be told apart from a historical one.
 
 ---
