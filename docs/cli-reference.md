@@ -1269,7 +1269,7 @@ While frozen nothing is launched and the output is `overall: "skipped"` with tha
 
 ## Quality cycle (`awm cycle`)
 
-`awm cycle open --flow <id>` negotiates the `quality-evidence/v1` protocol with the configured registries. A registry declares it with `"protocols": ["quality-evidence/v1"]` in its `awm-registry.json`; the run then pins the CLI version and that registry's commit (`protocol` in the output, `null` when none declares it). Until the run is closed, while the installed pair differs from the pinned one it is suspended (`incompatible-pair`, `protocol-pair-mismatch`, `ADMISSION_PROTOCOL_PAIR_MISMATCH`): it is not resumed, nothing is dispatched and no plan is admitted; restoring the pair resumes the same run id. A sealed run stays frozen, so no sensor runs. On a run not yet sealed, an explicit `awm sensors run` and the edit hook keep working: they neither resume nor admit the cycle. A closed run no longer depends on the pair. A run that negotiated nothing cannot be sealed (`protocol-not-negotiated`).
+`awm cycle open --flow <id>` negotiates the `quality-evidence/v1` protocol with the configured registries. A registry declares it with `"protocols": ["quality-evidence/v1"]` in its `awm-registry.json`; the run then pins the CLI version and that registry's commit (`protocol` in the output, `null` when none declares it). Until the run is closed, while the installed pair differs from the pinned one it is suspended (`incompatible-pair`, `protocol-pair-mismatch`, `ADMISSION_PROTOCOL_PAIR_MISMATCH`): it is not resumed, nothing is dispatched and no plan is admitted; restoring the pair resumes the same run id. A sealed run stays frozen, so no sensor runs. On a run not yet sealed, an explicit `awm sensors run` and the edit hook keep working: they neither resume nor admit the cycle. The suspension never prevents [`awm cycle abandon`](#abandon) of an unsealed run, and its message names that way out. A closed run no longer depends on the pair. A run that negotiated nothing cannot be sealed (`protocol-not-negotiated`).
 
 Errors print `awm cycle <verb>: <code>: <message>` on stderr and exit `1`;
 `seal`, `apply` and `finish` print a `{"status":"rejected","reasons":[...],"details":[...]}`
@@ -1280,7 +1280,7 @@ report instead, where each detail names the next step.
 | `open --flow <id>` | Reserve a run and freeze the expectations of a flow. Prints `runId`, `state`, `protocol`. |
 | `bind --run <id> --worktree <path>` | Transfer custody once to a worktree of this repository, or to this checkout. Required before `reserve` or `seal`, even when you stay in the same checkout. |
 | `resume --run <id>` | Continue a run from its bound root. |
-| [`abandon --run <id> --reason <text>`](#unsealed-runs-and-abandon) | Release the checkout of a run that was never sealed. Its work still needs a sealed run. |
+| [`abandon --run <id> --reason <text>`](#abandon) | Drop a run for good: an unsealed one from its checkout, or with `--checkout-lost` one whose checkout is gone. It certifies nothing. |
 | `observe --run <id>` | Record one typed fact, a JSON object read from stdin, as an agent declaration. |
 | `reserve --run <id> --scope <id> ...` | Reserve one delegated dispatch (see below). |
 | `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. |
@@ -1291,21 +1291,42 @@ report instead, where each detail names the next step.
 | `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
 | `apply`, `finish` | The steps after the seal (below). |
 
-### Unsealed runs and `abandon`
+### When a sealed run is required
 
-A run that negotiated the protocol, is bound and is not sealed holds the delivery of its work: `change new` and `change validate` answer `cycle-not-sealed`, never the historic rules. It holds:
+With the protocol required, `change new` and `change new --refresh` certify only what a sealed, closed, certified and still deliverable run covers. Anything else is refused, and a sensor receipt for HEAD is never used instead: not finding a run does not fall back to the historic rules.
 
-- the branch of the run, also after the base moves under it;
-- in its own checkout, every branch or detached HEAD that descends from the commit the run was bound at. Git cannot tell a branch cut there for the work from an unrelated one, so both are held, and so is an older branch cut from that very commit;
-- in any other checkout, a branch that carries commits the run's branch added since then and that the base does not have. Other branches of other worktrees are not held.
+The protocol is **required** when:
+
+- a configured registry declares `quality-evidence/v1` (or its `awm-registry.json` cannot be read); or
+- the repository keeps a run that negotiated it and did not close: open, sealed but not closed, or abandoned; or
+- it keeps a run record that cannot be read.
+
+So a run keeps its obligations when the CLI and registry pair changes or the registry is removed: restore the pair and complete a cycle, or use the [exemption](#awm-change-validate-path). A repository that abandoned a run keeps requiring a seal after uninstalling the registry. Everywhere else the historic rules apply.
+
+A run **covers** a branch when this checkout sealed it, the sealed commit is in `merge-base(base, HEAD)..HEAD`, and nothing after that commit goes beyond what the delivery check allows. Local cycle state **applies** to the branch when it is:
+
+- a seal whose commit is in that range;
+- a lost seal, or one whose commit left the history, of a run whose record names this checkout and this branch (or whose audit record the branch adds), while the audit record is not in the base;
+- a run that did not close, or was abandoned, whose record names this checkout and this branch, while its audit record is not in the base. A seal taken after an abandonment supersedes it. An open run is never superseded: seal it or abandon it.
+
+While applicable state is open, abandoned, limited, incompatible or not deliverable, there is neither success nor exemption. AWM does not guess from ancestry, the reflog, patch identity or content which other branches carry the work of a run: a branch that no sealed run covers is simply not certified.
+
+### `abandon`
 
 ```
-awm cycle abandon --run <id> --reason <text>
+awm cycle abandon --run <id> --reason <text> [--checkout-lost]
 ```
 
-`abandon` drops a run that is stuck. It takes an explicit run id and a reason of one line (at most 500 characters). A sealed or closed run is refused (`reopen` a sealed one first), and so is a run of another checkout while that checkout exists. It is also refused while the run's checkout has uncommitted changes (commit or discard them first): they belong to no branch yet. It also works while the pinned CLI and registry pair differs. It adds `run.abandon` to the run's audit record with a digest of the reason (the text stays in the local cycle record, out of Git), deletes neither the run directory nor any seal state, and repeating it changes nothing. It prints `runId`, `status`, `repeated`, `recorded` (`audit`, or `local` when the audit record cannot be written), `branches` and `next`.
+`abandon` drops a run for good. It takes an explicit run id and a reason of one line (at most 500 characters).
 
-Afterwards the checkout is free: the edit hook and explicit launches are no longer held by that run and a new run can be opened and bound. A QA mark left in a plan without a seal keeps silencing the edit hook, as any such mark does, until it is removed (`reopen` removes it). The abandoned run's audit record stays in `docs/awm/audit/`: commit it before sealing another run. The work is not released. The branch of the run, the branch you were on if it had commits of its own, and any branch with commits that existed at that moment since the bound commit still need a sealed run, or the `Change-Record: none` trailer. Branches with no such commits, branches that do not descend from the bound commit and branches cut later from something else are free. A sealed run taken afterwards covers the work, and once its sealed commit is in the base the abandoned run holds nothing of it.
+- **Without `--checkout-lost`** it admits only an unsealed run, from the checkout that holds it (the same directory, even after it was moved or renamed). A sealed run is refused (`reopen` it first), and so is a closed one, a run of another checkout, and a checkout with uncommitted changes (commit or discard them first).
+- **With `--checkout-lost`** it is the administrative recovery of a run whose checkout is gone for good, and the only way out for a sealed one. It is accepted only when all of this holds: the path of the checkout does not exist (one that cannot be read does not count); no registered worktree is that checkout, and no registered worktree has a missing directory (run `git worktree repair` or `git worktree prune` first); and neither this checkout nor another registered worktree holds the local state of the run (`.awm/evidence/cycles/<id>`). On any doubt it is refused.
+
+Both work while the pinned CLI and registry pair differs. `abandon` adds `run.abandon` to the run's audit record with a digest of the reason (the text stays in the local cycle record, out of Git), deletes neither the run directory, the seal state nor any other evidence, and repeating it changes nothing. It prints `runId`, `status`, `repeated`, `recorded` (`audit`, or `local` when the audit record cannot be written) and `next`.
+
+An abandoned run is terminal: it never completes a seal, the docs or retro phase, the closure, a Change Record or a delivery (`run-abandoned`), even if its checkout reappears. Afterwards the checkout is free: the edit hook and explicit launches are no longer held by that run and a new run can be opened and bound. A QA mark left in a plan without a seal keeps silencing the edit hook, as any such mark does, until it is removed (`reopen` removes it). The abandoned run's audit record stays in `docs/awm/audit/`: commit it before sealing another run. The work is not certified by abandoning it: on its branch it needs a new sealed run.
+
+Known limit: a worktree moved by hand, pruned, and holding no local cycle state cannot be told apart from a deleted one. If it reappears, its run stays abandoned.
 
 ### `awm cycle reserve`
 
@@ -1343,10 +1364,19 @@ a worktree`). In order:
 2. Run full `awm sensors run` on that commit, after binding, and get `pass`.
    A project whose committed manifest declares `opt-out` or `native-gate` skips
    this and seals as `not_certified`.
-3. Get the QA reviews of that commit accredited and clean: a `fidelity` review
-   and a `quality-lens` (or `security`) review, by different reviewers, neither
-   of them an implementer. If the branch has a journal in progress, `awm job gate`
-   governs instead.
+3. Get the reviews of that commit accredited and clean, by reviewers that are
+   not implementers and with no blocker or pending dispatch. What is required
+   follows the flow frozen at `open`:
+   - `development-process`, a flow that declares a `qa` step that applies or
+     whose applicability is unknown, and a flow that cannot be reconstructed
+     from the run record: both QA tracks, a `fidelity` review and a
+     `quality-lens` (or `security`) review, by different reviewers;
+   - any other admitted flow (for example `systematic-debugging`): at least one
+     independent review of this commit (`review-missing` otherwise).
+
+   An agent declaration never relaxes this. Sensors, distinct identities and the
+   order of specification and code-quality reviews are required alike. If the
+   branch has a journal in progress, `awm job gate` governs instead.
 4. `awm cycle seal --run <id>`, with `--plan` if the run does not name one yet.
 
 A run that negotiated no protocol cannot be sealed. The output is
@@ -1362,6 +1392,8 @@ In this order:
 2. `awm cycle finish --run <id> --phase close [--delivery merged|pull-request|kept|discarded|unknown]` checks the delivery, records `run.close` and closes the run. A closed run takes no further phase writes and is not reopened. Run the same command again after step 3: on a closed run it checks that HEAD holds the complete record and that nothing else moved since the seal, and rejects by name otherwise. This is the delivery check of a `not_certified` run.
 3. Commit the complete record by its exact path: `git add -f -- docs/awm/audit/<id>.jsonl` and `git commit`. A missing or empty record is only warned about; one that lost lines (`audit-incomplete`) or is not committed (`audit-uncommitted`) blocks delivery.
 4. For a certified run: `awm change new <slug>`, then `awm cycle apply --run <id> --phase record --file <patch.json>` for the narrative (`title`, `summary_short`, `manual_validation`, `risks`, `rollback` and the four body sections; nothing else), commit the record alone, and `awm change validate --strict` with the same `--base`.
+
+Any change after the seal to the executable permission of a file is a technical change (`forbidden-change`), where the filesystem records it (not on Windows).
 
 A patch file is `{"path", "priorDigest", "content"}`, where `priorDigest` is `sha256:<hex>` of the current file (`null` when it does not exist). A run sealed with the limitation `not_certified` closes the same way and gets no Change Record; do not add `Change-Record: none` to hide that.
 
@@ -1396,6 +1428,8 @@ awm change new <slug> [--base <ref>] [--plan <path>] [--issue <url>] [--model <m
 - `provenance`: `agent`, `started_at` and `finished_at` from the branch journal when present; `model` and `session` only from the flags.
 
 The command requires a committed tree (changes under `docs/changes/` and the local `.awm` state excepted) and a valid receipt for HEAD, so the order is: commit, `awm sensors run`, `awm change new`.
+
+Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does).
 
 On a branch with a [quality cycle](#quality-cycle-awm-cycle) the receipt is the one of the **sealed** commit, which is what `verification` records; the fields are derived on HEAD, after the run record is committed, and nothing is run again. When the run record was missing, empty or unavailable, `risks` carries one notice naming it.
 
@@ -1455,7 +1489,7 @@ Failures (all exit `2`, with a `remedy:` line when there is one):
 | `no-commits`, `no-conventional-commits` | No commit outside `docs/changes/`, or none with a `type(scope): subject` subject; a type is never invented. |
 | `tree-dirty` | Uncommitted changes outside `docs/changes/`; commit your work, then run full-gate `awm sensors run`. |
 | `receipt-missing`, `receipt-invalid` | No valid receipt for HEAD; commit your work, then run full-gate `awm sensors run`. |
-| `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost`, `history-rewritten` | The branch has a quality cycle that is not sealed, not closed, no longer deliverable as sealed (reasons and paths listed), whose seal is lost or whose sealed commit was rebased or squashed away; the remedy names the next command. A receipt for HEAD is never used instead. |
+| `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost`, `history-rewritten` | The protocol is required and no sealed run covers the branch, or the run that applies is not sealed, abandoned, not closed, no longer deliverable as sealed (reasons and paths listed), its seal is lost or its sealed commit was rebased or squashed away; the remedy names the next command. A receipt for HEAD is never used instead. |
 | `not-certified` | The cycle was sealed with the limitation `not_certified`: there is no certified record. |
 | `record-exists` | A record for that slug exists under any date; use `--refresh`. |
 | `record-missing`, `record-ambiguous`, `record-invalid`, `record-changed` | `--refresh` found no record, several, an unparseable one, or the file changed while it was being refreshed (run again). |
@@ -1494,7 +1528,10 @@ Change Record validation: valid
 
 An operational failure under `--json` (`not-a-git-repo`, `base-unresolved`, `path-invalid`, `git-failed`, ...) is reported in the same shape, with `state: invalid` and one record named `docs/changes`; without `--json` it is the stderr form of `change new`.
 
-**Opt-out.** A branch that adds no record is `invalid` with `record-missing`, unless a commit in the range has the trailer `Change-Record: none` in the final paragraph of its message; then the state is `exempt` and the exit `0`:
+**Opt-out.** A branch that adds no record is `invalid` with `record-missing`, unless the trailer `Change-Record: none`, in the final paragraph of a commit message, exempts it; then the state is `exempt` and the exit `0`. The exemption is not a certification.
+
+- Where the [protocol is not required](#when-a-sealed-run-is-required) and no cycle state applies, one commit of the range with the trailer is enough.
+- Where the protocol is required or cycle state applies, **every** non-merge commit of the range has to carry it, and no applicable run may be incomplete, abandoned, limited or not deliverable: that run's refusal is reported instead. Limit: content resolved inside a merge commit is not covered by this rule.
 
 ```text
 $ awm change validate
@@ -1507,7 +1544,7 @@ What is checked, in this order (the checks that read record fields run only once
 
 | Code | Meaning |
 |---|---|
-| `record-missing` | No record added and no opt-out trailer; or the named file is not a regular file in the working tree. When the branch adds none and a quality cycle holds it, that cycle's refusal is reported instead. |
+| `record-missing` | No record added and no exemption; or the named file is not a regular file in the working tree. When the branch adds none and an applicable quality cycle refuses it, that refusal is reported instead. |
 | `record-uncommitted` | Without `[path]`: the record has uncommitted changes, so the verdict would not describe the committed file. |
 | `name-invalid`, `frontmatter-missing`, `yaml-invalid`, `yaml-alias`, `unknown-field`, `field-invalid`, `body-section-missing`, `record-too-large`, `input-invalid` | The record does not follow the format `awm.change-record/v1` (allowed keys, field rules, the four body sections in order, at most 64 KiB, YAML without anchors or aliases). |
 | `pending-content` | A `<!-- awm:pending -->` marker is left. |
@@ -1521,7 +1558,9 @@ What is checked, in this order (the checks that read record fields run only once
 
 `--strict` can only pass on a machine that holds the receipt (receipts are local).
 
-**Known limitation: certified cycle records in a clean clone or CI.** After the verified commit, the [quality cycle](#quality-cycle-awm-cycle) protocol itself commits the plan's phase marks and the execution record (and any docs or retro writes). Only a machine that holds the cycle judges those by the delivery check. A clone has no cycle state, so it applies the plain rule and plain `validate` fails too, for example:
+`validate` requires no local cycle state: it applies the structural rules, the strict ones with `--strict`, the certification of a local cycle when one applies, and the exemption, and keeps them apart.
+
+**Known limitation: certified cycle records in a clean clone or CI.** A clone or CI has no cycle state, so `validate` cannot prove there that anything was sealed; AWM adds no external certification. After the verified commit, the [quality cycle](#quality-cycle-awm-cycle) protocol itself commits the plan's phase marks and the execution record (and any docs or retro writes). Only a machine that holds the cycle judges those by the delivery check. A clone applies the plain rule and plain `validate` fails too, for example:
 
 ```text
 Change Record validation: invalid
