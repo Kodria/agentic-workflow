@@ -21,7 +21,7 @@ import { validateRecordShape } from '../changes/validate-shape';
 import { detectBranch } from '../ledger/store';
 import { probeAudit } from '../ledger/retro';
 import { sealLocked } from './approval';
-import { readApproval, readPhaseName, rootDigest, type Approval, type SealLevel } from './approval-record';
+import { readApproval, readPhaseName, type Approval, type SealLevel } from './approval-record';
 import { branchRecord, forkPoint, verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
 import { detailsFor, type ReasonDetail } from './reasons';
@@ -166,7 +166,8 @@ export function branchCycle(cwd: string, mergeBase: string, head: string): Branc
         } catch {
             broken = true;
         }
-        if (approval !== null && approval.rootDigest === rootDigest(root)) {
+        // Todo sello leído vive en este checkout: tomado bajo otra ruta sigue aplicando, y la entrega lo rechaza.
+        if (approval !== null) {
             const reachable = isAncestor(root, approval.commit, head);
             const inRange = reachable && !isAncestor(root, approval.commit, mergeBase);
             // Un sello de otra rama fundido en la base no sustituye el abandono de esta.
@@ -211,6 +212,14 @@ export function branchClosure(root: string, mergeBase: string, head: string, opt
     }
     const { runId } = cycle;
     const close = `\`awm cycle finish --run ${runId} --phase close\``;
+    // Cubrir el candidato (enmienda A1, punto 1): lo que hay entre el merge-base y la base de la ejecución no lo vio su QA.
+    if (cycle.kind === 'sealed' && !isAncestor(root, cycle.approval.base, mergeBase)) {
+        const missed = (runGit(root, ['rev-list', '--abbrev-commit', `${mergeBase}..${cycle.approval.base}`, '--']) ?? '').split('\n').filter(Boolean);
+        const named = missed.length === 0 ? 'commits' : `${missed.length} commit(s) (${missed.slice(0, 10).join(', ')}${missed.length > 10 ? ', ...' : ''})`;
+        return refused('cycle-not-sealed',
+            `run ${runId} started at ${cycle.approval.base.slice(0, 12)}, after the merge base ${mergeBase.slice(0, 12)} with the delivery base: ${named} of this branch were never reviewed`,
+            `${cycle.closed ? '' : `close this run with ${close}, then `}open a run with \`awm cycle open --flow <id> --base ${mergeBase}\`, bind it, take the change through QA, seal and close it`);
+    }
     if (cycle.kind === 'abandoned') {
         return refused('cycle-not-sealed', `run ${runId} of this branch was abandoned and certifies nothing`, `${OPEN_AND_SEAL}: the new seal supersedes it`);
     }

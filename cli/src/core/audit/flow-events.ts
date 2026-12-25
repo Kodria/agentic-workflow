@@ -11,7 +11,11 @@ const isPlain = (value: unknown): value is Record<string, unknown> => value !== 
 
 import type { ProtocolPair } from './owner';
 
-export interface OpenRunOptions { flow: FlowSnapshot; cliVersion: string; indexDigest: string | null; pair?: ProtocolPair; }
+export interface OpenRunOptions {
+    flow: FlowSnapshot; cliVersion: string; indexDigest: string | null; pair?: ProtocolPair;
+    /** Base de entrega distinta de la predeterminada (`cycle open --base`). */
+    baseRef?: string;
+}
 
 /** El flujo completo entra en `run.open`, en partes numeradas si no cabe en un evento. */
 export function openingEvents(options: OpenRunOptions, base: string): AuditEventInput[] {

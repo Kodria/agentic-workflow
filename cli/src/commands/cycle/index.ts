@@ -165,7 +165,8 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .command('open')
         .description('reserve a run in this repository and freeze the expectations of a flow')
         .requiredOption('--flow <id>', 'flow declared by the installed skills')
-        .action((options: { flow?: string }) => guarded('open', () => {
+        .option('--base <ref>', 'delivery base: QA reviews from its merge base with HEAD (default: the one `change new` resolves)')
+        .action((options: { flow?: string; base?: string }) => guarded('open', () => {
             const flowId = required(options.flow, '--flow');
             if (!isFlowId(flowId)) throw new AuditError('invalid-event', '--flow must be a lowercase slug');
             const index = collectFlowIndex();
@@ -174,7 +175,10 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             const flow = openFlowSelection(index, flowId, { exceptions: root === null ? [] : flowExceptions(policyAt(root, 'HEAD')) });
             // Antes del primer despacho: la pareja que negoció el protocolo rige hasta el cierre.
             const pair = negotiatePair();
-            const run = openRun(process.cwd(), { flow, cliVersion: cliVersion(), indexDigest: indexDigest(index), ...(pair ? { pair } : {}) });
+            const baseRef = optional(options.base, '--base');
+            const run = openRun(process.cwd(), {
+                flow, cliVersion: cliVersion(), indexDigest: indexDigest(index), ...(pair ? { pair } : {}), ...(baseRef === undefined ? {} : { baseRef }),
+            });
             registerSession(run);
             emit({ runId: run.runId, generation: run.generation, state: run.state, protocol: pair?.protocol ?? null, flow: { id: flowId, state: flow.state, ...(flow.reason ? { reason: flow.reason } : {}) } });
         }));

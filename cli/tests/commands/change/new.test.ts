@@ -1510,8 +1510,9 @@ describe('awm change new after the QA seal', () => {
         });
     });
 
-    test('a seal taken in another checkout does not govern the delivery of this one', () => {
+    test('a seal taken under another path still applies here, and certifies nothing', () => {
         make();
+        closeCycle(cycle);
         const base = cycle.git('merge-base', 'main', 'HEAD');
         const head = cycle.git('rev-parse', 'HEAD');
         expect(branchCycle(cycle.root, base, head)).toMatchObject({ kind: 'sealed', runId: cycle.runId });
@@ -1519,7 +1520,8 @@ describe('awm change new after the QA seal', () => {
         const { digest: _digest, ...body } = { ...JSON.parse(fs.readFileSync(file, 'utf8')) as Approval, rootDigest: `sha256:${'0'.repeat(64)}` };
         fs.writeFileSync(file, `${JSON.stringify({ ...body, digest: approvalDigest(body as Omit<Approval, 'digest'>) })}\n`);
 
-        expect(branchCycle(cycle.root, base, head).kind).not.toBe('sealed');
+        const refused = create();
+        expect(refused.stderr).toMatch(/^cycle-not-deliverable: .*seal-foreign-checkout/);
     });
 
     describe('cycle apply --phase record', () => {

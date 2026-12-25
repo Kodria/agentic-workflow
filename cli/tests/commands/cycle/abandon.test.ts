@@ -4,6 +4,8 @@ import path from 'path';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import type { CommandResult } from '../../../src/core/command-result';
 import { sealCycle } from '../../../src/core/evidence/approval';
+import { readApproval } from '../../../src/core/evidence/approval-record';
+import { candidateChanges } from '../../../src/core/evidence/candidate';
 import { branchCycle } from '../../../src/core/evidence/finish';
 import { launchHold, readPhaseState } from '../../../src/core/evidence/phase-state';
 import { openOptions, auditLines, commonCycleDir } from '../../helpers/audit-fixture';
@@ -251,6 +253,9 @@ describe('abandoned work is never certified by the historic rules', () => {
         expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
 
         const base = repo.git('merge-base', 'main', 'HEAD');
+        // What the new run's QA read starts at the merge base: the work done for the abandoned run included.
+        expect(readApproval(repo.root, runId)!.base).toBe(base);
+        expect(Object.keys(candidateChanges(repo.root, base))).toContain('work.txt');
         expect(branchCycle(repo.root, base, repo.git('rev-parse', 'HEAD'))).toMatchObject({ kind: 'sealed', runId });
         // The new run governs: it is not closed yet, and the abandoned one no longer speaks.
         expect(create().stderr).toMatch(/^cycle-not-closed:/);
@@ -315,6 +320,21 @@ describe('a checkout counts as lost only when that is certain', () => {
         fs.renameSync(repo.bound, renamed);
 
         stands(lost(), /checkout-present.*git worktree repair/);
+    });
+
+    test('not while another directory stands at its path, and says to move it first', () => {
+        make({ linked: true });
+        const bound = repo.bound;
+        // Renamed away, not removed: a new directory must not reuse its identity.
+        fs.renameSync(bound, `${bound}.away`);
+        repo.git('worktree', 'prune');
+        repo.git('worktree', 'add', '-q', '--detach', bound);
+
+        stands(lost(), /checkout-present.*move .* first.*--checkout-lost/);
+        stands(abandon(bound, '--run', repo.runId, '--reason', 'x'), /wrong-root.*move .* first.*--checkout-lost/);
+
+        repo.git('worktree', 'remove', '--force', bound);
+        expect(lost().body).toMatchObject({ status: 'abandoned' });
     });
 
     test('not one whose state a registered checkout still holds', () => {

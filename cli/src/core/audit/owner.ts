@@ -24,7 +24,10 @@ export interface Owner {
     runId: string;
     repository: FileIdentity;
     emitter: Place;
+    /** Desde dónde revisa QA: el merge-base con la base de entrega al abrir (enmienda A1, punto 1). */
     base: string;
+    /** `HEAD` al abrir: desde dónde cuentan las marcas de fase y el destino de la vinculación. Ausente, es `base`. */
+    openedAt?: string;
     /** HEAD del destino al vincular; ausente sin vínculo y en ejecuciones de versiones anteriores. */
     boundAt?: string;
     /** Rama del emisor al abrir; tras el traspaso, la del destino. `null` si HEAD está separado. */
@@ -74,7 +77,7 @@ function parseAbandonment(raw: unknown): Abandonment | undefined {
 
 function parseOwner(raw: unknown, runId: string): Owner | undefined {
     if (!isPlain(raw) || raw.schema !== OWNER_SCHEMA || raw.protocol !== CYCLE_PROTOCOL || raw.runId !== runId) return undefined;
-    const { repository, base, boundAt, branch, generation, state, transfer, sessions } = raw;
+    const { repository, base, openedAt, boundAt, branch, generation, state, transfer, sessions } = raw;
     const emitter = parsePlace(raw.emitter);
     const root = parsePlace(raw.root);
     const cursor = parseCursor(raw.cursor);
@@ -92,9 +95,11 @@ function parseOwner(raw: unknown, runId: string): Owner | undefined {
     if (raw.pair !== undefined && pair === undefined) return undefined;
     const abandoned = raw.abandoned === undefined ? undefined : parseAbandonment(raw.abandoned);
     if (raw.abandoned !== undefined && (abandoned === undefined || state !== 'closed')) return undefined;
-    if (boundAt !== undefined && (typeof boundAt !== 'string' || !/^[0-9a-f]{40,64}$/.test(boundAt))) return undefined;
+    const optionalCommit = (value: unknown): boolean => value === undefined || (typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value));
+    if (!optionalCommit(boundAt) || !optionalCommit(openedAt)) return undefined;
     return {
-        ...(pair === undefined ? {} : { pair }), ...(abandoned === undefined ? {} : { abandoned }), ...(boundAt === undefined ? {} : { boundAt: boundAt as string }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
+        ...(pair === undefined ? {} : { pair }), ...(abandoned === undefined ? {} : { abandoned }), ...(boundAt === undefined ? {} : { boundAt: boundAt as string }),
+        ...(openedAt === undefined ? {} : { openedAt: openedAt as string }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
         generation: generation as number, state: state as RunState, root, transfer: parsedTransfer, sessions: sessions as string[], cursor,
     };
 }

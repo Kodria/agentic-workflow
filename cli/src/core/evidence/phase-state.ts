@@ -195,7 +195,7 @@ function openRuns(states: Map<string, StoredState>, others: ReadonlySet<string>,
             if (!isRunId(runId) || others.has(runId) || states.get(runId) === 'closed') return [];
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
-                return owner !== null && owner.state !== 'closed' && samePlace(owner.root, checkout.root) ? [{ runId, base: owner.base, pending: owner.state === 'pending' }] : [];
+                return owner !== null && owner.state !== 'closed' && samePlace(owner.root, checkout.root) ? [{ runId, base: owner.openedAt ?? owner.base, pending: owner.state === 'pending' }] : [];
             } catch {
                 return [];
             }

@@ -62,11 +62,14 @@ export function contentAt(root: string, revision: string, file: string): string 
     return content === null ? null : toLf(content).toString('utf8');
 }
 
-function custodyRoot(cwd: string, runId: string): { root: string; base: string } {
+/** Los dos puntos de partida de una ejecución: desde dónde revisa QA y el `HEAD` al abrirla. */
+interface Start { base: string; openedAt: string; }
+
+function custodyRoot(cwd: string, runId: string): Start & { root: string } {
     const checkout = checkoutAt(cwd);
     lockedRun(checkout, runId, ({ owner }) => assertCustody(owner, checkout));
     const bound = boundRun(cwd, runId);
-    return { root: bound.root, base: bound.base };
+    return { root: bound.root, base: bound.base, openedAt: bound.openedAt };
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +118,8 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
  */
 function requiresQaTracks(flow: ReturnType<typeof flowFromEvents>): boolean {
     if (flow === undefined || flow.state !== 'selected' || flow.flowId === 'development-process') return true;
-    return projectFlow(flow).steps.some((step) => step.phase === 'qa' && step.status !== 'not-applicable' && step.status !== 'excepted');
+    // Una excepción del flujo es una observación: no quita ninguna obligación operativa (diseño §7).
+    return projectFlow(flow).steps.some((step) => step.phase === 'qa' && step.status !== 'not-applicable');
 }
 
 /**
@@ -211,7 +215,7 @@ function sensorsFor(root: string, runId: string, commit: string): { sensors: Sea
 }
 
 /** El plan que la ejecución nombra: el pedido, el ya vinculado o el del journal; nunca uno inferido. */
-function planFor(root: string, base: string, requested: string | undefined, bound: string | null, journal: string | null, commit: string): { plan: SealedPlan | null; reasons: string[] } {
+function planFor(root: string, openedAt: string, requested: string | undefined, bound: string | null, journal: string | null, commit: string): { plan: SealedPlan | null; reasons: string[] } {
     const refused = (reason: string) => ({ plan: null, reasons: [reason] });
     const named = [requested, bound, journal].filter((ref): ref is string => typeof ref === 'string');
     if (new Set(named).size > 1) return refused('plan-mismatch');
@@ -221,8 +225,8 @@ function planFor(root: string, base: string, requested: string | undefined, boun
     const content = contentAt(root, commit, ref);
     if (content === null || Buffer.byteLength(content, 'utf8') > MAX_PLAN_BYTES) return refused('plan-invalid');
     const marked = markersIn(content).qa;
-    // Una marca que no venía de la base no la produjo ningún sello.
-    if (marked && !markersIn(contentAt(root, base, ref) ?? '').qa) return refused('plan-marker-unsealed');
+    // Una marca que no estaba al abrir no la produjo ningún sello.
+    if (marked && !markersIn(contentAt(root, openedAt, ref) ?? '').qa) return refused('plan-marker-unsealed');
     // Sin sitio para la marca (un bloque de código sin cerrar) la entrega no podría exigirla.
     if (!marked && !markersIn(appendMarker(content, 'qa', '2000-01-01')).qa) return refused('plan-invalid');
     try {
@@ -259,7 +263,7 @@ function sensorPath(reason: string, commit: string): string {
 
 type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;
 
-function assess(root: string, runId: string, base: string, options: SealOptions): { reasons: string[]; paths?: ReasonPaths } | { reasons: []; draft: Draft; bound: string | null } {
+function assess(root: string, runId: string, { base, openedAt }: Start, options: SealOptions): { reasons: string[]; paths?: ReasonPaths } | { reasons: []; draft: Draft; bound: string | null } {
     const own = ownAuditDelta(root);
     const state = gitState(root, true, own === null ? [] : [own]);
     if (state.kind !== 'ok') return { reasons: ['git-unavailable'] };
@@ -277,7 +281,7 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
     const flow = flowFromEvents(events);
     const bound = [...events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
     const journal = journalAuthority(root);
-    const planned = planFor(root, base, options.plan, bound ?? null, journal.planRef, commit);
+    const planned = planFor(root, openedAt, options.plan, bound ?? null, journal.planRef, commit);
     const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] }
         : nativeVerdicts(root, runId, requiresQaTracks(flow));
     const sensors = sensorsFor(root, runId, commit);
@@ -406,7 +410,8 @@ function explained<T>(root: string, runId: string, action: () => T): T {
  */
 export function sealCycle(cwd: string, runId: string, options: SealOptions = {}): SealOutcome {
     const started = Date.now();
-    const { root, base } = custodyRoot(cwd, runId);
+    const run = custodyRoot(cwd, runId);
+    const { root } = run;
     return sealLocked(root, runId, (): SealOutcome => {
         let phase: PhaseName | null;
         // Un estado que no se lee o contradice al sello no se interpreta: se sale con `reopen`.
@@ -422,13 +427,13 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
             return explained(root, runId, () => finish(root, existing, true));
         }
         if (phase === 'sealed') return rejected(runId, ['seal-lost']);
-        return explained(root, runId, () => take(root, runId, base, options, phase, started));
+        return explained(root, runId, () => take(root, runId, run, options, phase, started));
     });
 }
 
 /** Juzga las obligaciones y, si se cumplen, publica el sello. */
-function take(root: string, runId: string, base: string, options: SealOptions, phase: PhaseName | null, started: number): SealOutcome {
-    const assessed = assess(root, runId, base, options);
+function take(root: string, runId: string, start: Start, options: SealOptions, phase: PhaseName | null, started: number): SealOutcome {
+    const assessed = assess(root, runId, start, options);
     if (!('draft' in assessed)) {
         if (phase === 'sealing') writePhase(root, runId, 'active');
         return rejected(runId, assessed.reasons, assessed.paths);
@@ -458,7 +463,7 @@ function take(root: string, runId: string, base: string, options: SealOptions, p
  * marcas y una que sobreviva salta esa fase tras el retrabajo. No recertifica ni borra la historia.
  */
 export function reopenCycle(cwd: string, runId: string): { state: 'active'; markerRemoved: boolean } {
-    const { root, base } = custodyRoot(cwd, runId);
+    const { root, openedAt } = custodyRoot(cwd, runId);
     return sealLocked(root, runId, () => {
         const directory = cycleDir(root, runId, true)!;
         let phase: string | null = null;
@@ -471,7 +476,7 @@ export function reopenCycle(cwd: string, runId: string): { state: 'active'; mark
         if (fs.existsSync(approval)) fs.renameSync(approval, path.join(directory, `superseded-${Date.now()}-${process.pid}.json`));
         let markerRemoved = false;
         if (plan !== undefined && isRegularFileInside(root, plan)) {
-            const inherited = markerPhases(contentAt(root, base, plan) ?? '');
+            const inherited = markerPhases(contentAt(root, openedAt, plan) ?? '');
             const file = path.join(root, ...plan.split('/'));
             const text = readBounded(file, MAX_PLAN_BYTES)!.toString('utf8');
             const cleared = withoutMarkers(text, ['qa', 'docs', 'retro'].filter((phase) => !inherited.includes(phase)));

@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { readApproval, readPhaseName, writePhase } from '../evidence/approval-record';
 import { currentBranch, headSha, isAncestor, listWorktreeRoots } from '../changes/git';
+import { resolveRange } from '../changes/range';
 import { emptyCursor, recoverCursor } from './cursor';
 import {
     assertBatch, assertBranch, assertCustody, assertOpen, assertRootPresent, auditFileAt, checkoutAt, cyclesDir, environment,
@@ -31,8 +32,14 @@ export type { RunHandle, RunState } from './owner';
 export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
     return sanitized(() => {
         const checkout = checkoutAt(cwd);
-        const base = headSha(checkout.root.path);
-        if (base === null) throw new AuditError('not-repository', 'the repository has no commit to anchor the run');
+        const openedAt = headSha(checkout.root.path);
+        if (openedAt === null) throw new AuditError('not-repository', 'the repository has no commit to anchor the run');
+        // QA revisa desde el merge-base con la base de entrega, resuelta como lo hace `change new`; sin resolverla, desde HEAD.
+        const range = resolveRange(checkout.root.path, options.baseRef);
+        if (!range.ok && options.baseRef !== undefined) {
+            throw new AuditError('invalid-event', '--base must name a commit that shares history with HEAD');
+        }
+        const base = range.ok ? range.mergeBase : openedAt;
         const inputs = openingEvents(options, base);
         const runId = crypto.randomUUID();
         // Se valida entero antes de reservar nada en disco.
@@ -40,7 +47,7 @@ export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
         const directory = path.join(cyclesDir(checkout, true)!, runId);
         fs.mkdirSync(directory, { mode: 0o700 });
         const owner: Owner = {
-            schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: checkout.repository, emitter: checkout.root, base,
+            schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: checkout.repository, emitter: checkout.root, base, openedAt,
             branch: currentBranch(checkout.root.path), generation: 1, state: 'pending', root: checkout.root, transfer: null, sessions: [], cursor: emptyCursor(),
             ...(options.pair === undefined ? {} : { pair: options.pair }),
         };
@@ -157,7 +164,9 @@ export function bindRun(cwd: string, runId: string, worktree: string): RunHandle
             // Vincular el propio checkout admite la rama de ejecución creada tras `open` (diseño §4).
             if (!samePlace(target.root, checkout.root)) assertBranch(checkout.root.path, owner.branch);
             const head = headSha(target.root.path);
-            if (head === null || !isAncestor(target.root.path, owner.base, head)) throw new AuditError('invalid-destination', 'destination does not descend from the base of the run');
+            if (head === null || !isAncestor(target.root.path, owner.openedAt ?? owner.base, head)) {
+                throw new AuditError('invalid-destination', 'destination does not descend from the commit the run was opened at');
+            }
             assertUnowned(checkout, runId, target.root);
             const existing = auditFileAt(target.root, runId, false);
             if (existing !== null && leafStat(existing)) throw new AuditError('destination-occupied', 'destination already has an audit file for this run');

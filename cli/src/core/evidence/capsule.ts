@@ -143,7 +143,7 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                 unreadableSource: indexed.some(([file, digest]) => unhashed(digest) && !(file === '.awm/context/index.json' && digest === 'absent')),
                 review: role === 'implementer' ? null : {
                     unnameable, emptyDiff: !changed.some(access.disclosed),
-                    unknownBoundary: request.slice !== undefined && declaredBase === undefined && head !== run.base,
+                    unknownBoundary: request.slice !== undefined && declaredBase === undefined && head !== run.openedAt,
                 },
                 unresolvedClauses: clauses.unresolved, emptySection: clauses.emptySection || surfaces.emptySection,
                 missingReport: role === 'specification' && report.line === null,

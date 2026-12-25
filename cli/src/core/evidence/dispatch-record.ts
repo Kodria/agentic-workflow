@@ -100,7 +100,7 @@ export function assertRunId(runId: string): void {
     if (!isRunId(runId)) throw new AuditError('invalid-run', 'runId must be a lowercase UUID v4');
 }
 
-export interface Bound { root: string; base: string; auditExclude: string | null; }
+export interface Bound { root: string; base: string; openedAt: string; auditExclude: string | null; }
 
 /**
  * Raíz, base y si el archivo de auditoría del run es atribuible byte a byte al
@@ -115,7 +115,7 @@ export function boundRun(cwd: string, runId: string): Bound {
         const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
         const normalized = content === null ? null : toLf(content);
         const attributable = normalized === null || (normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor));
-        return { root: owner.root.path, base: owner.base, auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null };
+        return { root: owner.root.path, base: owner.base, openedAt: owner.openedAt ?? owner.base, auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null };
     });
 }
 

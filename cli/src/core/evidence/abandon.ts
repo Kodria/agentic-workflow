@@ -27,6 +27,14 @@ export interface AbandonOutcome {
 
 const custodianOf = (owner: Owner): Place => owner.transfer?.target ?? owner.root;
 
+/** La salida cuando otro directorio ocupa la ruta del checkout: ninguna de las dos órdenes sirve mientras siga ahí. */
+const MOVE_FIRST = 'move that directory elsewhere (or remove it) first, then run `awm cycle abandon` with --checkout-lost';
+
+/** Si lo que hay en esa ruta es el checkout registrado. */
+function isAt(directory: string, place: Place): boolean {
+    try { return samePlace(placeOf(directory), place); } catch { return false; }
+}
+
 const absentCode = (error: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
 
 /** Si hay algo en esa ruta, sin seguir enlaces. Lo que no se puede mirar lanza: no es que no esté. */
@@ -49,8 +57,11 @@ function assertLost(checkout: Checkout, owner: Owner): void {
     const refused = (why: string): AuditError => new AuditError('checkout-present', `--checkout-lost is refused: ${why}`);
     const stale = 'run `git worktree repair` or `git worktree prune`, then try again';
     const custodian = custodianOf(owner);
-    if (samePlace(custodian, checkout.root) || present(custodian.path, refused)) {
-        throw refused('the path of the checkout still exists, or this is that checkout: abandon the run from there without --checkout-lost');
+    if (samePlace(custodian, checkout.root)) throw refused('this is the checkout of the run: abandon it without --checkout-lost');
+    if (present(custodian.path, refused)) {
+        throw refused(isAt(custodian.path, custodian)
+            ? 'the path of the checkout still exists: abandon the run from there without --checkout-lost'
+            : `what stands at the path of that checkout is not it: ${MOVE_FIRST}`);
     }
     const worktrees = listWorktreeRoots(checkout.root.path);
     if (worktrees === null) throw refused(`the registered worktrees cannot be listed: ${stale}`);
@@ -109,9 +120,12 @@ export function abandonRun(cwd: string, runId: string, reason: string, options: 
             if (owner.state === 'closed') throw new AuditError('closed', 'run is already closed: a closed run is not abandoned');
             if (lost) return assertLost(checkout, owner);
             // La identidad, no la ruta: un checkout movido o renombrado sigue siendo el suyo.
-            if (!samePlace(custodianOf(owner), checkout.root)) {
-                throw new AuditError('wrong-root', 'the run belongs to another checkout of this repository: abandon it from there, '
-                    + 'or, only if that checkout is gone for good, use --checkout-lost');
+            const custodian = custodianOf(owner);
+            if (!samePlace(custodian, checkout.root)) {
+                throw new AuditError('wrong-root', custodian.path === checkout.root.path
+                    ? `this directory replaced the checkout of the run at its path: ${MOVE_FIRST} from another checkout`
+                    : 'the run belongs to another checkout of this repository: abandon it from there, '
+                        + 'or, only if that checkout is gone for good, use --checkout-lost');
             }
             assertUnsealed(root, runId);
             // Lo que aún no está en un commit no es de ninguna rama: podría confirmarse luego en cualquiera.

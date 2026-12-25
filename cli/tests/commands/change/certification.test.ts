@@ -4,10 +4,16 @@ import fs from 'fs';
 import path from 'path';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import { buildReceipt, writeReceipt } from '../../../src/core/changes/receipt';
+import { bindRun } from '../../../src/core/audit/binding';
+import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
+import { readApproval } from '../../../src/core/evidence/approval-record';
+import { candidateChanges } from '../../../src/core/evidence/candidate';
+import { readPhaseState } from '../../../src/core/evidence/phase-state';
 import type { CommandResult } from '../../../src/core/command-result';
 import { makeAuditRepo, commonCycleDir, type AuditRepo } from '../../helpers/audit-fixture';
 import {
-    closeCycle, installRegistry, makeNativeRepo, makeSealedRepo, PROTOCOL, runCli, type InstalledRegistry, type NativeRepo, type SealedRepo,
+    accreditReviews, closeCycle, installRegistry, makeNativeRepo, makeSealedRepo, openCycle, PROTOCOL, runCli, SEALED_PLAN, sealRework,
+    type InstalledRegistry, type NativeRepo, type SealedRepo,
 } from '../../helpers/native-fixture';
 
 let repo: AuditRepo;
@@ -211,6 +217,161 @@ describe('a certified record needs a sealed run that covers the branch', () => {
         uncertified(create());
 
         expect(made.spawned()).toBe(launched);
+    });
+});
+
+describe('a seal certifies only what its QA reviewed', () => {
+    /** A declared sensor opt-out, committed where the run can see it: its seal is limited. */
+    const optOut = (): void => {
+        put('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
+        git('add', '-f', '.awm/sensors.json');
+        git('commit', '-q', '-m', 'chore: sensors');
+    };
+    /** Opens (with `args`), binds, reviews and seals a run over whatever the branch holds now. */
+    const sealOver = (...args: string[]): string => {
+        const opened = runCli(['cycle', 'open', '--flow', 'development-process', ...args], repo.root);
+        expect({ status: opened.status, stderr: opened.stderr }).toEqual({ status: 0, stderr: '' });
+        const { runId } = JSON.parse(opened.stdout) as { runId: string };
+        bindRun(repo.root, runId, repo.root);
+        accreditReviews(repo.root, runId);
+        expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
+        return runId;
+    };
+    const close = (runId: string): void => {
+        expect(runCli(['cycle', 'finish', '--phase', 'close', '--run', runId], repo.root).status).toBe(0);
+        git('add', '-A', '--', 'docs/awm');
+        if (git('status', '--porcelain', '--', 'docs/awm') !== '') git('commit', '-q', '-m', 'chore: record');
+    };
+    /** `feat/x` with a design commit and the work, both made before any run exists. */
+    function workBeforeOpen(base = 'main'): void {
+        repo = makeAuditRepo();
+        if (base !== 'main') git('branch', '-m', 'main', base);
+        installRegistry(repo);
+        git('checkout', '-q', '-b', 'feat/x');
+        optOut();
+        commit('docs/plans/design.md', 'docs: design');
+        commit('work.txt');
+    }
+
+    it('takes the merge base with the delivery base as the run base, so QA reviews the work done before open', () => {
+        workBeforeOpen();
+        const mergeBase = git('merge-base', 'main', 'HEAD');
+
+        const runId = sealOver();
+
+        const approval = readApproval(repo.root, runId)!;
+        expect(approval.base).toBe(mergeBase);
+        expect(Object.keys(candidateChanges(repo.root, approval.base))).toEqual(expect.arrayContaining(['work.txt', 'docs/plans/design.md']));
+        close(runId);
+        // Limited by the opt-out: the only thing left against it is its level, not what it covers.
+        uncertified(create(), 'not-certified');
+    });
+
+    it('takes --base for another delivery base, and refuses one it cannot resolve', () => {
+        workBeforeOpen('trunk');
+        const unknown = runCli(['cycle', 'open', '--flow', 'development-process', '--base', 'nowhere'], repo.root);
+        expect(unknown.status).toBe(1);
+        expect(unknown.stderr).toContain('--base');
+
+        const runId = sealOver('--base', 'trunk');
+
+        expect(readApproval(repo.root, runId)!.base).toBe(git('rev-parse', 'trunk'));
+    });
+
+    it('refuses a run that started after the merge base, naming what was never reviewed, until one covers it', () => {
+        // No default base resolves, so the run starts at HEAD: after the work, with nothing for QA to read.
+        workBeforeOpen('trunk');
+        const mergeBase = git('rev-parse', 'trunk');
+        const missed = git('log', '--format=%h', `${mergeBase}..HEAD`).split('\n');
+        const runId = sealOver();
+        close(runId);
+        const deliver = (refresh = false): CommandResult => {
+            receiptForHead();
+            return runChangeNew(repo.root, 'feature', { base: 'trunk', ...(refresh ? { refresh: true } : {}) }, { now });
+        };
+
+        for (const refresh of [false, true]) {
+            const refused = deliver(refresh);
+            uncertified(refused);
+            expect(refused.stderr).toContain(`awm cycle open --flow <id> --base ${mergeBase}`);
+            for (const commitId of missed) expect(refused.stderr).toContain(commitId);
+        }
+        const verdict = runChangeValidate(repo.root, undefined, { base: 'trunk', json: true });
+        expect(verdict.code).toBe(2);
+        expect(verdict.stdout).toContain('never reviewed');
+
+        close(sealOver('--base', mergeBase));
+        // Covered now; what remains is the level of the opt-out.
+        uncertified(deliver(), 'not-certified');
+    });
+
+    it('binds only where the work at open is, however early the run base is', () => {
+        workBeforeOpen();
+        const { runId } = openCycle(repo.root);
+        const audit = makeNativeWorktree('main');
+
+        expect(() => bindRun(repo.root, runId, audit)).toThrow('destination does not descend');
+    });
+    const makeNativeWorktree = (at: string): string => {
+        const other = (repo as AuditRepo).worktree('feat/behind');
+        git('-C', other, 'reset', '-q', '--hard', at);
+        return other;
+    };
+
+    it('keeps the marks an earlier closed run left on the branch: no recovery, no plan refusal, kept on reopen', () => {
+        const made = sealed();
+        closeCycle(made);
+        const marked = fs.readFileSync(path.join(made.root, SEALED_PLAN), 'utf8');
+        expect(marked).toContain('awm-qa-complete');
+
+        const { runId } = openCycle(made.root);
+        expect(readPhaseState(made.root)).toEqual({ frozen: false });
+
+        bindRun(made.root, runId, made.root);
+        made.put(SEALED_PLAN, `${marked}- [x] more\n`);
+        made.snapshot('fix: more');
+        expect(runCli(['sensors', 'run'], made.root).status).toBe(0);
+        accreditReviews(made.root, runId);
+        expect(sealCycle(made.root, runId, { plan: SEALED_PLAN })).toMatchObject({ status: 'sealed' });
+
+        reopenCycle(made.root, runId);
+        expect(fs.readFileSync(path.join(made.root, SEALED_PLAN), 'utf8')).toContain('awm-qa-complete');
+    });
+
+    it('certifies the rework after a closed run', () => {
+        const made = sealed();
+        closeCycle(made);
+        const rework = sealRework(made);
+        closeCycle(rework);
+
+        expect(runChangeNew(rework.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0, stderr: '' });
+    });
+});
+
+describe('a seal held by this checkout under another path', () => {
+    it('neither certifies nor lets a trailer exempt the branch after the checkout is renamed', () => {
+        const made = sealed({
+            certified: false,
+            beforeSeal: (built) => {
+                const hook = path.join(built.root, '.git', 'hooks', 'commit-msg');
+                fs.mkdirSync(path.dirname(hook), { recursive: true });
+                fs.writeFileSync(hook, '#!/bin/sh\ngit interpret-trailers --in-place --trailer "Change-Record: none" "$1"\n', { mode: 0o755 });
+                built.git('reset', '-q', '--soft', 'main');
+                built.git('commit', '-q', '-m', 'feat: candidate');
+            },
+        });
+        closeCycle(made);
+        made.registry!.remove();
+        const original = made.root;
+        const renamed = `${original}-renamed`;
+        fs.renameSync(original, renamed);
+        try {
+            const verdict = runChangeValidate(renamed, undefined, { base: 'main', json: true });
+            expect(verdict.code).toBe(2);
+            expect(verdict.stdout).toContain('cycle-not-deliverable');
+            const refused = runChangeNew(renamed, 'feature', { base: 'main' }, { now });
+            expect(refused.stderr).toMatch(/^cycle-not-deliverable: .*seal-foreign-checkout/);
+        } finally { fs.renameSync(renamed, original); }
     });
 });
 

@@ -7,6 +7,7 @@ import { sealCycle } from '../../../src/core/evidence/approval';
 import { flowFromEvents } from '../../../src/core/audit/flow-events';
 import { readRun } from '../../../src/core/audit/read';
 import { buildEvent, serializeEvent } from '../../../src/core/audit/schema';
+import { acceptPolicy, proposePolicy } from '../../../src/core/evidence/write-policy';
 import { flowStepStatus, projectFlow } from '../../../src/core/process/flow-selection';
 import {
     accreditReview, accreditReviews, closeCycle, makeNativeRepo, makeSealedRepo, runCli, type NativeRepo, type TestFlow,
@@ -29,8 +30,8 @@ const withQa = (when: string): TestFlow => ({
 const oneReview = (root: string, runId: string): void => accreditReview(root, runId, { role: 'code-quality', phase: 'debugging', scope: 'fix' });
 
 /** A run of `flow` with its candidate committed, under a declared sensor opt-out; not reviewed. */
-function candidate(flow: TestFlow): NativeRepo {
-    repo = makeNativeRepo({ negotiated: true, branch: 'fix/x', flow });
+function candidate(flow: TestFlow, beforeOpen?: NonNullable<Parameters<typeof makeNativeRepo>[0]>['beforeOpen']): NativeRepo {
+    repo = makeNativeRepo({ negotiated: true, branch: 'fix/x', flow, ...(beforeOpen ? { beforeOpen } : {}) });
     fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
     fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
     fs.writeFileSync(path.join(repo.root, 'fix.txt'), 'fixed\n');
@@ -89,6 +90,25 @@ describe('a flow without an applicable QA step', () => {
 });
 
 describe('both QA tracks stay required', () => {
+    it('when an approved project exception takes the QA step off the route', () => {
+        // A flow exception is an observation: it never alters an operative obligation (design §7).
+        candidate(withQa('always'), (before) => {
+            before.git('config', 'user.name', 'test');
+            before.git('config', 'user.email', 'test@example.invalid');
+            const raw = {
+                schema: 'awm-workflow/v1', docs: [], retro: [], technical: [],
+                flows: [{ id: 'reviewed-fix', revision: 1, stepException: 'check', reason: 'not-needed' }],
+            };
+            acceptPolicy(before.root, raw, proposePolicy(before.root, raw).digest);
+        });
+        const flow = flowFromEvents(readRun(repo.root, repo.runId).events)!;
+        expect(flowStepStatus(projectFlow(flow), 'check').status).toBe('excepted');
+        oneReview(repo.root, repo.runId);
+
+        expect(seal()).toEqual(['verdicts-missing']);
+    });
+
+
     it.each<[string, TestFlow]>([
         ['development-process, whatever its steps', { id: 'development-process' }],
         ['a flow with a QA step that applies', withQa('always')],
