@@ -10,7 +10,9 @@ import * as ledgerStore from '../../../src/core/ledger/store';
 import { buildReceipt, writeReceipt, type SensorReceipt } from '../../../src/core/changes/receipt';
 import { loadFrontmatter, splitRecord } from '../../../src/core/changes/parse';
 import * as renderModule from '../../../src/core/changes/render';
+import * as validateShape from '../../../src/core/changes/validate-shape';
 import { validateRecordShape } from '../../../src/core/changes/validate-shape';
+import { applyRecord } from '../../../src/core/evidence/finish';
 import { MAX_RECORD_BYTES, PENDING_MARKER, type DerivedFields, type Verification } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import { programName } from '../../helpers/program-name';
@@ -1506,6 +1508,44 @@ describe('awm change new after the QA seal', () => {
             const dropped = applyCli(cycle, 'record', patch((text) => narrate(text.replace(/risks:\n(?:\s*-.*\n|\s{4,}.*\n)+/, 'risks:\n  - filled\n'))));
 
             expect(dropped.body).toMatchObject({ status: 'rejected', reasons: ['audit-notice'] });
+        });
+
+        test('is refused while the closure is not what a delivery would carry', () => {
+            ready();
+            // The run record commit is undone: the record is complete on disk and missing from HEAD.
+            cycle.git('reset', '-q', 'HEAD~1');
+            const before = record();
+
+            const refused = applyCli(cycle, 'record', patch(narrate));
+
+            expect(refused.body).toMatchObject({ status: 'rejected', reasons: ['audit-uncommitted'] });
+            expect(record()).toBe(before);
+        });
+
+        test('does not rewrite a record that the base already carries', () => {
+            const old = 'docs/changes/2026-01-01-old.md';
+            make({ files: { [old]: '# Old\n' } });
+            const { qa } = closeCycle(cycle);
+            cycle.git('branch', '-f', 'main', qa);
+
+            const refused = applyCli(cycle, 'record', { path: old, priorDigest: bytesDigest(Buffer.from('# Old\n')), content: 'x' });
+
+            expect(refused.body).toMatchObject({ status: 'rejected', reasons: ['record-not-authorized'], details: [{ paths: [old] }] });
+            expect(fs.readFileSync(path.join(cycle.root, ...old.split('/')), 'utf8')).toBe('# Old\n');
+        });
+
+        test('does not overwrite a record that changed while the patch was being checked', () => {
+            ready();
+            const request = patch(narrate);
+            const theirs = `${record()}\nan edit made meanwhile\n`;
+            const spy = jest.spyOn(validateShape, 'validateRecordShape').mockImplementation((...args) => {
+                spy.mockRestore();
+                fs.writeFileSync(path.join(cycle.root, ...recordRel.split('/')), theirs);
+                return validateShape.validateRecordShape(...args);
+            });
+
+            expect(applyRecord(cycle.root, cycle.runId, request)).toMatchObject({ status: 'rejected', reasons: ['record-changed'] });
+            expect(record()).toBe(theirs);
         });
 
         test('is refused before the closure and for a limited cycle', () => {
