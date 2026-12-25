@@ -79,10 +79,13 @@ function reviewsOf(root: string, runId: string): DispatchRecord[] {
     });
 }
 
-/** La última reserva de cada obligación (rol, perspectiva y alcance): una ronda posterior sustituye a la anterior. */
+/**
+ * La última reserva de cada obligación (rol, perspectiva y alcance). Manda el orden en que se
+ * reservó: tras reabrir, las rondas vuelven a empezar y el número solo desempata.
+ */
 function latestByObligation(records: readonly DispatchRecord[]): DispatchRecord[] {
     const latest = new Map<string, DispatchRecord>();
-    for (const record of [...records].sort((a, b) => a.round - b.round || a.createdAt.localeCompare(b.createdAt))) {
+    for (const record of [...records].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.round - b.round)) {
         latest.set(`${record.role}\0${record.lens ?? ''}\0${record.scope}`, record);
     }
     return [...latest.values()];

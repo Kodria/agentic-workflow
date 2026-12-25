@@ -664,6 +664,16 @@ describe('native seal', () => {
     expect(seal().status).toBe('sealed');
   });
 
+  test.each([
+    ['a clean round 1 supersedes an older blocked round 2', 'changes-requested', 'clean', 'sealed'],
+    ['a blocked round 1 supersedes an older clean round 2', 'clean', 'changes-requested', 'rejected'],
+  ] as const)('after a reopen restarts the rounds, %s', (_name, older, newer, status) => {
+    review('fidelity');
+    review('quality-lens', { result: older }, 2);
+    review('quality-lens', { result: newer }, 1);
+    expect(seal().status).toBe(status);
+  });
+
   test('slice reviews of the build phase are not the QA verdicts a seal needs', () => {
     for (const [role, scope] of [['specification', 'S1'], ['code-quality', 'S7']]) {
       deliver(reserveDispatch(repo.root, repo.runId, {
