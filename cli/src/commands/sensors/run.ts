@@ -40,7 +40,7 @@ import {
 } from './read-only-observation';
 import { repoRoot as resolveGitRoot } from '../../core/changes/git';
 import { decideReuse } from '../../core/evidence/eligibility';
-import { launchBlock, readPhaseState, type FrozenState } from '../../core/evidence/phase-state';
+import { launchHold, readPhaseState, type FrozenState } from '../../core/evidence/phase-state';
 import { isFullSelection } from '../../core/changes/receipt';
 import { checksRequested, type CheckRequester, type RequestedCheck } from '../../core/audit/events';
 
@@ -257,7 +257,7 @@ function hasSelectedPack(manifest: SensorManifestV3ProjectSensors): boolean {
 const CHECK_RESULT = { pass: 'pass', fail: 'fail', inconclusive: 'error', skipped: 'skipped' } as const;
 
 /** What the run's record keeps about one request (CAC-02, CAC-05, OBS-03). */
-function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<string>, frozen: FrozenState | null): RequestedCheck[] {
+function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<string>, frozen: Held | null): RequestedCheck[] {
     const scope = opts.slice ? 'slice' : opts.changed ? 'changed' : isFullSelection(opts) ? 'full' : 'unknown';
     if (frozen !== null) return [{ name: 'sensor-gate', result: 'skipped', reason: 'deferred', detail: 'frozen', process: false, scope }];
     if (output.sensors.length === 0) {
@@ -277,24 +277,26 @@ function requestedChecks(output: RunOutput, opts: RunOptions, started: Set<strin
     }));
 }
 
+type Held = { state: FrozenState; remedy?: string };
+
 /**
  * While the cycle is sealing, sealed or in recovery, no request launches anything. After an edit (the
  * fast path) a closed or historical cycle stays quiet too; there an explicit run is the caller's own.
  */
-function frozenFor(opts: RunOptions, cwd: string): FrozenState | null {
+function frozenFor(opts: RunOptions, cwd: string): Held | null {
     const afterEdit = opts.requestedBy === 'hook' || (opts.fast === true && !opts.slow && !opts.all);
-    if (!afterEdit) return launchBlock(cwd);
+    if (!afterEdit) return launchHold(cwd);
     // A directory that does not exist is diagnosed by the run itself.
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
     const phase = readPhaseState(cwd);
-    return phase.frozen ? phase.state : null;
+    return phase.frozen ? phase : null;
 }
 
 const FROZEN_REASON = 'quality-cycle-';
 
 /** An explicit omission: never a pass. */
-function frozenOutput(state: FrozenState): RunOutput {
-    return { sensors: [], overall: 'skipped', reason: `${FROZEN_REASON}${state}` };
+function frozenOutput({ state, remedy }: Held): RunOutput {
+    return { sensors: [], overall: 'skipped', reason: `${FROZEN_REASON}${state}`, ...(remedy === undefined ? {} : { remedy }) };
 }
 
 export function isFrozenOmission(output: RunOutput): boolean {

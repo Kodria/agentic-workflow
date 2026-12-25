@@ -1216,6 +1216,8 @@ What the `PostToolUse` hook runs: the fast sensors, unless the quality cycle of 
 | `quality-cycle-legacy-complete` | No open run, and this branch committed an `awm-qa-complete` marker on a plan without the new protocol. |
 | `quality-cycle-recovery` | The phase record cannot be trusted, or a marker has no proven seal or provenance: uncommitted, under an open run, or on a `quality-evidence/v1` plan. |
 
+A linked `.awm` or `.awm/evidence` does not freeze by itself: only cycle state behind the link does. When `recovery` comes from something that could not be read, `remedy` names the path, the cause and the next step.
+
 While frozen nothing is launched and the output is `overall: "skipped"` with that reason, never a pass, and the command exits `0` so the host does not report an error on every edit (`awm sensors run --fast` keeps its usual exit code). Known limit: a marker committed directly to the base branch, with no open run or phase record, cannot be told apart from a historical one.
 
 ---

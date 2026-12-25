@@ -8,7 +8,7 @@ import path from 'path';
 import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
 import { readOwner, samePlace, type Checkout } from '../audit/owner';
 import { readRun } from '../audit/read';
-import { isRunId } from '../audit/schema';
+import { AuditError, isRunId } from '../audit/schema';
 import { safeDirectory } from '../audit/store';
 import { isRegularFileInside, type Listings } from '../changes/fs-safe';
 import { currentBranch, headSha, isAncestor, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
@@ -16,8 +16,11 @@ import { phaseIn, readApproval, type PhaseName } from './approval-record';
 import { markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
-/** `unproven`: una marca que nada de este checkout puede probar. Calla el hook, no una petición explícita. */
-export type PhaseReading = { frozen: false } | { frozen: true; state: FrozenState; unproven?: true };
+/**
+ * `unproven`: una marca que nada de este checkout puede probar. Calla el hook, no una petición explícita.
+ * `remedy`: cuando la recuperación viene de algo que no se pudo leer, qué ruta, por qué y qué hacer.
+ */
+export type PhaseReading = { frozen: false } | { frozen: true; state: FrozenState; unproven?: true; remedy?: string };
 
 type StoredState = PhaseName;
 
@@ -25,6 +28,55 @@ const CYCLES = ['.awm', 'evidence', 'cycles'];
 const PLANS = 'docs/plans';
 const MAX_PLAN_BYTES = 1024 * 1024;
 const frozen = (state: FrozenState): PhaseReading => ({ frozen: true, state });
+
+class ReadFailure extends Error {
+    constructor(readonly where: string, readonly why: unknown) { super(where); }
+}
+
+/** Anota en qué ruta, relativa al checkout, falló una lectura. */
+function reading<T>(where: string, read: () => T): T {
+    try {
+        return read();
+    } catch (error) {
+        throw error instanceof ReadFailure ? error : new ReadFailure(where, error);
+    }
+}
+
+/** La causa sin rutas absolutas ni contenido del archivo. */
+function causeOf(error: unknown): string {
+    if (error instanceof AuditError) return error.message;
+    if (error instanceof SyntaxError) return 'not valid JSON';
+    const code = (error as { code?: unknown } | null)?.code;
+    return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `reading it failed with ${code}` : 'it could not be read';
+}
+
+function unreadable(error: unknown): PhaseReading {
+    const where = error instanceof ReadFailure ? error.where : '.awm/evidence';
+    const runId = where.split('/').find(isRunId) ?? '<id>';
+    return {
+        frozen: true, state: 'recovery',
+        remedy: `${where}: ${causeOf(error instanceof ReadFailure ? error.why : error)}; repair or remove that path, then try again; `
+            + `a lost seal goes back to QA with \`awm cycle reopen --run ${runId}\``,
+    };
+}
+
+/**
+ * El directorio de estados, o `null` si no hay ningún ciclo detrás de esa ruta. Un enlace en el camino
+ * (un proyecto puede guardar `.awm` en otro sitio) solo detiene si lo enlazado tiene estados.
+ */
+function cycleStates(root: string): string | null {
+    try {
+        return safeDirectory(root, CYCLES, false);
+    } catch (error) {
+        try {
+            if (!fs.readdirSync(path.join(root, ...CYCLES)).some(isRunId)) return null;
+        } catch (absent) {
+            const code = (absent as { code?: unknown }).code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+        }
+        throw error;
+    }
+}
 
 /** La raíz real por Git, sin depender de que el hook herede la ejecución; sin repositorio, la carpeta con `.awm`. */
 function rootOf(cwd: string): string {
@@ -100,12 +152,15 @@ function otherBranchRuns(root: string, git: Git): Set<string> {
 
 function storedStates(root: string, others: ReadonlySet<string>): Map<string, StoredState> {
     const states = new Map<string, StoredState>();
-    const cycles = safeDirectory(root, CYCLES, false);
+    const where = CYCLES.join('/');
+    const cycles = reading(where, () => cycleStates(root));
     if (cycles === null) return states;
-    for (const name of fs.readdirSync(cycles)) {
+    for (const name of reading(where, () => fs.readdirSync(cycles))) {
         if (!isRunId(name) || others.has(name)) continue;
-        const directory = safeDirectory(cycles, [name], false);
-        const state = directory === null ? null : phaseIn(directory, name);
+        const state = reading(`${where}/${name}`, () => {
+            const directory = safeDirectory(cycles, [name], false);
+            return directory === null ? null : phaseIn(directory, name);
+        });
         if (state !== null) states.set(name, state);
     }
     return states;
@@ -180,7 +235,7 @@ function markedSince(root: string, from: string | null, listings: Listings = new
     const list = (args: string[]): string => {
         const out = runGit(root, args);
         // No saber qué cambió no es que no haya cambiado nada.
-        if (out === null) throw new Error('git could not list the plans');
+        if (out === null) throw new ReadFailure(PLANS, new AuditError('io', 'git could not list the plans'));
         return out;
     };
     const listed = [
@@ -244,7 +299,7 @@ function underRun(root: string, states: Map<string, StoredState>, run: OpenRun &
  */
 function holdsCycle(root: string, others: ReadonlySet<string>, plan: string, git: Git): boolean {
     const names = (runId: string): boolean => sealedPlan(root, runId) === plan || namedPlan(root, runId, git) === plan;
-    const cycles = safeDirectory(root, CYCLES, false);
+    const cycles = cycleStates(root);
     if (cycles !== null) {
         const found = fs.readdirSync(cycles);
         if (found.length === 0 || found.some((name) => !others.has(name) || names(name))) return true;
@@ -301,8 +356,8 @@ export function readPhaseState(cwd: string): PhaseReading {
         if (stored.has('sealed')) return frozen('sealed');
         const run = currentRun(root, states, others, git);
         return run === null ? withoutRun(root, states, others, git) : underRun(root, states, run, git);
-    } catch {
-        return frozen('recovery');
+    } catch (error) {
+        return unreadable(error);
     }
 }
 
@@ -311,8 +366,13 @@ export function readPhaseState(cwd: string): PhaseReading {
  * diagnosticar (diseño §6.2). Un ciclo cerrado o histórico no: lo que se pida ahí es trabajo nuevo.
  */
 export function launchBlock(cwd: string): FrozenState | null {
+    return launchHold(cwd)?.state ?? null;
+}
+
+/** Como `launchBlock`, con el remedio cuando lo hay. */
+export function launchHold(cwd: string): Extract<PhaseReading, { frozen: true }> | null {
     // Un directorio que no existe lo diagnostica quien iba a usarlo.
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
     const phase = readPhaseState(cwd);
-    return phase.frozen && !phase.unproven && phase.state !== 'closed' && phase.state !== 'legacy-complete' ? phase.state : null;
+    return phase.frozen && !phase.unproven && phase.state !== 'closed' && phase.state !== 'legacy-complete' ? phase : null;
 }

@@ -5,6 +5,7 @@ import { writeApproval } from '../../helpers/approval-fixture';
 import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
 import { makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
 import { bad, posixOnly, spyOnGit } from '../changes/helpers';
+import { runCli } from '../../helpers/native-fixture';
 
 const OLD = '11111111-1111-4111-8111-111111111111';
 const QA = '<!-- awm-qa-complete: 2026-12-24 -->';
@@ -51,15 +52,57 @@ describe('cycle freeze reader (design 6.2)', () => {
         ['an approval with no state', () => write('approval.json', '{}')],
         ['an approval while still active', () => { state('active'); write('approval.json', '{}'); }],
         ['a state that is a directory', () => fs.mkdirSync(path.join(directory(), 'state.json'), { recursive: true })],
-    ])('%s is recovery', (_name, damage) => {
+    ])('%s is recovery, naming what could not be read and what to do', (_name, damage) => {
         damage();
-        expect(phase()).toEqual({ frozen: true, state: 'recovery' });
+        const reading = phase() as { remedy?: string };
+        expect(reading).toMatchObject({ frozen: true, state: 'recovery' });
+        expect(reading.remedy).toMatch(new RegExp(`^\\.awm/evidence/cycles/${OLD}: [^/]+; .*awm cycle reopen`));
+        expect(reading.remedy).not.toContain(repo.root);
+    });
+
+    // A project may keep `.awm` elsewhere: a link with no cycle behind it holds nothing.
+    const linked = (at: string): void => {
+        const target = fs.mkdtempSync(path.join(repo.home, 'elsewhere-'));
+        fs.mkdirSync(path.dirname(path.join(repo.root, at)), { recursive: true });
+        fs.symlinkSync(target, path.join(repo.root, at), 'junction');
+    };
+
+    it.each(['.awm', '.awm/evidence', '.awm/evidence/cycles'])('a linked %s with no cycle behind it does not freeze', (at) => {
+        linked(at);
+        expect(phase()).toEqual({ frozen: false });
+    });
+
+    it.each(['.awm', '.awm/evidence'])('a linked %s with a cycle behind it is recovery, naming the link', (at) => {
+        linked(at);
+        state('sealed');
+        const reading = phase() as { remedy?: string };
+        expect(reading).toMatchObject({ frozen: true, state: 'recovery' });
+        expect(reading.remedy).toMatch(/^\.awm\/evidence\/cycles: .*link.*; .*awm cycle reopen/);
+    });
+
+    it('sensors run through a linked `.awm/evidence` leave their receipt, and a damaged cycle state says what to repair', () => {
+        linked('.awm/evidence');
+        fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'project-sensors', sensors: {
+            unit: { source: 'project', enabled: true, fast: true, formatter: 'exit-code', command: { executable: 'node', resolution: 'path', args: ['-e', 'process.exit(0)'] } },
+        } }));
+        fs.writeFileSync(path.join(repo.root, '.gitignore'), '.awm/*\n');
+        repo.git('add', '.gitignore'); repo.git('commit', '-q', '-m', 'ignore');
+
+        const run = runCli(['sensors', 'run'], repo.root);
+
+        expect(JSON.parse(run.stdout)).toMatchObject({ overall: 'pass' });
+        expect(fs.existsSync(path.join(repo.root, '.awm', 'sensors', 'runs', `${repo.git('rev-parse', 'HEAD')}.json`))).toBe(true);
+
+        write('state.json', '{');
+        const skipped = JSON.parse(runCli(['sensors', 'run'], repo.root).stdout);
+        expect(skipped).toMatchObject({ overall: 'skipped', reason: 'quality-cycle-recovery' });
+        expect(skipped.remedy).toContain('.awm/evidence/cycles');
     });
 
     posixOnly('a linked cycle directory is recovery, not followed', () => {
         fs.mkdirSync(path.dirname(directory()), { recursive: true });
         fs.symlinkSync(repo.home, directory());
-        expect(phase()).toEqual({ frozen: true, state: 'recovery' });
+        expect(phase()).toMatchObject({ frozen: true, state: 'recovery' });
     });
 
     const mark = (file: string, ...lines: string[]) => {
@@ -207,7 +250,7 @@ describe('cycle freeze reader (design 6.2)', () => {
         mark(NEW, QA);
         commitAll('docs: qa');
         fs.writeFileSync(path.join(repo.root, '.git', 'index'), 'not an index');
-        expect(phase()).toEqual(RECOVERY);
+        expect(phase()).toMatchObject(RECOVERY);
     });
 
     it('finds a marked plan however many unmarked plans sort before it', () => {
