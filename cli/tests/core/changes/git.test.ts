@@ -943,3 +943,39 @@ describe('bypass delta: what the sealed delivery admits', () => {
         expect(delivery().reasons).toContain('merge-after-seal');
     });
 });
+
+// S11 (design 6.4): a whole-line prefix of the run record is an intermediate state, never what gets delivered.
+describe('delivery and the complete run record', () => {
+    let repo: SealedRepo;
+    beforeEach(() => { repo = makeSealedRepo(); });
+    afterEach(() => { repo.cleanup(); });
+    const record = () => `docs/awm/audit/${repo.runId}.jsonl`;
+    const file = () => path.join(repo.root, ...record().split('/'));
+    const delivery = (committed = false) => verifyDelivery(repo.root, repo.runId, { committed });
+
+    it('refuses a record restored to what was committed before the seal, although the tree looks sealed', () => {
+        repo.git('checkout', '-q', '--', record());
+        expect(repo.git('status', '--porcelain', '--', record())).toBe('');
+
+        expect(delivery()).toMatchObject({ canDeliver: false, reasons: ['audit-incomplete'], details: [{ paths: [record()], next: expect.stringContaining('git') }] });
+    });
+
+    it('accepts the intermediate copy, and for delivery asks for the complete one to be committed by its path', () => {
+        expect(delivery()).toMatchObject({ canDeliver: true });
+        expect(delivery(true)).toMatchObject({ canDeliver: false, reasons: ['audit-uncommitted'], details: [{ paths: [record()] }] });
+        expect(delivery(true).details[0].next).toContain(`git add -f -- ${record()}`);
+
+        repo.git('add', '-f', '--', record());
+        expect(delivery(true)).toMatchObject({ canDeliver: false, reasons: ['audit-uncommitted'] });
+        repo.git('commit', '-q', '-m', 'chore: run record');
+
+        expect(delivery(true)).toMatchObject({ canDeliver: true, reasons: [] });
+    });
+
+    it('delivers without a record that was lost: its absence is a warning, not a block', () => {
+        repo.git('rm', '-q', '--cached', '--', record());
+        fs.rmSync(file());
+
+        expect(delivery(true).reasons).not.toContain('audit-uncommitted');
+    });
+});

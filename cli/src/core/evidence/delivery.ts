@@ -5,7 +5,7 @@
 // versionado. Nunca se lanza un sensor ni una prueba: si algo no cuadra, la entrega se detiene.
 import path from 'path';
 import { checkoutAt } from '../audit/custody';
-import { writtenContent } from '../audit/read';
+import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
 import { AUDIT_DIR, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
 import { plainGit } from '../changes/disk';
@@ -156,7 +156,19 @@ function sensorEvidence(root: string, approval: Approval): string | null {
     return manifest !== null && `sha256:${sha256(toLf(manifest).toString('utf8'))}` === approval.sensors.manifestDigest ? null : 'sensors-policy-changed';
 }
 
-export function verifyDelivery(cwd: string, runId: string): Delivery {
+/**
+ * Que el registro no haya perdido líneas y, para entregar (`committed`), que HEAD lo lleve entero
+ * (diseño §6.4). Un registro ausente o vacío solo se avisa; sin custodia no se da por completo.
+ */
+function recordProblem(root: string, runId: string, committed: boolean): string | null {
+    let copy: AuditCopy | null;
+    try { copy = auditCopy(checkoutAt(root), runId); } catch { copy = committed ? 'incomplete' : null; }
+    if (copy === 'incomplete') return 'audit-incomplete';
+    return committed && copy === 'uncommitted' ? 'audit-uncommitted' : null;
+}
+
+/** `committed` es la comprobación de entrega: además, el registro completo tiene que estar confirmado. */
+export function verifyDelivery(cwd: string, runId: string, options: { committed?: boolean } = {}): Delivery {
     const root = checkoutAt(cwd).root.path;
     const refused = (...reasons: string[]): Delivery => ({
         approved: false, canDeliver: false, level: null, commit: null, reasons, details: detailsFor(reasons, new Map(), runId), launchSensors: false,
@@ -200,6 +212,12 @@ export function verifyDelivery(cwd: string, runId: string): Delivery {
                 if (reason !== null) add(reason, approval.plan.ref);
             }
         }
+    }
+    // Aparte de lo que ya se le haya reprochado: restaurar el registro a un commit anterior no deja cambio que juzgar.
+    const audit = `${AUDIT_DIR}/${runId}.jsonl`;
+    if (![...paths.values()].some((files) => files.has(audit))) {
+        const problem = recordProblem(root, runId, options.committed === true);
+        if (problem !== null) add(problem, audit);
     }
     const suspended = suspension(root, runId);
     if (suspended !== null) reasons.add('protocol-pair-mismatch');

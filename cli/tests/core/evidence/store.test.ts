@@ -1221,3 +1221,35 @@ describe('retro transition: warning vs error', () => {
     expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
   });
 });
+
+// S11: a copy of the run record staged before sealing would be older than the seal in the delivery.
+describe('seal with a staged run record', () => {
+  let repo: NativeRepo;
+  beforeEach(() => {
+    repo = makeNativeRepo();
+    fs.mkdirSync(path.join(repo.root, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+    fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    fs.writeFileSync(path.join(repo.root, 'src', 'app.ts'), 'export const app = 1;\n');
+    repo.git('add', '-f', '.awm/sensors.json', 'src/app.ts');
+    repo.git('commit', '-q', '-m', 'feat: candidate');
+    accreditReviews(repo.root, repo.runId);
+  });
+  afterEach(() => { repo.cleanup(); });
+
+  test('the seal is refused with the step that unstages it, and then delivers', () => {
+    const record = `docs/awm/audit/${repo.runId}.jsonl`;
+    repo.git('add', '-A');
+
+    const refused = sealCycle(repo.root, repo.runId);
+
+    expect(refused).toMatchObject({ status: 'rejected', reasons: ['audit-staged'], details: [{ paths: [record] }] });
+    expect(refused.status === 'rejected' && refused.details[0].next).toContain(`git restore --staged -- ${record}`);
+
+    repo.git('restore', '--staged', '--', record);
+    expect(sealCycle(repo.root, repo.runId)).toMatchObject({ status: 'sealed' });
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'chore: run record');
+    expect(verifyDelivery(repo.root, repo.runId, { committed: true })).toMatchObject({ canDeliver: true, reasons: [] });
+  });
+});

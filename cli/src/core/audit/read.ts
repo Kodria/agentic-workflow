@@ -62,6 +62,21 @@ export function writtenContent(checkout: Checkout, runId: string): string | null
     });
 }
 
+/** El registro de `runId` en disco frente a lo que escribió el CLI, y si HEAD ya lo lleva entero. */
+export type AuditCopy = 'absent' | 'incomplete' | 'uncommitted' | 'committed';
+
+export function auditCopy(checkout: Checkout, runId: string): AuditCopy {
+    return lockedRun(checkout, runId, ({ owner }) => {
+        const file = auditFileAt(owner.root, runId, false);
+        const content = file === null || !leafStat(file) ? null : readBounded(file, MAX_AUDIT_BYTES);
+        if (content === null || content.length === 0) return 'absent';
+        const normalized = toLf(content);
+        if (!samePlace(owner.root, checkout.root) || normalized.length !== owner.cursor.bytes || !verifiesPrefix(normalized, owner.cursor)) return 'incomplete';
+        const head = blobAt(checkout.root.path, ['ls-tree', '--full-tree', 'HEAD'], `${AUDIT_DIR}/${runId}.jsonl`);
+        return head === normalized.toString() ? 'committed' : 'uncommitted';
+    });
+}
+
 /** El contenido versionado de `file` según `entry` (`ls-tree` o `ls-files -s`): `''` si no está, `null` si no es un archivo corriente. */
 function blobAt(root: string, list: string[], file: string): string | null {
     const out = runGit(root, [...list, '-z', '--', `:(literal)${file}`]);

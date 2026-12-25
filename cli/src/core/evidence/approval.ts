@@ -248,6 +248,11 @@ function assess(root: string, runId: string, base: string, options: SealOptions)
     if (state.kind !== 'ok') return { reasons: ['git-unavailable'] };
     if (state.dirty) return { reasons: ['tree-dirty'], paths: new Map([['tree-dirty', new Set(dirtyPaths(root, own))]]) };
     const commit = state.commit;
+    // Una copia del registro ya indexada quedaría más vieja que el sello en lo que se confirme después.
+    const audit = `${AUDIT_DIR}/${runId}.jsonl`;
+    const staged = runGit(root, ['diff', '--cached', '--name-only', '-z', '--', `:(literal)${audit}`]);
+    if (staged === null) return { reasons: ['git-unavailable'] };
+    if (staged !== '') return { reasons: ['audit-staged'], paths: new Map([['audit-staged', new Set([audit])]]) };
     const tree = runGit(root, ['rev-parse', `${commit}^{tree}`])?.trim();
     if (!tree) return { reasons: ['git-unavailable'] };
 

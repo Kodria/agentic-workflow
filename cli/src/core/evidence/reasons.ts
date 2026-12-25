@@ -3,6 +3,8 @@
 // Lo que acompaña a cada motivo de rechazo del sello o de la entrega: las rutas del repositorio que
 // lo causan, en número acotado, y el paso siguiente.
 
+import { AUDIT_DIR } from '../audit/schema';
+
 export interface ReasonDetail { reason: string; paths: string[]; omitted?: number; next?: string; }
 
 export type ReasonPaths = Map<string, Set<string>>;
@@ -24,6 +26,8 @@ function nextStep(reason: string, runId: string): string | undefined {
     const afterSeal = `undo the change, or ${reopen}`;
     const afterSealFile = `undo the change (${recase}), or ${reopen}`;
     const retro = `run \`awm cycle finish --run ${runId} --phase retro\` again`;
+    const record = `${AUDIT_DIR}/${runId}.jsonl`;
+    const stage = `\`git add -f -- ${record}\``;
     const steps: Record<string, string> = {
         'tree-dirty': 'commit or remove these changes, run the sensors on the new commit and seal again',
         'disk-differs-from-commit': 'make these files match the commit (clear skip-worktree or assume-unchanged, then restore or commit them), '
@@ -58,12 +62,18 @@ function nextStep(reason: string, runId: string): string | undefined {
         'seal-incoherent': reopen,
         'seal-foreign-checkout': `deliver from the checkout that sealed, or ${reopen}`,
         'second-change-record': 'keep a single Change Record',
+        'audit-staged': `unstage it with \`git restore --staged -- ${record}\` (the staged copy would be older than the seal), then seal again`,
+        'audit-incomplete': `the record lacks lines the CLI wrote: put the complete file back (\`git show :${record}\`, or a stash); `
+            + 'lines that exist nowhere cannot be regenerated, so open a new run with `awm cycle open --flow <id>` and take the change through QA again',
+        'audit-uncommitted': `commit the complete record by its exact path: ${stage}, then commit it`,
         'ledger-archive-failed': `make these ledger paths a real file and real directories of the project that can be written, then ${retro}`,
         'audit-unreadable': 'make the run audit record readable (its permissions, or a program holding it open), then try again',
         'plan-write-failed': `make the plan writable, then ${retro}`,
     };
     for (const after of ['history-rewritten', 'technical-change', 'merge-after-seal', 'too-many-commits',
-        'plan-changed', 'qa-marker-missing', 'audit-foreign', 'policy-changed', 'sensors-receipt-changed', 'sensors-policy-changed']) steps[after] = afterSeal;
+        'plan-changed', 'qa-marker-missing', 'policy-changed', 'sensors-receipt-changed', 'sensors-policy-changed']) steps[after] = afterSeal;
+    // Una copia vieja del registro, indexada o recién confirmada, se arregla con la actual.
+    steps['audit-foreign'] = `if an older copy of the record was staged or committed, stage the current one with ${stage} (amending that commit); otherwise ${afterSeal}`;
     if (reason === 'forbidden-change') return afterSealFile;
     return steps[reason];
 }
