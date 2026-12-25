@@ -774,6 +774,38 @@ describe('bypass delta: what already existed at the seal, and what the project i
         expect(delivery().reasons).toEqual(['forbidden-change']);
     });
 
+    /** A sealed candidate whose `bin/run.sh` is executable on disk and in the commit. */
+    const sealedExecutable = (beforeSeal: (built: ReturnType<typeof makeSealedRepo>) => void = () => undefined) => makeSealedRepo({
+        files: { 'bin/run.sh': '#!/bin/sh\n' },
+        beforeSeal: (built) => {
+            fs.chmodSync(path.join(built.root, 'bin/run.sh'), 0o755);
+            built.git('update-index', '--chmod=+x', 'bin/run.sh');
+            built.git('commit', '-q', '-m', 'chore: executable');
+            beforeSeal(built);
+        },
+    });
+
+    // Git records the owner's execute bit: group and others alone do not keep a file executable.
+    posixTest('stops at the owner losing the execute permission while others keep it', () => {
+        repo = sealedExecutable();
+
+        fs.chmodSync(path.join(repo.root, 'bin/run.sh'), 0o655);
+
+        expect(delivery().reasons).toEqual(['forbidden-change']);
+    });
+
+    posixTest('stops at a file left out before the seal that comes back without its execute permission', () => {
+        repo = sealedExecutable((built) => {
+            built.git('update-index', '--skip-worktree', 'bin/run.sh');
+            fs.rmSync(path.join(built.root, 'bin/run.sh'));
+        });
+        expect(delivery()).toMatchObject({ canDeliver: true });
+
+        fs.writeFileSync(path.join(repo.root, 'bin/run.sh'), '#!/bin/sh\n', { mode: 0o644 });
+
+        expect(delivery().reasons).toEqual(['forbidden-change']);
+    });
+
     it('admits a tracked file that the checkout left out before the seal', () => {
         repo = makeSealedRepo({
             beforeSeal: (built) => {

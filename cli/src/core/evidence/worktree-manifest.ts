@@ -158,15 +158,17 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
         if (isRuntimeState(file)) continue;
         const then = Object.prototype.hasOwnProperty.call(manifest.files, file) ? manifest.files[file] : undefined;
         const now = onDisk(file);
-        const oldMode = then?.split(' ')[0] ?? '000000';
+        const sealed = tree.get(file);
+        // Lo ausente al sellar no dejó modo: rige el del commit donde el sistema de archivos expresa el permiso.
+        const expected = process.platform !== 'win32' && sealed?.mode === '100755' ? '100755' : '000000';
+        const oldMode = then?.split(' ')[0] ?? expected;
         if (now === null) {
             if (then !== undefined) changes.push({ file, oldMode, newMode: '000000', source: null });
             continue;
         }
         if (then === `${now.mode} ${now.digest}`) continue;
         // Un archivo que no es el del sello todavía puede ser el del commit, sin haber cambiado de modo.
-        const sealed = tree.get(file);
-        const sameMode = then === undefined ? now.mode === sealed?.mode || now.mode === '100644' : now.mode === oldMode;
+        const sameMode = then === undefined ? now.mode === sealed?.mode || (now.mode === '100644' && expected !== '100755') : now.mode === oldMode;
         if (sealed && sameMode && now.content !== null && holdsBlob(root, sealed, now.content)) continue;
         changes.push({ file, oldMode, newMode: now.mode, source: null });
     }

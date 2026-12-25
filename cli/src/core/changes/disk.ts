@@ -85,7 +85,8 @@ export function diskState(root: string, file: string, listings: Listings = new M
     }
     if (!stat.isFile()) return { mode: '000001', digest: '', content: null };
     const content = fs.readFileSync(full);
-    const executable = process.platform !== 'win32' && (stat.mode & 0o111) !== 0;
+    // Como Git: ejecutable es el permiso del propietario; los de grupo y otros solos no lo hacen.
+    const executable = process.platform !== 'win32' && (stat.mode & 0o100) !== 0;
     return { mode: executable ? '100755' : '100644', digest: digest(content), content };
 }
 
