@@ -286,6 +286,11 @@ export function runArchivePath(cwd: string, branch: string, runId: string): stri
     return path.join(cwd, LEDGER_DIR, 'archive', `${ledgerFilename(branch)}-${archiveLabel(runId)}.jsonl`);
 }
 
+/** Where later entries wait while they join the run archive. */
+export function runPendingPath(cwd: string, branch: string, runId: string): string {
+    return path.join(cwd, LEDGER_DIR, `${ledgerFilename(branch)}-${archiveLabel(runId)}.pending`);
+}
+
 const endedLine = (text: string): string => (text === '' || text.endsWith('\n') ? text : `${text}\n`);
 
 /** Appends the set-aside entries to the archive, unless it already ends with them, and drops them. */
@@ -303,7 +308,7 @@ function addToArchive(archive: string, pending: string): void {
  */
 export function archiveRunLedger(cwd: string, branch: string, runId: string): boolean {
     const destination = runArchivePath(cwd, branch, runId);
-    const pending = path.join(cwd, LEDGER_DIR, `${ledgerFilename(branch)}-${archiveLabel(runId)}.pending`);
+    const pending = runPendingPath(cwd, branch, runId);
     if (!destinationExists(destination) && !sourceExists(pending)) return archiveLedger(cwd, branch, runId);
     const projectRoot = fs.realpathSync(cwd);
     const ledgerRoot = assertSafeDirectory(path.join(projectRoot, LEDGER_DIR), projectRoot, 'root');

@@ -880,6 +880,20 @@ describe('retro transition: warning vs error', () => {
     expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: true });
   });
 
+  // Item: only an empty record that is not versioned is a lost one. Staging or committing it is a write.
+  test.each([
+    ['staged', () => { repo.git('add', '-f', audit()); }],
+    ['committed', () => { repo.git('add', '-f', audit()); repo.git('commit', '-q', '-m', 'chore: emptied record'); }],
+  ])('a record truncated and then %s is refused by name', (_name, record) => {
+    fs.writeFileSync(audit(), '');
+    record();
+
+    const refusal = { reasons: ['audit-foreign'], details: [{ paths: [`docs/awm/audit/${repo.runId}.jsonl`] }] };
+    expect(verifyDelivery(repo.root, repo.runId)).toMatchObject({ canDeliver: false, ...refusal });
+    expect(finish()).toMatchObject({ status: 'rejected', retroComplete: false, ...refusal });
+    expect(markers()).toBe(0);
+  });
+
   test('an audit path that cannot be used warns as unavailable', () => {
     fs.rmSync(audit());
     fs.mkdirSync(audit());
@@ -982,6 +996,18 @@ describe('retro transition: warning vs error', () => {
     expect(archivedSignatures()).toEqual(['sig-1', 'later']);
     expect(retroEvents()).toHaveLength(1);
     expect(markers()).toBe(1);
+  });
+
+  test('a set-aside file that cannot be merged is named in the refusal', () => {
+    finding();
+    const pending = `.awm/ledger/${branch.replace(/\//g, '__')}-${repo.runId}.pending`;
+    fs.mkdirSync(path.join(repo.root, pending), { recursive: true });
+
+    const result = finish();
+
+    expect(result).toMatchObject({ status: 'rejected', retroComplete: false, reasons: ['ledger-archive-failed'] });
+    expect(result.status === 'rejected' && result.details[0].paths).toContain(pending);
+    expect(markers()).toBe(0);
   });
 
   symlinkTest('an archive directory that escapes the project is refused and nothing is written outside', () => {

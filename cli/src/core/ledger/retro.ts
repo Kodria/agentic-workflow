@@ -16,7 +16,7 @@ import { insertMarker } from '../evidence/post-qa';
 import { detailsFor, type ReasonDetail } from '../evidence/reasons';
 import { readRetroRecord, writeRetroRecord, type AuditWarning, type RetroRecord } from '../evidence/store';
 import { reviewsIn, type ReviewStatus } from './reviews';
-import { archiveRunLedger, detectBranch, entriesIn, ledgerPath, runArchivePath } from './store';
+import { archiveRunLedger, detectBranch, entriesIn, ledgerPath, runArchivePath, runPendingPath } from './store';
 
 /** Solo metadatos: que haya un archivo corriente y no vacío. No se abre ni se interpreta. */
 export function probeAudit(root: string, runId: string): AuditWarning | null {
@@ -95,7 +95,8 @@ function transition(root: string, runId: string, now: () => Date, unreadable: Au
     };
     record = { ...record, warnings: including(record.warnings, unreadable) };
     const { branch } = record;
-    const ledger = [ledgerPath(root, branch), runArchivePath(root, branch, runId)].map((file) => relative(root, file));
+    const [active, archive, pending] = [ledgerPath(root, branch), runArchivePath(root, branch, runId), runPendingPath(root, branch, runId)]
+        .map((file) => relative(root, file));
     const rejected = (refusal: { reasons: string[]; details: ReasonDetail[] }): RetroOutcome => (
         { status: 'rejected', retroComplete: false, archiveCount: archiveCount(root, branch, runId), warnings: record.warnings, ...refusal }
     );
@@ -105,7 +106,7 @@ function transition(root: string, runId: string, now: () => Date, unreadable: Au
     try {
         archiveRunLedger(root, branch, runId);
     } catch (error) {
-        return rejected(failure(runId, 'ledger-archive-failed', ledger, error));
+        return rejected(failure(runId, 'ledger-archive-failed', [active, archive, pending], error));
     }
     let facts: LedgerFacts | null = null;
     try { facts = ledgerFacts(root, branch, runId); } catch { /* archivado, pero ilegible: no se inventan cuentas */ }
@@ -127,7 +128,7 @@ function transition(root: string, runId: string, now: () => Date, unreadable: Au
     const archives = archiveCount(root, branch, runId);
     return {
         status: 'applied', retroComplete: true, archiveCount: archives, warnings: record.warnings,
-        ledger: facts, archive: archives === 0 ? null : ledger[1], path: plan,
+        ledger: facts, archive: archives === 0 ? null : archive, path: plan,
     };
 }
 

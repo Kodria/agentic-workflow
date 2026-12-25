@@ -103,7 +103,7 @@ function authorized(root: string, approval: Approval, policy: PolicyReading, rec
         if (change.file === audit) {
             const current = versionOf(root, change);
             // Vacío y sin versionar no aporta nada: es un registro perdido, que la retro avisa. Vaciar el versionado no.
-            const lost = current === '' && change.oldMode === '000000';
+            const lost = current === '' && change.oldMode === '000000' && change.source === null;
             return lost || (current !== null && written !== null && written.startsWith(current)) ? null : 'audit-foreign';
         }
         // Un solo Change Record, nuevo respecto del sello.
