@@ -29,8 +29,9 @@ Formato: qué se decidió, por qué, qué implica. Sin historia larga — eso vi
 | [D-022](#d-022) | 2026-08-19 | Un cambio de metadata publicada se titula `fix:`, y CI puede forzar el bump | Vigente |
 | [D-023](#d-023) | 2026-09-29 | Custodia durable (`awm watch`) suspendida para todos los providers | Vigente |
 | [D-024](#d-024) | 2026-10-20 | Qué se versiona bajo `.awm/` (bloque gestionado en `.gitignore`) | Vigente |
-| [D-025](#d-025) | 2026-10-27 | Ciclo `--slice` + `closureOnly`; selección parcial nunca es evidencia de cierre | Vigente |
-| [D-026](#d-026) | 2026-11-07 | `sliceCommand` + cache scoped⟂full + evidencia mecánica + ledger deferred (extiende D-025) | Vigente |
+| [D-025](#d-025) | 2026-10-27 | Ciclo `--slice` + `closureOnly`; selección parcial nunca es evidencia de cierre | Vigente, salvo el reuse de cache (D-027) |
+| [D-026](#d-026) | 2026-11-07 | `sliceCommand` + cache scoped⟂full + evidencia mecánica + ledger deferred (extiende D-025) | Vigente, salvo la cache (D-027) |
+| [D-027](#d-027) | 2026-12-24 | Ningún resultado ya medido se reutiliza: cada solicitud ejecuta | Vigente |
 
 ---
 
@@ -630,6 +631,8 @@ fingerprints) o un `.awm/` bare ignora la config que el equipo necesita.
 
 ## D-025
 
+*El reuse de cache que esta decisión permitía quedó derogado por [D-027](#d-027).*
+
 **Ciclo `--slice` + `closureOnly`: DONE de slice usa `--slice`; QA / docs / finish / Change Record exigen full gate.**
 
 `awm sensors run --slice` corre todo sensor seleccionado habilitado y aplicable cuyo `closureOnly` efectivo no sea true, y omite los `closureOnly` (típicamente `mutation`). Eso acorta el loop de implementación sin cobrar el trabajo de cierre en cada slice. El full gate (sin `--slice`) sigue siendo el único camino que escribe un receipt de Change Record y el que cierran QA, docs y finishing.
@@ -645,6 +648,8 @@ fingerprints) o un `.awm/` bare ignora la config que el equipo necesita.
 
 ## D-026
 
+*La cache de resultados (scoped y full) quedó derogada por [D-027](#d-027); el resto sigue vigente.*
+
 **`sliceCommand` estructurado extiende D-025; cache scoped ⟂ full; full gate sigue siendo la única evidencia de Change Record / finish; findings deferred exigen consumo QA vía ledger.**
 
 D-025 definió el ciclo `--slice` + `closureOnly` (omitir sensores caros en el loop de slice). Esta decisión añade el opt-in estructurado `sliceCommand` (misma forma que `changedCommand` / `fileInput`) para correr un comando con alcance de archivos del slice en vez de omitir el sensor; aísla la cache scoped de la full; introduce receipts `MechanicalRunEvidence` vía `awm evidence run` / `verify` (distintos de `CycleEvidenceV1`); y da al ledger estado deferred/resolved con `id` estable para que QA consuma findings aplazados sin inventar un segundo store. El contrato es agnóstico de herramienta: fixtures pueden usar un stub; no se fija un mutator ni un lenguaje concreto.
@@ -657,3 +662,18 @@ D-025 definió el ciclo `--slice` + `closureOnly` (omitir sensores caros en el l
 - Findings de review deferred van al ledger (`--deferred`, `resolve --id`, `list --deferred-open`); QA debe consumir deferred-open vía ese estado (política registry); el CLI no escribe `awm-qa-complete`.
 
 **Si esto se revierte:** o se vuelve a omitir siempre el sensor caro en cada slice (sin opt-in scoped), o un pass scoped / evidencia parcial se aceptaría como cierre — ambos rompen #246 / RF-6.4 y el aislamiento RF-2.2.
+
+## D-027
+
+**Ningún resultado ya medido satisface una solicitud nueva: se quita la cache de resultados de sensores.**
+
+El CLI no puede enumerar todo lo que lee una herramienta (configuración que importa o extiende, archivos ignorados, instalaciones, entorno, servicios). Un digest sobre los `inputs` declarados podía dar por válido un resultado que ya no lo era. Enmienda del 24-12-2026 al diseño [`quality-evidence`](plans/2026-12-23-quality-evidence-design.md).
+
+**Implica:**
+- Cada `awm sensors run` y cada `awm evidence run` ejecuta; la salida de cada sensor dice en `reuse` por qué (`unknown-inputs`, o `deferred` si no corrió). `--no-cache` se acepta sin efecto. `evidence verify` → `match` dice que el recibo corresponde, no que sirva como corrida nueva.
+- `inputs` se sigue aceptando en packs y manifiestos, pero no habilita reuse.
+- Los receipts nuevos son schema `1`; los schema `2` se leen y sus mediciones no dan nada. Todo cambio posterior al commit verificado fuera de `docs/changes/` es tardío, documentación incluida (fuera de un ciclo de calidad).
+- Costo aceptado: `mutation` y demás sensores caros ya no salen gratis en una segunda corrida del full gate. `--slice` (D-025, D-026) sigue siendo la forma de acortar el loop.
+
+**Si esto se revierte:** vuelve la posibilidad de certificar un commit con un resultado medido sobre otro contenido.
+
