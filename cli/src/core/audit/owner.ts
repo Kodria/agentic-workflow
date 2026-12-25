@@ -4,6 +4,7 @@
 // lectura estricta y publicación atómica; no decide quién puede escribir.
 import fs from 'fs';
 import path from 'path';
+import { isSafeRef } from '../changes/git';
 import { parseCursor, type AuditCursor } from './cursor';
 import { AuditError, CYCLE_PROTOCOL, isCliVersion } from './schema';
 import { readBounded, replaceFile, sameIdentity, type FileIdentity } from './store';
@@ -24,8 +25,12 @@ export interface Owner {
     runId: string;
     repository: FileIdentity;
     emitter: Place;
-    /** Desde dónde revisa QA: el merge-base con la base de entrega al abrir (enmienda A1, punto 1). */
+    /** El merge-base con la base de entrega al abrir; sin base que resolver, `HEAD`. En el tronco, desde aquí revisa QA. */
     base: string;
+    /** La ref de la base de entrega: el candidato de QA empieza donde `HEAD` se separa de ella (enmienda A1, punto 1). */
+    baseRef?: string;
+    /** El flujo congelado al abrir no pide las dos pistas de QA (punto 3). Ausente, las pide. */
+    withoutQa?: true;
     /** `HEAD` al abrir: desde dónde cuentan las marcas de fase y el destino de la vinculación. Ausente, es `base`. */
     openedAt?: string;
     /** HEAD del destino al vincular; ausente sin vínculo y en ejecuciones de versiones anteriores. */
@@ -96,10 +101,13 @@ function parseOwner(raw: unknown, runId: string): Owner | undefined {
     const abandoned = raw.abandoned === undefined ? undefined : parseAbandonment(raw.abandoned);
     if (raw.abandoned !== undefined && (abandoned === undefined || state !== 'closed')) return undefined;
     const optionalCommit = (value: unknown): boolean => value === undefined || (typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value));
-    if (!optionalCommit(boundAt) || !optionalCommit(openedAt)) return undefined;
+    const { baseRef, withoutQa } = raw;
+    if (!optionalCommit(boundAt) || !optionalCommit(openedAt) || (baseRef !== undefined && !isSafeRef(baseRef))
+        || (withoutQa !== undefined && withoutQa !== true)) return undefined;
     return {
         ...(pair === undefined ? {} : { pair }), ...(abandoned === undefined ? {} : { abandoned }), ...(boundAt === undefined ? {} : { boundAt: boundAt as string }),
-        ...(openedAt === undefined ? {} : { openedAt: openedAt as string }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
+        ...(openedAt === undefined ? {} : { openedAt: openedAt as string }), ...(baseRef === undefined ? {} : { baseRef }),
+        ...(withoutQa === undefined ? {} : { withoutQa }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
         generation: generation as number, state: state as RunState, root, transfer: parsedTransfer, sessions: sessions as string[], cursor,
     };
 }

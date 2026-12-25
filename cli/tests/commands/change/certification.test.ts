@@ -169,6 +169,23 @@ describe('a certified record needs a sealed run that covers the branch', () => {
         uncertified(create());
     });
 
+    it('names the registry and its repair when an unreadable manifest is what requires the seal', () => {
+        historicProject();
+        const registry = installRegistry(repo, {});
+        fs.writeFileSync(path.join(registry.dir, 'awm-registry.json'), '{ broken');
+
+        const refused = create();
+
+        uncertified(refused);
+        expect(refused.stderr).toContain('registry baseline has an unreadable awm-registry.json');
+        expect(refused.stderr).toContain('awm update');
+        // A declared change that the historic rules would exempt is held for the same reason, and says so.
+        declare();
+        const verdict = runChangeValidate(repo.root, undefined, { base: 'main', json: true });
+        expect(verdict.code).toBe(2);
+        expect(verdict.stdout).toContain('registry baseline has an unreadable awm-registry.json');
+    });
+
     it('gives change new --refresh the same guarantee as change new', () => {
         historicProject();
         historic(create());
@@ -278,6 +295,21 @@ describe('a seal certifies only what its QA reviewed', () => {
         expect(readApproval(repo.root, runId)!.base).toBe(git('rev-parse', 'trunk'));
     });
 
+    it('follows the --base ref given at open as it moves', () => {
+        workBeforeOpen('trunk');
+        const opened = runCli(['cycle', 'open', '--flow', 'development-process', '--base', 'trunk'], repo.root);
+        const { runId } = JSON.parse(opened.stdout) as { runId: string };
+        bindRun(repo.root, runId, repo.root);
+        git('checkout', '-q', 'trunk');
+        commit('upstream.txt');
+        git('checkout', '-q', 'feat/x');
+        git('merge', '-q', '--no-edit', 'trunk');
+        accreditReviews(repo.root, runId);
+
+        expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
+        expect(readApproval(repo.root, runId)!.base).toBe(git('rev-parse', 'trunk'));
+    });
+
     it('refuses a run that started after the merge base, naming what was never reviewed, until one covers it', () => {
         // No default base resolves, so the run starts at HEAD: after the work, with nothing for QA to read.
         workBeforeOpen('trunk');
@@ -349,59 +381,89 @@ describe('a seal certifies only what its QA reviewed', () => {
 });
 
 describe('what reaches the delivery base after the run opened', () => {
-    /** The base changes `shared.txt` after `open` and the branch merges it; `then` runs before the candidate is sealed. */
-    const merged = (then: (built: SealedRepo, upstream: string) => void = () => undefined): SealedRepo => {
+    /** The base changes `shared.txt` after `open` and the branch merges it; `then` runs before the candidate is reviewed. */
+    const merged = (then: (built: SealedRepo, upstream: string) => void = () => undefined): SealedRepo & { upstream: string } => {
+        let upstream = '';
         const made = sealed({
             beforeSeal: (built) => {
                 built.git('checkout', '-q', 'main');
                 built.put('shared.txt', 'upstream\n');
                 built.snapshot('feat: upstream');
-                const upstream = built.git('rev-parse', 'HEAD');
+                upstream = built.git('rev-parse', 'HEAD');
                 built.git('checkout', '-q', 'feat/x');
                 built.git('merge', '-q', '--no-edit', 'main');
                 then(built, upstream);
             },
         });
         closeCycle(made);
-        return made;
+        return Object.assign(made, { upstream });
     };
-    const undone = (): SealedRepo => merged((built, upstream) => { built.git('revert', '--no-edit', upstream); });
 
-    it('certifies a branch that merged the base', () => {
-        const made = merged();
+    it.each<[string, (built: SealedRepo, upstream: string) => void]>([
+        ['merged the base', () => undefined],
+        ['partly undid what the base brought', (built) => { built.put('shared.txt', 'upstream, rewritten\n'); built.snapshot('fix: rewrite'); }],
+        ['undid all of what the base brought', (built, upstream) => { built.git('revert', '--no-edit', upstream); }],
+    ])('measures QA from the merge base of that moment for a branch that %s, and certifies what it read', (name, then) => {
+        const made = merged(then);
 
+        const { base } = readApproval(made.root, made.runId)!;
+        expect(base).toBe(made.upstream);
+        const read = Object.keys(candidateChanges(made.root, base));
+        if (name === 'merged the base') expect(read).not.toContain('shared.txt');
+        else expect(read).toContain('shared.txt');
         expect(runChangeNew(made.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0, stderr: '' });
     });
 
-    it('refuses one that undid what the base brought: the file is not in what QA read, and the refusal names it', () => {
-        const made = undone();
-        const mergeBase = made.git('merge-base', 'main', 'HEAD');
-        const approval = readApproval(made.root, made.runId)!;
-        expect(Object.keys(candidateChanges(made.root, approval.base))).not.toContain('shared.txt');
+    it('asks for the reviews again when the delivery base moves over the branch between the verdicts and the seal', () => {
+        const made = makeNativeRepo({ negotiated: true, branch: 'feat/x' });
+        repo = made;
+        put('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
+        git('add', '-f', '.awm/sensors.json');
+        git('add', '-A');
+        git('commit', '-q', '-m', 'chore: sensors');
+        const first = git('rev-parse', 'HEAD');
+        commit('work.txt');
+        accreditReviews(made.root, made.runId);
+        git('branch', '-q', '-f', 'main', first);
+
+        expect(sealCycle(made.root, made.runId)).toMatchObject({ status: 'rejected', reasons: ['verdict-stale'] });
+    });
+
+    it('refuses what the delivery base takes after the seal when the rest of the branch undid it', () => {
+        // The first commit reaches the base after QA: against it the branch deletes a file QA saw neither added nor deleted.
+        let partial = '';
+        const made = sealed({
+            beforeSeal: (built) => {
+                built.put('half.txt', 'half\n');
+                built.snapshot('feat: half');
+                partial = built.git('rev-parse', 'HEAD');
+                built.git('rm', '-q', 'half.txt');
+                built.git('commit', '-q', '-m', 'fix: drop half');
+            },
+        });
+        closeCycle(made);
+        made.git('branch', '-q', '-f', 'main', partial);
 
         for (const refresh of [false, true]) {
             const refused = runChangeNew(made.root, 'feature', { base: 'main', ...(refresh ? { refresh: true } : {}) }, { now });
             uncertified(refused);
-            expect(refused.stderr).toContain('shared.txt');
-            expect(refused.stderr).toContain(`awm cycle open --flow <id> --base ${mergeBase}`);
+            expect(refused.stderr).toContain('half.txt');
+            expect(refused.stderr).toContain(`awm cycle open --flow <id> --base ${partial}`);
         }
         const verdict = runChangeValidate(made.root, undefined, { base: 'main', json: true });
         expect(verdict.code).toBe(2);
-        expect(verdict.stdout).toContain('shared.txt');
+        expect(verdict.stdout).toContain('half.txt');
     });
 
-    it('still refuses it after the base moves again and is merged after the seal with only an authorized document', () => {
-        const made = undone();
-        made.git('checkout', '-q', 'main');
-        made.put('AGENTS.md', '# Agents, upstream\n');
-        made.snapshot('docs: upstream notes');
-        made.git('checkout', '-q', 'feat/x');
-        made.git('merge', '-q', '--no-edit', 'main');
+    it('keeps measuring from where the run started on a trunk whose remote already carries the work', () => {
+        let start = '';
+        const made = sealed({
+            branch: undefined,
+            beforeSeal: (built) => { built.git('update-ref', 'refs/remotes/origin/main', 'HEAD'); },
+        });
+        start = made.git('rev-list', '--max-parents=0', 'HEAD');
 
-        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
-        uncertified(refused);
-        expect(refused.stderr).toContain('shared.txt');
-        expect(refused.stderr).not.toContain('AGENTS.md');
+        expect(readApproval(made.root, made.runId)!.base).toBe(start);
     });
 });
 
@@ -466,6 +528,20 @@ describe('projects without the protocol keep the historic rules', () => {
         commit('b.txt');
 
         expect(validate()).toMatchObject({ code: 0, state: 'exempt' });
+    });
+
+    it('takes no obligation from a run that negotiated nothing and was abandoned', () => {
+        historicProject();
+        const { runId, protocol } = openCycle(repo.root);
+        expect(protocol).toBeNull();
+        bindRun(repo.root, runId, repo.root);
+        expect(runCli(['cycle', 'abandon', '--run', runId, '--reason', 'wrong flow'], repo.root).status).toBe(0);
+        git('add', '-A', '--', 'docs/awm');
+        git('commit', '-q', '-m', 'chore: record');
+        declare();
+
+        expect(validate()).toMatchObject({ code: 0, state: 'exempt' });
+        historic(create());
     });
 
     it('leaves a branch free once every run of the repository closed and the registry is gone', () => {

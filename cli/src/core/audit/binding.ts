@@ -11,13 +11,13 @@ import fs from 'fs';
 import path from 'path';
 import { readApproval, readPhaseName, writePhase } from '../evidence/approval-record';
 import { currentBranch, headSha, isAncestor, listWorktreeRoots } from '../changes/git';
-import { resolveRange } from '../changes/range';
+import { deliveryBase } from '../changes/range';
 import { emptyCursor, recoverCursor } from './cursor';
 import {
     assertBatch, assertBranch, assertCustody, assertOpen, assertRootPresent, auditFileAt, checkoutAt, cyclesDir, environment,
     hasHeld, hold, locked, lockedRun, placeOf, stillThere, withProducer, write,
 } from './custody';
-import { openingEvents, type OpenRunOptions } from './flow-events';
+import { asksForQa, openingEvents, type OpenRunOptions } from './flow-events';
 import { OWNER_SCHEMA, claimsOnlyOthers, handle, isPlain, readOwner, samePlace, saveOwner, type Checkout, type Owner, type Place, type RunHandle } from './owner';
 import {
     AuditError, CYCLE_PROTOCOL, MAX_AUDIT_BYTES, OBSERVABLE_TYPES, buildEvent, isRunId, sanitizeBranch, serializeEvent, sha256, type AuditOrigin,
@@ -35,11 +35,11 @@ export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
         const openedAt = headSha(checkout.root.path);
         if (openedAt === null) throw new AuditError('not-repository', 'the repository has no commit to anchor the run');
         // QA revisa desde el merge-base con la base de entrega, resuelta como lo hace `change new`; sin resolverla, desde HEAD.
-        const range = resolveRange(checkout.root.path, options.baseRef);
-        if (!range.ok && options.baseRef !== undefined) {
+        const delivery = deliveryBase(checkout.root.path, options.baseRef);
+        if (delivery === null && options.baseRef !== undefined) {
             throw new AuditError('invalid-event', '--base must name a commit that shares history with HEAD');
         }
-        const base = range.ok ? range.mergeBase : openedAt;
+        const base = delivery?.mergeBase ?? openedAt;
         const inputs = openingEvents(options, base);
         const runId = crypto.randomUUID();
         // Se valida entero antes de reservar nada en disco.
@@ -50,6 +50,9 @@ export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
             schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: checkout.repository, emitter: checkout.root, base, openedAt,
             branch: currentBranch(checkout.root.path), generation: 1, state: 'pending', root: checkout.root, transfer: null, sessions: [], cursor: emptyCursor(),
             ...(options.pair === undefined ? {} : { pair: options.pair }),
+            ...(delivery === null ? {} : { baseRef: delivery.ref }),
+            // Lo que relaja se decide aquí, en la custodia local: el registro versionado lo puede editar cualquiera.
+            ...(asksForQa(options.flow) ? {} : { withoutQa: true as const }),
         };
         // La cola se escribe antes que owner.json: sin él, el directorio no es una ejecución.
         write(directory, owner, 'cli', inputs, () => {});

@@ -24,6 +24,25 @@ function registryCommit(registry: RegistrySource): string | null {
     return top !== null && sameExistingPath(top, registry.contentRoot) ? headSha(registry.contentRoot) : null;
 }
 
+/** La causa sin la ruta absoluta del manifiesto, y su reparación. */
+function unreadableManifest(registry: RegistrySource, error: unknown): string {
+    const cause = (error as Error).message.replace(/^.*awm-registry\.json: /, '');
+    return `registry ${registry.name} has an unreadable awm-registry.json (${cause}): repair it (\`awm update\`)`;
+}
+
+/**
+ * Qué registry no se puede leer, para nombrarlo cuando por eso se exige el sello (cuenta como si declarara el
+ * protocolo). `null` si todos se leen.
+ */
+export function unreadableRegistry(): string | null {
+    let registries: RegistrySource[];
+    try { registries = listRegistries(); } catch { return 'the registry configuration cannot be read: repair it (`awm update`)'; }
+    for (const registry of registries) {
+        try { readRegistryManifest(registry.contentRoot); } catch (error) { return unreadableManifest(registry, error); }
+    }
+    return null;
+}
+
 /**
  * La pareja que una ejecución nueva fija, o `null` si ningún registry configurado declara el
  * protocolo: sigue entonces el flujo anterior, sin sello. Una declaración que no se puede cumplir no
@@ -36,9 +55,7 @@ export function negotiatePair(cli: string = cliVersion()): ProtocolPair | null {
         try {
             manifest = readRegistryManifest(registry.contentRoot);
         } catch (error) {
-            // La causa sin la ruta absoluta del manifiesto.
-            const cause = (error as Error).message.replace(/^.*awm-registry\.json: /, '');
-            throw refused(`registry ${registry.name} has an unreadable awm-registry.json (${cause}): repair it (\`awm update\`), then open again`);
+            throw refused(`${unreadableManifest(registry, error)}, then open again`);
         }
         if (!manifest.protocols?.includes(SEAL_PROTOCOL)) continue;
         if (manifest.minCliVersion !== undefined && compareSemver(cli, manifest.minCliVersion) < 0) {

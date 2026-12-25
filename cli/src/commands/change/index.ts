@@ -9,7 +9,7 @@ import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/cha
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot, runGit } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
-import { protocolRequired } from '../../core/evidence/protocol';
+import { protocolRequired, unreadableRegistry } from '../../core/evidence/protocol';
 import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
 import { allOptOut, hasOptOut } from '../../core/changes/trailers';
@@ -432,7 +432,9 @@ function branchVerdict(run: ValidateRun): { state: RunState; records: RecordRepo
         // What holds the cycle is not a forgotten record: an undeliverable or limited one has none to add.
         const { closure } = run;
         if (closure !== null && !closure.ok) return verdict([finish(RECORD_DIR, [{ code: closure.code, message: closure.message, remedy: closure.remedy }])]);
-        return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: 'this branch adds no Change Record and Change-Record: none does not exempt it (under the protocol, every non-merge commit has to carry it)' }])]);
+        const unreadable = unreadableRegistry();
+        const message = 'this branch adds no Change Record and Change-Record: none does not exempt it (under the protocol, every non-merge commit has to carry it)';
+        return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: unreadable === null ? message : `${message}; ${unreadable}` }])]);
     }
     const records = names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true));
     if (names.length > MAX_RECORDS) records.push(finish(RECORD_DIR, [{ code: 'too-many-records', message: `${names.length} records were added; only the first ${MAX_RECORDS} were validated` }]));

@@ -55,7 +55,8 @@ function present(target: string, refused: (why: string) => AuditError): boolean 
  */
 function assertLost(checkout: Checkout, owner: Owner): void {
     const refused = (why: string): AuditError => new AuditError('checkout-present', `--checkout-lost is refused: ${why}`);
-    const stale = 'run `git worktree repair` or `git worktree prune`, then try again';
+    // `prune` pasa por alto una entrada bloqueada: hay que desbloquearla antes.
+    const stale = 'run `git worktree repair` or `git worktree prune` (`git worktree unlock <path>` first if it is locked), then try again';
     const custodian = custodianOf(owner);
     if (samePlace(custodian, checkout.root)) throw refused('this is the checkout of the run: abandon it without --checkout-lost');
     if (present(custodian.path, refused)) {

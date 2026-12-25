@@ -10,7 +10,7 @@ import path from 'path';
 import { appendRunEvents } from '../audit/binding';
 import { assertCustody, checkoutAt, lockedRun } from '../audit/custody';
 import { boundRunsAt, ownAuditDelta, readRun } from '../audit/read';
-import { flowFromEvents } from '../audit/flow-events';
+import { asksForQa, flowFromEvents } from '../audit/flow-events';
 import { operationOf } from '../audit/events';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, replaceFile, toLf, withLock } from '../audit/store';
@@ -22,7 +22,6 @@ import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
-import { projectFlow } from '../process/flow-selection';
 import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
@@ -62,14 +61,14 @@ export function contentAt(root: string, revision: string, file: string): string 
     return content === null ? null : toLf(content).toString('utf8');
 }
 
-/** Los dos puntos de partida de una ejecución: desde dónde revisa QA y el `HEAD` al abrirla. */
-interface Start { base: string; openedAt: string; }
+/** Lo que la custodia fija para juzgar: desde dónde revisa QA, el `HEAD` al abrir y si el flujo no pide QA. */
+interface Start { base: string; openedAt: string; withoutQa: boolean; }
 
 function custodyRoot(cwd: string, runId: string): Start & { root: string } {
     const checkout = checkoutAt(cwd);
     lockedRun(checkout, runId, ({ owner }) => assertCustody(owner, checkout));
     const bound = boundRun(cwd, runId);
-    return { root: bound.root, base: bound.base, openedAt: bound.openedAt };
+    return { root: bound.root, base: bound.base, openedAt: bound.openedAt, withoutQa: bound.withoutQa };
 }
 
 // ---------------------------------------------------------------------------
@@ -109,17 +108,6 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
         if (!distinct.some(({ first, second }) => first.createdAt <= second.createdAt)) return 'verdict-order';
     }
     return null;
-}
-
-/**
- * Si el flujo congelado al abrir exige las dos pistas de QA (enmienda A1, punto 3). Solo las relaja un
- * flujo admitido distinto de `development-process` sin ningún paso de fase `qa` aplicable ni de
- * aplicabilidad desconocida. Un registro alterado no llega a sellar: sus dictámenes no se consumen.
- */
-function requiresQaTracks(flow: ReturnType<typeof flowFromEvents>): boolean {
-    if (flow === undefined || flow.state !== 'selected' || flow.flowId === 'development-process') return true;
-    // Una excepción del flujo es una observación: no quita ninguna obligación operativa (diseño §7).
-    return projectFlow(flow).steps.some((step) => step.phase === 'qa' && step.status !== 'not-applicable');
 }
 
 /**
@@ -263,7 +251,7 @@ function sensorPath(reason: string, commit: string): string {
 
 type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;
 
-function assess(root: string, runId: string, { base, openedAt }: Start, options: SealOptions): { reasons: string[]; paths?: ReasonPaths } | { reasons: []; draft: Draft; bound: string | null } {
+function assess(root: string, runId: string, { base, openedAt, withoutQa }: Start, options: SealOptions): { reasons: string[]; paths?: ReasonPaths } | { reasons: []; draft: Draft; bound: string | null } {
     const own = ownAuditDelta(root);
     const state = gitState(root, true, own === null ? [] : [own]);
     if (state.kind !== 'ok') return { reasons: ['git-unavailable'] };
@@ -283,7 +271,8 @@ function assess(root: string, runId: string, { base, openedAt }: Start, options:
     const journal = journalAuthority(root);
     const planned = planFor(root, openedAt, options.plan, bound ?? null, journal.planRef, commit);
     const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] }
-        : nativeVerdicts(root, runId, requiresQaTracks(flow));
+        // El registro versionado solo puede añadir: lo que relaja lo fijó la custodia al abrir.
+        : nativeVerdicts(root, runId, !withoutQa || asksForQa(flow));
     const sensors = sensorsFor(root, runId, commit);
     const policy = policyAt(root, commit);
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];

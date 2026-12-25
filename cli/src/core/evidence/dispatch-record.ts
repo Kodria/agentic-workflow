@@ -9,10 +9,11 @@ import fs from 'fs';
 import path from 'path';
 import { auditFileAt, assertRootPresent, checkoutAt, lockedRun } from '../audit/custody';
 import { verifiesPrefix } from '../audit/cursor';
-import type { Checkout } from '../audit/owner';
+import type { Checkout, Owner } from '../audit/owner';
 import { AuditError, MAX_AUDIT_BYTES, isRunId, sha256, type SessionProvider } from '../audit/schema';
 import { readBounded, replaceFile, safeDirectory, sanitized, toLf } from '../audit/store';
 import { parseJsonNoDuplicate } from '../plan/json';
+import { commitSha, headSha, mergeBase } from '../changes/git';
 import { reviewCandidateDigest } from './candidate';
 import type { VerdictResult } from './native-verdict';
 
@@ -100,7 +101,19 @@ export function assertRunId(runId: string): void {
     if (!isRunId(runId)) throw new AuditError('invalid-run', 'runId must be a lowercase UUID v4');
 }
 
-export interface Bound { root: string; base: string; openedAt: string; auditExclude: string | null; }
+export interface Bound { root: string; base: string; openedAt: string; auditExclude: string | null; withoutQa: boolean; }
+
+/**
+ * Desde dónde se mide el candidato de QA ahora: donde `HEAD` se separa de la base de entrega, para que QA lea
+ * exactamente el diff que se entrega. Si `HEAD` no va por delante de ella (el tronco), desde la base de la ejecución.
+ */
+function candidateBase(owner: Owner): string {
+    if (owner.baseRef === undefined) return owner.base;
+    const root = owner.root.path;
+    const tip = commitSha(root, owner.baseRef);
+    const shared = tip === null ? null : mergeBase(root, tip);
+    return shared === null || shared === headSha(root) ? owner.base : shared;
+}
 
 /**
  * Raíz, base y si el archivo de auditoría del run es atribuible byte a byte al
@@ -115,7 +128,10 @@ export function boundRun(cwd: string, runId: string): Bound {
         const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
         const normalized = content === null ? null : toLf(content);
         const attributable = normalized === null || (normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor));
-        return { root: owner.root.path, base: owner.base, openedAt: owner.openedAt ?? owner.base, auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null };
+        return {
+            root: owner.root.path, base: candidateBase(owner), openedAt: owner.openedAt ?? owner.base,
+            auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null, withoutQa: owner.withoutQa === true,
+        };
     });
 }
 

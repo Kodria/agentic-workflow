@@ -1,7 +1,7 @@
 // cli/src/core/audit/flow-events.ts
 //
 // El flujo seleccionado al abrir entra en el registro y se reconstruye desde él. Puro.
-import { addFlowDecision, parseFlowSnapshot, type FlowSnapshot } from '../process/flow-selection';
+import { addFlowDecision, parseFlowSnapshot, projectFlow, type FlowSnapshot } from '../process/flow-selection';
 import { AuditError, CYCLE_PROTOCOL, MAX_FLOW_BYTES, isCliVersion, sourceLabel, type AuditEvent, type AuditEventInput } from './schema';
 
 const FLOW_CHUNK_BYTES = 40 * 1024;
@@ -15,6 +15,16 @@ export interface OpenRunOptions {
     flow: FlowSnapshot; cliVersion: string; indexDigest: string | null; pair?: ProtocolPair;
     /** Base de entrega distinta de la predeterminada (`cycle open --base`). */
     baseRef?: string;
+}
+
+/**
+ * Si el flujo exige las dos pistas de QA (enmienda A1, punto 3). Solo las relaja un flujo admitido distinto de
+ * `development-process` sin ningún paso de fase `qa` aplicable ni de aplicabilidad desconocida.
+ */
+export function asksForQa(flow: FlowSnapshot | undefined): boolean {
+    if (flow === undefined || flow.state !== 'selected' || flow.flowId === 'development-process') return true;
+    // Una excepción del flujo es una observación: no quita ninguna obligación operativa (diseño §7).
+    return projectFlow(flow).steps.some((step) => step.phase === 'qa' && step.status !== 'not-applicable');
 }
 
 /** El flujo completo entra en `run.open`, en partes numeradas si no cabe en un evento. */

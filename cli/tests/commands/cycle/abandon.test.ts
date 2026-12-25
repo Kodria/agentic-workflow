@@ -346,6 +346,20 @@ describe('a checkout counts as lost only when that is certain', () => {
         stands(lost(), /checkout-present.*local state/);
     });
 
+    test('not a locked worktree whose directory is gone, and says how to unlock it', () => {
+        make({ linked: true });
+        const bound = repo.bound;
+        repo.git('worktree', 'lock', bound);
+        fs.rmSync(bound, { recursive: true, force: true });
+
+        stands(lost(), /checkout-present.*git worktree unlock/);
+
+        // The named remedy works.
+        repo.git('worktree', 'unlock', bound);
+        repo.git('worktree', 'prune');
+        expect(lost().body).toMatchObject({ status: 'abandoned' });
+    });
+
     test('not one that cannot be inspected', () => {
         make({ linked: true });
         const bound = fs.realpathSync.native(repo.bound);

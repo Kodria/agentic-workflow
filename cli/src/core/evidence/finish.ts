@@ -24,6 +24,7 @@ import { sealLocked } from './approval';
 import { readApproval, readPhaseName, type Approval, type SealLevel } from './approval-record';
 import { branchRecord, forkPoint, verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
+import { unreadableRegistry } from './protocol';
 import { detailsFor, type ReasonDetail } from './reasons';
 import { readRetroRecord, writeRetroRecord, type AuditWarning } from './store';
 import { bytesDigest } from './write-policy';
@@ -166,6 +167,8 @@ export function branchCycle(cwd: string, mergeBase: string, head: string): Branc
         } catch {
             broken = true;
         }
+        // Solo una ejecución que negoció el protocolo crea obligaciones; la otra ni siquiera se puede sellar.
+        if (owner !== null && owner.pair === undefined && (approval === null || owner.abandoned !== undefined)) continue;
         // Todo sello leído vive en este checkout: tomado bajo otra ruta sigue aplicando, y la entrega lo rechaza.
         if (approval !== null) {
             const reachable = isAncestor(root, approval.commit, head);
@@ -182,7 +185,7 @@ export function branchCycle(cwd: string, mergeBase: string, head: string): Branc
             if (named()) abandoned.push({ runId, at: owner.abandoned.at });
         } else if (broken) {
             if (tied()) lost = { kind: 'lost', runId, closed };
-        } else if (owner?.pair !== undefined && owner.state !== 'closed' && named()) unsealed = runId;
+        } else if (owner !== null && owner.state !== 'closed' && named()) unsealed = runId;
     }
     if (unsealed !== null) return { kind: 'unsealed', runId: unsealed };
     const dropped = abandoned.find((run) => superseding < Date.parse(run.at));
@@ -199,9 +202,9 @@ export type Closure =
 const OPEN_AND_SEAL = 'open a run with `awm cycle open --flow <id>`, bind it, take the change through QA, seal and close it';
 
 /**
- * Lo que la rama entrega respecto de `mergeBase` y el diff de QA de la ejecución no trae: lo que quedó como
- * estaba en su base aunque la base de entrega lo cambiara. Compara el sello con el candidato, desde donde el
- * commit sellado se separa de la entrega. `null` si Git no puede compararlos.
+ * Lo que la rama entrega respecto de `mergeBase` y el diff que QA leyó no trae: ocurre cuando la base de
+ * entrega avanzó sobre la rama después del sello y el resto de ella deshizo parte de lo tomado. Compara el
+ * sello con el candidato, desde donde el commit sellado se separa de la entrega. `null` si Git no puede compararlos.
  */
 function unseenPaths(root: string, approval: Approval, mergeBase: string): string[] | null {
     const from = runGit(root, ['merge-base', mergeBase, approval.commit])?.trim();
@@ -224,27 +227,29 @@ export function branchClosure(root: string, mergeBase: string, head: string, opt
     if (cycle.kind === 'none') {
         if (options.requireSeal !== true) return null;
         // Sin nada por delante de la base ninguna ejecución puede cubrir: lo que falta es decir desde dónde.
-        return refused('cycle-not-sealed', 'no sealed run of this checkout covers this branch', mergeBase === head
+        const remedy = mergeBase === head
             ? 'HEAD is not ahead of the delivery base, so no run can cover anything here: pass `--base <ref>` naming the commit the work starts from'
             : `${OPEN_AND_SEAL} (with a registry that declares quality-evidence/v1 installed); `
-                + 'or declare the change with the `Change-Record: none` trailer on every commit of the branch');
+                + 'or declare the change with the `Change-Record: none` trailer on every commit of the branch';
+        const unreadable = unreadableRegistry();
+        return refused('cycle-not-sealed', 'no sealed run of this checkout covers this branch', unreadable === null ? remedy : `${unreadable}; or ${remedy}`);
     }
     const { runId } = cycle;
     const close = `\`awm cycle finish --run ${runId} --phase close\``;
-    // Cubrir el candidato (enmienda A1, punto 1): su QA revisó lo que cambió desde la base de la ejecución, y nada más.
+    // Cubrir el candidato (enmienda A1, punto 1): su QA leyó lo que cambió desde la base que anota el sello, y nada más.
     if (cycle.kind === 'sealed') {
         const reviewAgain = `${cycle.closed ? '' : `close this run with ${close}, then `}open a run with \`awm cycle open --flow <id> --base ${mergeBase}\`, `
             + 'bind it, take the change through QA, seal and close it';
         if (!isAncestor(root, cycle.approval.base, mergeBase)) {
             const missed = (runGit(root, ['rev-list', '--abbrev-commit', `${mergeBase}..${cycle.approval.base}`, '--']) ?? '').split('\n').filter(Boolean);
             const named = missed.length === 0 ? 'commits' : `${missed.length} commit(s) (${listed(missed)})`;
-            return refused('cycle-not-sealed', `run ${runId} started at ${cycle.approval.base.slice(0, 12)}, after the merge base ${mergeBase.slice(0, 12)} `
+            return refused('cycle-not-sealed', `QA of run ${runId} read from ${cycle.approval.base.slice(0, 12)}, after the merge base ${mergeBase.slice(0, 12)} `
                 + `with the delivery base: ${named} of this branch were never reviewed`, reviewAgain);
         }
         const unseen = unseenPaths(root, cycle.approval, mergeBase);
         if (unseen === null) return refused('cycle-not-deliverable', `what run ${runId} reviewed cannot be compared with this branch`, reviewAgain);
         if (unseen.length > 0) {
-            return refused('cycle-not-sealed', `${unseen.length} path(s) of this branch are as they were when run ${runId} started, so its QA never saw them change: `
+            return refused('cycle-not-sealed', `${unseen.length} path(s) of this branch are as they were where QA of run ${runId} read from, so it never saw them change: `
                 + listed(unseen.map(esc)), reviewAgain);
         }
     }

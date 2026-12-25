@@ -8,7 +8,8 @@ import { flowFromEvents } from '../../../src/core/audit/flow-events';
 import { readRun } from '../../../src/core/audit/read';
 import { buildEvent, serializeEvent } from '../../../src/core/audit/schema';
 import { acceptPolicy, proposePolicy } from '../../../src/core/evidence/write-policy';
-import { flowStepStatus, projectFlow } from '../../../src/core/process/flow-selection';
+import { flowDigest, validateFlowDefinition } from '../../../src/core/process/flow-index';
+import { FLOW_SNAPSHOT_SCHEMA, flowStepStatus, projectFlow } from '../../../src/core/process/flow-selection';
 import {
     accreditReview, accreditReviews, closeCycle, makeNativeRepo, makeSealedRepo, runCli, type NativeRepo, type TestFlow,
 } from '../../helpers/native-fixture';
@@ -135,7 +136,28 @@ describe('both QA tracks stay required', () => {
         expect(seal()).toEqual(['verdicts-missing']);
     });
 
-    // Guard: the consumption of verdicts already refuses a record that is not what the CLI wrote.
+    it('when the flow in the record of the run is rewritten into one without a QA step', () => {
+        candidate({ id: 'development-process' });
+        const audit = path.join(repo.root, 'docs', 'awm', 'audit', `${repo.runId}.jsonl`);
+        const forged = validateFlowDefinition({ flowId: debugging.id, revision: 1, steps: debugging.steps }).flow!;
+        const lines = fs.readFileSync(audit, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as { type: string; data: Record<string, any> });
+        const open = lines.find((line) => line.type === 'run.open')!;
+        open.data.parts = 1;
+        open.data.steps = forged.steps;
+        open.data.flow = {
+            schema: FLOW_SNAPSHOT_SCHEMA, flowId: forged.flowId, state: 'selected', revision: forged.revision, digest: flowDigest(forged),
+            source: 'registry', exceptions: [], decisions: [], diagnostics: [],
+        };
+        fs.writeFileSync(audit, lines.map((line) => `${JSON.stringify(line)}\n`).join(''));
+        // The forged record reads as a flow that would ask for one review only.
+        expect(flowFromEvents(readRun(repo.root, repo.runId).events)!.flowId).toBe(debugging.id);
+        repo.git('commit', '-q', '-am', 'chore: record');
+        oneReview(repo.root, repo.runId);
+
+        expect(seal()).toEqual(['verdicts-missing']);
+    });
+
+    // Guard: a route fact appended after open cannot take the step off either.
     it('never seals when a line forged into the record of the run rules the QA step out', () => {
         candidate(withQa('qa.required'));
         const audit = path.join(repo.root, 'docs', 'awm', 'audit', `${repo.runId}.jsonl`);
