@@ -1228,6 +1228,35 @@ describe('awm change new after the QA seal', () => {
         expect(cycle.spawned()).toBe(0);
     });
 
+    test.each([['closed', true], ['open', false]])('never falls back to a receipt for HEAD once history drops the sealed commit of a %s run', (_state, closed) => {
+        make();
+        if (closed) {
+            closeCycle(cycle);
+            cycle.git('reset', '-q', '--soft', 'main');
+            cycle.git('commit', '-q', '-m', 'feat: squashed');
+        } else cycle.git('commit', '-q', '--amend', '--allow-empty', '-m', 'feat: amended');
+
+        const refused = create();
+
+        refusal(refused, 'history-rewritten');
+        expect(refused.stderr).toContain(closed ? 'awm cycle open' : `awm cycle reopen --run ${cycle.runId}`);
+    });
+
+    test('a later branch is not held by a cycle that was already merged by squash', () => {
+        make();
+        closeCycle(cycle);
+        cycle.git('checkout', '-q', 'main');
+        cycle.git('merge', '-q', '--squash', 'feat/x');
+        cycle.git('commit', '-q', '-m', 'feat: delivered');
+        cycle.git('checkout', '-q', '-B', 'feat/x');
+        cycle.put('src/next.ts', 'export const next = 1;\n');
+        cycle.git('add', '--', 'src/next.ts');
+        cycle.git('commit', '-q', '-m', 'feat: next');
+
+        // No cycle governs this branch: the historic rules apply.
+        expect(create().stderr).toMatch(/^receipt-missing: no valid sensor receipt for HEAD/);
+    });
+
     test('never falls back to a receipt for HEAD while the seal of the branch is lost or missing', () => {
         make();
         closeCycle(cycle);

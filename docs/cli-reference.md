@@ -1323,7 +1323,7 @@ Failures (all exit `2`, with a `remedy:` line when there is one):
 | `no-commits`, `no-conventional-commits` | No commit outside `docs/changes/`, or none with a `type(scope): subject` subject; a type is never invented. |
 | `tree-dirty` | Uncommitted changes outside `docs/changes/`; commit your work, then run full-gate `awm sensors run` (cache may reuse unchanged sensors). |
 | `receipt-missing`, `receipt-invalid` | No valid receipt for HEAD; commit your work, then run full-gate `awm sensors run` (cache may reuse unchanged sensors). |
-| `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost` | The branch has a quality cycle that is not sealed, not closed, no longer deliverable as sealed (reasons and paths listed) or whose seal is lost; the remedy names the next command. A receipt for HEAD is never used instead. |
+| `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost`, `history-rewritten` | The branch has a quality cycle that is not sealed, not closed, no longer deliverable as sealed (reasons and paths listed), whose seal is lost or whose sealed commit was rebased or squashed away; the remedy names the next command. A receipt for HEAD is never used instead. |
 | `not-certified` | The cycle was sealed with the limitation `not_certified`: there is no certified record. |
 | `record-exists` | A record for that slug exists under any date; use `--refresh`. |
 | `record-missing`, `record-ambiguous`, `record-invalid`, `record-changed` | `--refresh` found no record, several, an unparseable one, or the file changed while it was being refreshed (run again). |
@@ -1382,7 +1382,7 @@ What is checked, in this order (the checks that read record fields run only once
 | `derived-mismatch` | `type`, `scope`, `semver`, `breaking` or `modules` differ from what git derives now; one diagnostic per field, showing both values. |
 | `verification-commit-foreign` | `verification.commit` is neither HEAD nor an ancestor of it. |
 | `code-changed-after-verification` | Anything outside `docs/changes/` changed after `verification.commit` (up to 20 paths listed). Remedy: full-gate `awm sensors run`, then `awm change new <slug> --refresh`. Does not apply to a record added under a quality cycle on the machine that holds it (next rows). |
-| `verification-not-sealed-commit`, `cycle-not-closed`, `cycle-not-deliverable`, `not-certified`, `seal-lost`, `cycle-not-sealed` | A record added under a quality cycle must verify the sealed commit of a closed, certified and still deliverable run. |
+| `verification-not-sealed-commit`, `cycle-not-closed`, `cycle-not-deliverable`, `not-certified`, `seal-lost`, `cycle-not-sealed`, `history-rewritten` | A record added under a quality cycle must verify the sealed commit of a closed, certified and still deliverable run. |
 | `record-commit-not-exclusive`, `changes-after-record`, `audit-notice` | Under a quality cycle: the record is committed alone, nothing outside `docs/changes/` changes afterwards, and the notice about the run record appears exactly once. |
 | `receipt-missing`, `receipt-invalid`, `verification-mismatch`, `verification-not-passing` | `--strict` only: no valid receipt for `verification.commit`, the receipt differs from the record's `verification`, or its verdict is not `pass`. |
 | `too-many-records`, `diagnostics-truncated` | Output bounds: 50 records per run, 20 diagnostics per record. |

@@ -104,6 +104,7 @@ export type BranchCycle =
     | { kind: 'none' }
     | { kind: 'unsealed'; runId: string }
     | { kind: 'lost'; runId: string }
+    | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean }
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
 
 /** El commit pertenece a `mergeBase..head` (el propio merge-base cuenta: una corrida se abre sobre él). */
@@ -123,9 +124,18 @@ function ownsBroken(root: string, runId: string, mergeBase: string, head: string
 }
 
 /**
+ * El commit sellado ya no está en la historia, pero el trabajo de la ejecución sigue en esta rama:
+ * sigue abierta aquí, o la rama añade su registro. Tras fundirlo en la base ya no la retiene.
+ */
+function carriedWithoutItsCommit(root: string, runId: string, mergeBase: string, head: string): boolean {
+    const present = (commit: string): boolean => runGit(root, ['cat-file', '-e', `${commit}:${auditPath(runId)}`]) !== null;
+    return boundRunsAt(root).some((run) => run.runId === runId) || (present(head) && !present(mergeBase));
+}
+
+/**
  * Qué ejecución gobierna la entrega de la rama `mergeBase..head` en este checkout: la sellada más
- * reciente cuyo commit está en el rango; si no, una con el sello perdido; si no, una abierta bajo el
- * protocolo y aún sin sellar. Sin estado local no hay ninguna (límite local de §6.4).
+ * reciente cuyo commit está en el rango; si no, una cuyo commit sellado se perdió de la historia o
+ * con el sello perdido; si no, una abierta bajo el protocolo y aún sin sellar. Sin estado local no hay ninguna (límite local de §6.4).
  */
 export function branchCycle(checkout: string, mergeBase: string, head: string): BranchCycle {
     // La ruta con la que se selló: Git puede escribir la misma carpeta de otra forma.
@@ -134,6 +144,7 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
     const names = fs.existsSync(cycles) ? fs.readdirSync(cycles).filter(isRunId).sort() : [];
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
     let lost: string | null = null;
+    let rewritten: { runId: string; approval: Approval; closed: boolean } | null = null;
     for (const runId of names) {
         try {
             const phase = readPhaseName(root, runId);
@@ -142,15 +153,18 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
                 if ((phase === 'sealed' || phase === 'closed') && ownsBroken(root, runId, mergeBase, head)) lost = runId;
                 continue;
             }
-            if (approval.rootDigest === rootDigest(root) && isAncestor(root, approval.commit, head) && !isAncestor(root, approval.commit, mergeBase)) {
-                sealed.push({ runId, approval, closed: phase === 'closed' });
-            }
+            if (approval.rootDigest !== rootDigest(root)) continue;
+            const found = { runId, approval, closed: phase === 'closed' };
+            if (!isAncestor(root, approval.commit, head)) {
+                if (carriedWithoutItsCommit(root, runId, mergeBase, head)) rewritten = found;
+            } else if (!isAncestor(root, approval.commit, mergeBase)) sealed.push(found);
         } catch {
             if (ownsBroken(root, runId, mergeBase, head)) lost = runId;
         }
     }
     const newest = sealed.sort((left, right) => left.approval.sealedAt.localeCompare(right.approval.sealedAt)).at(-1);
     if (newest !== undefined) return { kind: 'sealed', ...newest };
+    if (rewritten !== null) return { kind: 'rewritten', ...rewritten };
     if (lost !== null) return { kind: 'lost', runId: lost };
     const open = boundRunsAt(root).find(({ runId, base }) => pinnedPair(root, runId) !== null && openedInRange(root, base, mergeBase, head));
     return open === undefined ? { kind: 'none' } : { kind: 'unsealed', runId: open.runId };
@@ -174,6 +188,11 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
     if (cycle.kind === 'lost') {
         return refused('seal-lost', `the seal of run ${runId} is lost or unreadable`,
             `run \`awm cycle reopen --run ${runId}\` to return to execution and QA; a closed run needs a new one (\`awm cycle open --flow <id>\`)`);
+    }
+    if (cycle.kind === 'rewritten') {
+        return refused('history-rewritten', `the commit run ${runId} sealed (${cycle.approval.commit.slice(0, 12)}) is no longer part of this branch`,
+            cycle.closed ? 'open a new run with `awm cycle open --flow <id>` and take the change through QA again'
+                : `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`);
     }
     if (cycle.approval.level === 'limited') {
         return refused('not-certified', `run ${runId} was sealed with the limitation not_certified, so there is no certified record`,
