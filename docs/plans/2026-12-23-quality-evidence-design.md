@@ -7,12 +7,21 @@ Base documental v1.10. CLI `adaea71` (9.24.3) y baseline registry `9b02dcb`. Los
 
 ## Decisiones del propietario · 23-12-2026
 
-Enmienda de la auditoría de `e987d84` a la base v1.10. Estas decisiones prevalecen sobre las propuestas anteriores. B1–B8 e I1–I5 son referencias de auditoría dentro de los 67 IDs, sin crear requisitos con otro dueño.
+Enmienda de la auditoría de `e987d84` a la base v1.10. Estas decisiones prevalecen sobre las propuestas anteriores. B1–B8 e I1–I5 son referencias de auditoría dentro de los 67 IDs de la base, sin crear requisitos con otro dueño. La enmienda del 25-12 agrega EJE-07 y deja 68.
 
 1. **Permisos de guías.** El CLI propone `docs/awm/workflow.json` antes de QA. El propietario aprueba una vez por repositorio. Sin política explícita no se infiere permiso.
 2. **Certificación.** Los proyectos `opt-out` o `native-gate` pueden sellar y cerrar con limitación visible `not_certified`. Se mantiene R8. Un proyecto con sensores aplicables sigue necesitando su recibo completo.
 3. **Dictamen nativo.** Se admite un recibo local del controlador vinculado al candidato. Se conserva el nivel de garantía por proveedor. Una afirmación del agente o la mera presencia del subagente no prueban el resultado. Un hook con dictamen correlacionado se evalúa según la sección 3.2.
 4. **PRO-03.** Fuera de alcance imponer controles externos en CI. AWM no impide un merge ajeno al CLI. Las pruebas de aceptación del producto en el registry no son una regla de integración para los proyectos usuarios.
+
+### Enmienda · 25-12-2026 · frecuencia de la suite completa
+
+Aprobada por el propietario al ver que repetir la suite completa en cada ronda de corrección era el mayor costo observado (mediana de unos 10 minutos por ejecución en el CLI).
+
+- EJE-07 rige las instrucciones de implementador, revisores y controlador. Vive en el registry (R3); el CLI no observa las pruebas que un agente lanza por fuera de `awm` y no afirma hacerlo cumplir.
+- Los revisores conservan su juicio (EJE-05): por defecto no relanzan la suite completa; si la necesitan, la ejecutan y dicen por qué.
+- No relaja QA-04 ni CAC-04: cuando QA pide el conjunto completo, se ejecuta completo.
+- Costo aceptado: una regresión en otra zona se detecta al final, no en la ronda que la introdujo. La CI del repositorio sigue corriendo en cada push.
 
 ### Enmienda · 24-12-2026 · sin reutilización de resultados
 
@@ -45,6 +54,7 @@ Cada fila establece un comportamiento observable. Los identificadores VAL de la 
 | EJE-04 | En un slice del ciclo completo se exigirán implementación, revisión de especificación y revisión técnica en orden, con identidades distintas. Sin journal, los dictámenes se acreditan según sección 3.2. |
 | EJE-05 | La evidencia de otro rol se entregará como información y no satisfará por sí sola una obligación. Cada revisor decidirá qué ejecutar y emitirá su propio juicio. |
 | EJE-06 | Tras una corrección, se revisarán el hallazgo, dependencias y efectos. Si el riesgo supera ese límite se ampliará el examen y se renovarán los dictámenes afectados. |
+| EJE-07 | Al implementar o corregir un slice se ejecutarán sus pruebas declaradas, las afectadas por el cambio y sus sensores, no la suite completa. La suite completa se ejecutará una vez sobre el candidato que se va a sellar, y de nuevo solo si ese candidato cambia. Un cambio en código compartido entre slices la adelanta y el informe dice por qué. |
 | QA-01 | Tras el último slice, la revisión general examinará integración, arquitectura, compatibilidad, instalación, migración, rendimiento pertinente y preparación de entrega. |
 | QA-02 | Al evaluar fidelidad, Track A identificará requisitos o pruebas ausentes y comportamiento ajeno al alcance. |
 | QA-03 | En Track B se conservarán robustez y seguridad, lógica, eficacia de pruebas y, cuando proceda, fidelidad visual. Se preservará la independencia de las perspectivas. |

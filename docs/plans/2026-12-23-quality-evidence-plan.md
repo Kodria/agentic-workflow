@@ -27,7 +27,7 @@
 
 Hay un diseño y dos manifiestos seriales porque el validador exige que cada fuente esté contenida en su propia raíz. S1–S11 pertenecen a `Kodria/agentic-workflow` desde `adaea71`. R1–R4 pertenecen a `Kodria/awm-baseline-registry` desde `9b02dcb`. El anexo viaja en este PR solo para auditarlo. No realizar operaciones en un segundo repositorio desde un slice del CLI. Ningún cambio de software, release o instalación está autorizado por la mera presencia de estos documentos.
 
-1. Localizar el ID de Drive en los dos mapas. Hay 67 IDs entre ambos, incluidos VAL y PEN, con un único slice responsable de cada uno. Cada fila de Evidence da el caso discriminante en su suite. Las referencias a otro slice indican consumo, nunca propiedad duplicada.
+1. Localizar el ID de Drive en los dos mapas. Hay 68 IDs entre ambos, incluidos VAL y PEN, con un único slice responsable de cada uno. Cada fila de Evidence da el caso discriminante en su suite. Las referencias a otro slice indican consumo, nunca propiedad duplicada.
 2. Contrastar el caso con el requisito del diseño. Marcar cubierto, parcial, ausente o contradictorio. Distinguir tener diseñada la prueba de haberla ejecutado. En PEN-01 y PEN-02 distinguir los parámetros técnicos de las cuatro decisiones ya cerradas del 23-12-2026. PEN-03 conserva la dotación actual. No hay pantalla ni auditoría ejecutada por otro modelo.
 3. Comprobar en especial los límites de la tabla siguiente. Ninguna afirmación de ahorro depende de un ciclo futuro.
 
@@ -48,7 +48,7 @@ Hay un diseño y dos manifiestos seriales porque el validador exige que cada fue
 
 ## Enmiendas de auditoría sobre e987d84, 21f35b3 y ece08e8 · 23-12-2026
 
-Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs en el CLI y 14 en el registry, con un único slice responsable por ID. La matriz siguiente identifica además las dependencias de entrega. Cada caso se especifica en la sección del slice y se ejecutará durante la implementación. Las rutas son relativas a `cli/src/` salvo indicación de registry o raíz.
+Las cuatro decisiones del propietario están en el diseño. Se conservan 53 IDs en el CLI y 15 en el registry (EJE-07 se agregó el 25-12), con un único slice responsable por ID. La matriz siguiente identifica además las dependencias de entrega. Cada caso se especifica en la sección del slice y se ejecutará durante la implementación. Las rutas son relativas a `cli/src/` salvo indicación de registry o raíz.
 
 | Punto | Requisitos afectados | Responsable y archivos críticos | Comprobación discriminante |
 |---|---|---|---|

@@ -91,7 +91,7 @@ Exigir `AWM_INSTALLED_CLI_VERSION` fijada por la instalación del par, binario a
 {
   "schema": "compact-slices/v1",
   "planId": "quality-evidence-skills",
-  "requirements": ["ENT-01","DIS-01","DIS-02","PLN-03","EJE-03","EJE-04","QA-01","QA-02","QA-03","VAL-10","PEN-03","DOC-01","DOC-02","RET-05"],
+  "requirements": ["ENT-01","DIS-01","DIS-02","PLN-03","EJE-03","EJE-04","EJE-07","QA-01","QA-02","QA-03","VAL-10","PEN-03","DOC-01","DOC-02","RET-05"],
   "sources": [
     {"id":"SRC-R1","path":"skills/development-process/SKILL.md","locator":"# Development Process","fact":"El orquestador conserva la decisión humana y la detección de estado. El acceso directo también necesita comprobar vigencia."},
     {"id":"SRC-R2","path":"skills/writing-plans/SKILL.md","locator":"# Writing Plans","fact":"Las cinco secciones y la forma de los manifiestos son contratos de autoría. La selección de riesgo debe preceder al despacho."},
@@ -117,7 +117,7 @@ Exigir `AWM_INSTALLED_CLI_VERSION` fijada por la instalación del par, binario a
   "slices": [
     {"id":"R1","title":"Rutas, arranque y alternativas de depuración","requirements":["ENT-01"],"dependsOn":[],"sectionAnchor":"slice-r1","sources":["SRC-R1","SRC-START","SRC-BIND"],"redCommands":["CMD-R16","CMD-R19"],"greenCommands":["CMD-R16","CMD-R19"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},
     {"id":"R2","title":"Diseño verificable y pruebas proporcionadas","requirements":["DIS-01","DIS-02","PLN-03"],"dependsOn":["R1"],"sectionAnchor":"slice-r2","sources":["SRC-R2"],"redCommands":["CMD-R16","CMD-R15"],"greenCommands":["CMD-R16","CMD-R15"],"reviewEvidence":["specification","code-quality"],"risk":"bounded","fallback":["ambiguous"]},
-    {"id":"R3","title":"TDD y revisión independiente de alcance preciso","requirements":["EJE-03","EJE-04","QA-01","QA-02","QA-03","VAL-10","PEN-03"],"dependsOn":["R2"],"sectionAnchor":"slice-r3","sources":["SRC-R3","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-R15","CMD-R16","CMD-INSTALLED"],"greenCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-R15","CMD-R16","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
+    {"id":"R3","title":"TDD y revisión independiente de alcance preciso","requirements":["EJE-03","EJE-04","EJE-07","QA-01","QA-02","QA-03","VAL-10","PEN-03"],"dependsOn":["R2"],"sectionAnchor":"slice-r3","sources":["SRC-R3","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-R15","CMD-R16","CMD-INSTALLED"],"greenCommands":["CMD-R2A","CMD-R13","CMD-R20","CMD-R15","CMD-R16","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["uncertain-cross-cutting-impact"]},
     {"id":"R4","title":"Documentación, retro y cierre sin recertificación","requirements":["DOC-01","DOC-02","RET-05"],"dependsOn":["R3"],"sectionAnchor":"slice-r4","sources":["SRC-R4","SRC-INSTALLED","SRC-CI","SRC-STITCH"],"redCommands":["CMD-R17","CMD-R18","CMD-R15","CMD-R16","CMD-R20","CMD-INSTALLED"],"greenCommands":["CMD-R17","CMD-R18","CMD-R15","CMD-R16","CMD-R20","CMD-INSTALLED"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}
   ],
   "closureCommands": ["CMD-R16","CMD-R19","CMD-R15","CMD-R2A","CMD-R13","CMD-R20","CMD-R17","CMD-R18","CMD-INSTALLED"]
@@ -233,7 +233,9 @@ assert.equal(publicSlice.risk, "full-context")
 
 Asignar un alcance distinto a cada rol a través de una sola cápsula canónica. S5, S6 y S8 proporcionan hechos reutilizables. S9 sella el resultado final después del retiro autorizado.
 
-**Responsabilidad** EJE-03, EJE-04, QA-01, QA-02, QA-03, VAL-10, PEN-03.
+**Responsabilidad** EJE-03, EJE-04, EJE-07, QA-01, QA-02, QA-03, VAL-10, PEN-03.
+
+**EJE-07 · frecuencia de la suite completa (enmienda 25-12).** En `implementer-prompt.md` y `review-cycle-v1.md` pedir, al implementar y en cada ronda de corrección, las pruebas declaradas del slice, las afectadas y `awm sensors run --slice`; no la suite completa. En `post-implementation-qa` pedirla una vez sobre el candidato que se va a sellar y repetirla solo si ese candidato cambia. Un cambio en código compartido entre slices la adelanta y el informe nombra la causa. Las plantillas de revisor no la piden por defecto; el revisor que la ejecute dice por qué. Es una regla de instrucciones: el CLI no la impone.
 
 **Archivos** `skills/{subagent-driven-development,executing-plans,test-driven-development,requesting-code-review,post-implementation-qa}/SKILL.md`, `skills/subagent-driven-development/{implementer-prompt,spec-reviewer-prompt,code-quality-reviewer-prompt}.md`, `skills/subagent-driven-development/references/review-cycle-v1.md`, `skills/requesting-code-review/code-reviewer.md`, `skills/post-implementation-qa/deep-review-prompt.md`, `tests/{r2a-review-cycle-contract,r13-role-evidence-capsule-contract,r15-compact-slices-contract,r16-compact-only-contract,r20-slice-cost-control-contract}.test.mjs`, `skills/finishing-a-development-branch/SKILL.md`, `tests/r16-compact-only-cli-acceptance.mjs`, `tests/installed-admission-acceptance.mjs`, `.github/workflows/validate.yml`.
 
@@ -278,6 +280,7 @@ Fuentes SRC-R3, SRC-INSTALLED, SRC-CI, SRC-STITCH. Ejecutar los scripts del mani
 |---|---|---|
 | EJE-03 | `causal red` · CMD-R20 | Fallo de instalación no cuenta como RED de comportamiento. |
 | EJE-04 | `review order` · CMD-R2A y CMD-INSTALLED | No aceptar dictámenes del implementador ni calidad antes de especificación. |
+| EJE-07 | `full suite once` · CMD-R2A | Un encargo de implementación o corrección que pida la suite completa rompe la prueba; el recorrido de QA sin ella sobre el candidato también. |
 | QA-01 | `integration review` · CMD-R2A | Examinar integración y rendimiento pertinente. Exigir una medición de la repetición costosa entre slices. |
 | QA-02 | `fidelity matrix` · CMD-R13 | Track A recibe todos los IDs y detecta requisito sin verificación y trabajo extra. |
 | QA-03 | `lens independence` · CMD-R2A | Se conservan robustez y seguridad en todos los casos y visual solo con evidencia aplicable. |
