@@ -330,7 +330,7 @@ function checkCursorSettingsEntry(settingsPath: string, scriptsDir: string, disa
     } catch {
         return { ok: false, detail: 'hooks.json is not valid JSON' };
     }
-    if (parsed.version !== 1) {
+    if (parsed?.version !== 1) {
         return { ok: false, detail: 'hooks.json version is not 1' };
     }
     const events = activeEvents(disableDeferred);
@@ -444,7 +444,7 @@ export function uninstallCursorHook(agent: 'cursor'): UninstallResult {
 export function mergeCursorEntryCommand(config: { settingsPath: string; scriptsDir: string }): void {
     let current: Record<string, any>;
     try { current = readStrictJson(config.settingsPath); } catch { return; }
-    const entries: unknown[] = Array.isArray(current.hooks?.sessionStart) ? current.hooks.sessionStart : [];
+    const entries: unknown[] = Array.isArray(current?.hooks?.sessionStart) ? current.hooks.sessionStart : [];
     if (!entries.some((entry) => isAwmCursorEntry(entry, config.scriptsDir, 'sessionStart'))) return;
     const declared: unknown = current.hooks.subagentStop;
     if (declared !== undefined && !Array.isArray(declared)) return;

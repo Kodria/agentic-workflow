@@ -300,7 +300,7 @@ export function uninstallCodexHook(agent: 'codex'): UninstallResult {
 export function mergeCodexEntryCommand(config: { settingsPath: string; scriptsDir: string }): void {
     let current: Record<string, any>;
     try { current = readStrictJson(config.settingsPath); } catch { return; }
-    const entries: any[] = Array.isArray(current.hooks?.SessionStart) ? current.hooks.SessionStart : [];
+    const entries: any[] = Array.isArray(current?.hooks?.SessionStart) ? current.hooks.SessionStart : [];
     const group = entries.find((entry) => isAwmCodexEntry(entry, config.scriptsDir));
     if (!group || group.hooks.some((hook: any) => hook?.command === CODEX_ENTRY_COMMAND)) return;
     group.hooks.push({ type: 'command', command: CODEX_ENTRY_COMMAND });

@@ -50,6 +50,21 @@ describe('resyncInstalledHooks', () => {
         else process.env.AWM_HOME = originalAwmHome;
     });
 
+    it.each(['null', '{"hooks":null}'])('a hooks.json holding %s is not an installation: it is left alone', (content) => {
+        writeRegistry('#!/usr/bin/env bash\n');
+        const files = ['.codex', '.cursor'].map((directory) => path.join(tmpHome, directory, 'hooks.json'));
+        for (const file of files) {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, content);
+        }
+
+        const { resyncInstalledHooks } = require('../../../src/commands/hooks/resync');
+        const results = resyncInstalledHooks(tmpRegistry, ['codex', 'cursor']);
+
+        expect(results).toEqual([{ agent: 'codex', action: 'not-installed' }, { agent: 'cursor', action: 'not-installed' }]);
+        expect(files.map((file) => fs.readFileSync(file, 'utf8'))).toEqual([content, content]);
+    });
+
     it('refreshes stale COPIED hook scripts when the settings entry is present', () => {
         writeRegistry('#!/usr/bin/env bash\necho "NEW VERSION"');
         const scriptsDir = path.join(tmpHome, '.awm/hooks');
