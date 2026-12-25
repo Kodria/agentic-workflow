@@ -102,7 +102,8 @@ describe('compact lifecycle proof and unused bootstrap archival', () => {
     });
 
     // S9: the seal's own marker keeps the execution identity; it must not read as an altered binding.
-    test.each([['sealed', 'continue'], ['active', 'custody']])('a phase marker on the admitted plan of a %s cycle gives %s', async (phase, expected) => {
+    // An unreadable state freezes as `recovery`, which proves no seal: it does not cover the marker.
+    test.each([['sealed', 'continue'], ['active', 'custody'], ['bogus', 'custody']])('a phase marker on the admitted plan of a %s cycle gives %s', async (phase, expected) => {
         const generation = beginGeneration(repo, 'main');
         const supervisor = new Supervisor(repo, 'main', { ...DEFAULT_SUPERVISOR_CONFIG, tickMs: 10 }, () => {}, undefined,
             async () => ({ state: 'admitted', planState: 'valid', executionMode: 'desatendido', journal: 'current', currentness: 'current', sensors: 'pass', diagnostics: [] }));

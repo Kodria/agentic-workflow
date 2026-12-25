@@ -16,6 +16,8 @@ import { verifyDelivery } from '../../../src/core/evidence/delivery';
 import { applyPatch } from '../../../src/core/evidence/post-qa';
 import { makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
 
+const posixTest = process.platform === 'win32' ? it.skip : it;
+
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'];
 const ORIGINAL = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 let saved: Record<string, string | undefined> = {};
@@ -418,6 +420,12 @@ describe('workflow policy and write boundary (local markdown)', () => {
         expect(read('docs/guide.md')).toBe('guide');
         writeAuthorized(repo.root, ['docs/guide.md'], 'docs/guide.md', 'new', digest('guide'));
         expect(read('docs/guide.md')).toBe('new');
+    });
+
+    posixTest('never rewrites an executable destination', () => {
+        fs.chmodSync(path.join(repo.root, 'docs', 'guide.md'), 0o755);
+        expect(() => writeAuthorized(repo.root, ['docs/guide.md'], 'docs/guide.md', 'new', digest('guide'))).toThrow(/executable/);
+        expect(read('docs/guide.md')).toBe('guide');
     });
 
     it.each(['docs/api.md', 'src/app.ts', '../outside.md', 'docs/GUIDE.md'])('refuses %s, which is not a destination', (name) => {

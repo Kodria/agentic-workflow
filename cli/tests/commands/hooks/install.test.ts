@@ -422,6 +422,14 @@ describe('entry receipt hook adapters (ENT-02)', () => {
         expect(computeHookStatus('claude-code').checks.entryCapture).toMatchObject({ ok: false });
     });
 
+    it('fresh session: an event that would be accepted is refused once it is over the size limit', () => {
+        const env = f.hookEnv('session-a');
+        const { MAX_HOST_EVENT_BYTES } = require('../../../src/commands/hooks/entry');
+        const padded = { ...f.event('session-a'), padding: 'x'.repeat(MAX_HOST_EVENT_BYTES) };
+        expect(record('claude-code', padded, env)).toEqual({ status: 'rejected', reason: 'host event is not bounded JSON' });
+        expect(verify('session-a')).toMatchObject({ accepted: false, reason: 'receipt-missing' });
+    });
+
     it('fresh session: neither resuming nor exporting a variable renews the receipt', () => {
         const env = f.hookEnv('session-a');
         expect(record('claude-code', f.event('session-a'), env).status).toBe('issued');

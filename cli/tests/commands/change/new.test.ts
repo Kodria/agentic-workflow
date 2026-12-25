@@ -12,7 +12,8 @@ import { loadFrontmatter, splitRecord } from '../../../src/core/changes/parse';
 import * as renderModule from '../../../src/core/changes/render';
 import * as validateShape from '../../../src/core/changes/validate-shape';
 import { validateRecordShape } from '../../../src/core/changes/validate-shape';
-import { applyRecord } from '../../../src/core/evidence/finish';
+import { applyRecord, branchCycle } from '../../../src/core/evidence/finish';
+import { approvalDigest, type Approval } from '../../../src/core/evidence/approval-record';
 import { MAX_RECORD_BYTES, PENDING_MARKER, type DerivedFields, type Verification } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
 import { programName } from '../../helpers/program-name';
@@ -1449,6 +1450,18 @@ describe('awm change new after the QA seal', () => {
             commit('again.txt', 'feat: again');
             expect(create().stderr).toMatch(/^receipt-missing:/);
         });
+    });
+
+    test('a seal taken in another checkout does not govern the delivery of this one', () => {
+        make();
+        const base = cycle.git('merge-base', 'main', 'HEAD');
+        const head = cycle.git('rev-parse', 'HEAD');
+        expect(branchCycle(cycle.root, base, head)).toMatchObject({ kind: 'sealed', runId: cycle.runId });
+        const file = path.join(cycle.root, '.awm', 'evidence', 'cycles', cycle.runId, 'approval.json');
+        const { digest: _digest, ...body } = { ...JSON.parse(fs.readFileSync(file, 'utf8')) as Approval, rootDigest: `sha256:${'0'.repeat(64)}` };
+        fs.writeFileSync(file, `${JSON.stringify({ ...body, digest: approvalDigest(body as Omit<Approval, 'digest'>) })}\n`);
+
+        expect(branchCycle(cycle.root, base, head).kind).not.toBe('sealed');
     });
 
     describe('cycle apply --phase record', () => {
