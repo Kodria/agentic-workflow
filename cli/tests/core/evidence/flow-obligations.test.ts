@@ -13,6 +13,7 @@ import { FLOW_SNAPSHOT_SCHEMA, flowStepStatus, projectFlow } from '../../../src/
 import {
     accreditReview, accreditReviews, closeCycle, makeNativeRepo, makeSealedRepo, runCli, type NativeRepo, type TestFlow,
 } from '../../helpers/native-fixture';
+import { PLAN, PLAN_FILES } from '../../helpers/capsule-fixture';
 
 let repo: NativeRepo;
 afterEach(() => { repo.cleanup(); });
@@ -176,5 +177,54 @@ describe('both QA tracks stay required', () => {
         oneReview(repo.root, repo.runId);
 
         expect(seal()).not.toBe('sealed');
+    });
+});
+
+// S9 (QA-05, VAL-03): an obligation is of one phase. Only a review of the QA phase over the whole branch covers QA.
+describe('the phase and scope of a QA obligation', () => {
+    const full = { id: 'development-process' };
+    const track = (role: string, over: Partial<Parameters<typeof accreditReview>[2]> = {}): void => accreditReview(repo.root, repo.runId, { role, ...over });
+
+    it('is not covered by reviews of the build phase, whatever scope they name', () => {
+        candidate(full);
+        for (const [scope, round] of [['S1', 1], ['qa', 2]] as const) {
+            for (const role of ['fidelity', 'quality-lens', 'security']) track(role, { phase: 'build', scope, round });
+            expect(seal()).toEqual(['verdicts-missing']);
+        }
+        track('fidelity');
+        expect(seal()).toEqual(['verdicts-missing']);
+        track('quality-lens');
+        expect(seal()).toBe('sealed');
+    });
+
+    it('is not covered by a review of one slice of the plan', () => {
+        candidate(full);
+        for (const [file, content] of Object.entries(PLAN_FILES)) {
+            fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, file), content);
+        }
+        repo.git('add', '-A', '--', 'docs', 'src');
+        repo.git('commit', '-q', '-m', 'docs: plan');
+        const planned = (): unknown => {
+            const outcome = sealCycle(repo.root, repo.runId, { plan: PLAN });
+            return outcome.status === 'sealed' ? 'sealed' : outcome.reasons;
+        };
+        track('fidelity', { scope: 'S1' });
+        track('quality-lens', { scope: 'S2' });
+        expect(planned()).toEqual(['verdicts-missing']);
+        track('fidelity', { scope: 'branch' });
+        track('quality-lens', { scope: 'branch' });
+        expect(planned()).toBe('sealed');
+    });
+
+    it('keeps a rejection until a review of the same obligation resolves it', () => {
+        candidate(full);
+        track('fidelity');
+        track('quality-lens', { result: 'changes-requested' });
+        // Same role, lens, scope and candidate, another phase.
+        track('quality-lens', { phase: 'build', round: 2 });
+        expect(seal()).toEqual(['verdict-blocker', 'verdicts-missing']);
+        track('quality-lens', { round: 3 });
+        expect(seal()).toBe('sealed');
     });
 });

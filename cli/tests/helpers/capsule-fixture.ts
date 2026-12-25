@@ -42,6 +42,14 @@ const DESIGN = [
     '| QA-99 | Clause that belongs to the second slice. |', '',
 ].join('\n');
 
+/** The plan and the sources its manifest names. */
+export const PLAN_FILES: Record<string, string> = {
+    [PLAN]: planText(),
+    'docs/design.md': DESIGN,
+    'docs/history/unrelated-history.md': 'unrelated history\n',
+    'src/dep.ts': 'export const dep = 1;\n',
+};
+
 const KERNEL_INDEX = {
     schema: 1, kernelFiles: ['AGENTS.md'], maxFixedBytes: 40000,
     entries: [
@@ -70,10 +78,7 @@ export function makeCapsuleRepo(options: { kernel?: boolean; files?: Record<stri
         fs.writeFileSync(full, content);
     };
     const base = repo.commit({
-        [PLAN]: planText(),
-        'docs/design.md': DESIGN,
-        'docs/history/unrelated-history.md': 'unrelated history\n',
-        'src/dep.ts': 'export const dep = 1;\n',
+        ...PLAN_FILES,
         'src/feature.ts': "import { dep } from './dep';\nexport const feature = dep;\n",
         'src/consumer.ts': "import { dep } from './dep';\nexport const consumer = dep;\n",
         ...(options.kernel === false ? {} : KERNEL_FILES),

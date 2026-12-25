@@ -1387,14 +1387,18 @@ a worktree`). In order:
      whose applicability is unknown (an approved project exception on that step
      changes nothing), and a flow that cannot be reconstructed
      from the run record: both QA tracks, a `fidelity` review and a
-     `quality-lens` (or `security`) review, by different reviewers;
+     `quality-lens` (or `security`) review, by different reviewers, each reserved
+     with `--phase qa` and a `--scope` that is not a slice of the plan (a plan
+     without a compact manifest declares no slices);
    - any other admitted flow (for example `systematic-debugging`): at least one
      independent review of this commit (`review-missing` otherwise).
 
    Whether one review is enough is decided at `open` and kept with the run in
    `<git-common-dir>`, not read back from the versioned audit record: what that
    record says can only add obligations. An agent declaration never relaxes this. Sensors, distinct identities and the
-   order of specification and code-quality reviews are required alike. If the
+   order of specification and code-quality reviews are required alike. An
+   obligation is its phase, role, lens and scope: a rejection is only resolved
+   by a later review of that same obligation. If the
    branch has a journal in progress, `awm job gate` governs instead.
 4. `awm cycle seal --run <id>`, with `--plan` if the run does not name one yet.
 

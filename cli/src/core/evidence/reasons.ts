@@ -43,7 +43,8 @@ function nextStep(reason: string, runId: string, closed: boolean): string | unde
         'sensors-receipt-invalid': 'run `awm sensors run` again to write a new receipt',
         'sensors-manifest-unversioned': 'commit the sensor manifest and seal again',
         'sensors-mode-invalid': 'configure the sensors of this repository root (`awm sensors init`)',
-        'verdicts-missing': 'complete the fidelity and quality-lens (or security) QA reviews of this commit',
+        'verdicts-missing': 'complete the fidelity and quality-lens (or security) QA reviews of this commit, '
+            + 'reserved with `--phase qa` and a scope that is not a slice of the plan',
         'review-missing': 'complete at least one independent review of this commit',
         'run-abandoned': 'the run was abandoned and is terminal: open a new run with `awm cycle open --flow <id>` and take the change through QA again',
         'verdict-pending': 'wait for the pending review to return, or reserve a new round',

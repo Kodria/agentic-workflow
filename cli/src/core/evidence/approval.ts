@@ -22,6 +22,7 @@ import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
+import { validatePlanSnapshot } from '../plan/validate';
 import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
@@ -83,13 +84,13 @@ function reviewsOf(root: string, runId: string): DispatchRecord[] {
 }
 
 /**
- * La última reserva de cada obligación (rol, perspectiva y alcance). Manda el orden en que se
+ * La última reserva de cada obligación (fase, rol, perspectiva y alcance). Manda el orden en que se
  * reservó: tras reabrir, las rondas vuelven a empezar y el número solo desempata.
  */
 function latestByObligation(records: readonly DispatchRecord[]): DispatchRecord[] {
     const latest = new Map<string, DispatchRecord>();
     for (const record of [...records].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.round - b.round)) {
-        latest.set(`${record.role}\0${record.lens ?? ''}\0${record.scope}`, record);
+        latest.set(`${record.phase ?? ''}\0${record.role}\0${record.lens ?? ''}\0${record.scope}`, record);
     }
     return [...latest.values()];
 }
@@ -110,11 +111,20 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
     return null;
 }
 
+/** Los slices que declara el plan sellado. Un plan sin manifiesto compacto no declara ninguno. */
+function planSlices(root: string, commit: string, plan: SealedPlan | null): Set<string> {
+    const content = plan === null ? null : contentAt(root, commit, plan.ref);
+    if (content === null) return new Set();
+    const report = validatePlanSnapshot(plan!.ref, root, content);
+    return new Set(report.state === 'valid' ? report.manifest.slices.map((slice) => slice.id) : []);
+}
+
 /**
  * Sin journal rigen los recibos nativos (diseño §3.2): sobre el candidato actual, las dos pistas de QA
  * (`qaTracks`) o al menos un dictamen; ninguna obligación de QA vencida, identidades distintas y ningún bloqueo.
+ * Una pista la cubre una revisión de la fase `qa` cuyo alcance no es un slice.
  */
-function nativeVerdicts(root: string, runId: string, qaTracks: boolean): { reasons: string[]; verdicts: SealedVerdict[] } {
+function nativeVerdicts(root: string, runId: string, qaTracks: boolean, slices: ReadonlySet<string>): { reasons: string[]; verdicts: SealedVerdict[] } {
     const records = reviewsOf(root, runId);
     const reasons = new Set<string>();
     const current: DispatchRecord[] = [];
@@ -134,8 +144,9 @@ function nativeVerdicts(root: string, runId: string, qaTracks: boolean): { reaso
     }
     const implementers = new Set(records.flatMap((record) => record.implementers));
     if (current.some((record) => record.identity === null || implementers.has(record.identity))) reasons.add('identity-not-distinct');
-    const fidelity = current.filter((record) => FIDELITY.includes(record.role));
-    const quality = current.filter((record) => QUALITY_TRACK.includes(record.role));
+    const ofBranch = current.filter((record) => record.phase === 'qa' && !slices.has(record.scope));
+    const fidelity = ofBranch.filter((record) => FIDELITY.includes(record.role));
+    const quality = ofBranch.filter((record) => QUALITY_TRACK.includes(record.role));
     if (!qaTracks) {
         // Un dictamen adverso o pendiente ya dice lo que falta.
         if (current.length === 0 && reasons.size === 0) reasons.add('review-missing');
@@ -272,7 +283,7 @@ function assess(root: string, runId: string, { base, openedAt, withoutQa }: Star
     const planned = planFor(root, openedAt, options.plan, bound ?? null, journal.planRef, commit);
     const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] }
         // El registro versionado solo puede añadir: lo que relaja lo fijó la custodia al abrir.
-        : nativeVerdicts(root, runId, !withoutQa || asksForQa(flow));
+        : nativeVerdicts(root, runId, !withoutQa || asksForQa(flow), planSlices(root, commit, planned.plan));
     const sensors = sensorsFor(root, runId, commit);
     const policy = policyAt(root, commit);
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];

@@ -282,7 +282,7 @@ describe('stale verdict (VAL-03)', () => {
     repo.git('commit', '-q', '-m', 'feat: candidate');
 
     // Claude: the stop event carries the final message before the transcript has it.
-    const claude = reviewOf('fidelity');
+    const claude = reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'review', '--scope', 'branch', '--phase', 'qa', '--role', 'fidelity', '--implementer', 'parent']);
     const agent = nextAgent();
     fs.mkdirSync(path.dirname(childFile(agent)), { recursive: true });
     hook('start', agent);
