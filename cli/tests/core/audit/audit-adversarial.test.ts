@@ -8,6 +8,8 @@ import { flowFromEvents } from '../../../src/core/audit/flow-events';
 import { appendSessionEvents, bindSession, resolveSession } from '../../../src/core/audit/sessions';
 import { attributableAuditFiles, readRun } from '../../../src/core/audit/read';
 import * as custody from '../../../src/core/audit/custody';
+import { checksRequested } from '../../../src/core/audit/events';
+import { spyOnGit } from '../changes/helpers';
 import { makeNativeRepo } from '../../helpers/native-fixture';
 import { MAX_EVENTS, looksSecret, sanitizeBranch } from '../../../src/core/audit/schema';
 import { withLock } from '../../../src/core/audit/store';
@@ -624,4 +626,23 @@ describe('held records stay inside the log cap', () => {
         expect(pending).toBeGreaterThan(48);
         expect(readRun(repo.root, runId).events).toHaveLength(first + 2 + pending);
     }, 120_000);
+});
+
+// The per-edit hook asks for its checks to be recorded: where no run ever wrote a record, that costs no process.
+describe('attribution by local custody', () => {
+    it('asks Git nothing in a checkout that holds no run record', () => {
+        fs.mkdirSync(path.join(repo.root, 'src'));
+        const saved = { run: process.env.AWM_RUN_ID, session: process.env.CLAUDE_CODE_SESSION_ID };
+        delete process.env.AWM_RUN_ID;
+        delete process.env.CLAUDE_CODE_SESSION_ID;
+        const git = spyOnGit();
+        try {
+            expect(checksRequested(path.join(repo.root, 'src'), 'hook', [{ name: 'unit', result: 'pass', reason: 'unknown-inputs', process: true }])).toBe(false);
+            expect(git.calls).toEqual([]);
+        } finally {
+            git.restore();
+            if (saved.run !== undefined) process.env.AWM_RUN_ID = saved.run;
+            if (saved.session !== undefined) process.env.CLAUDE_CODE_SESSION_ID = saved.session;
+        }
+    });
 });

@@ -6,8 +6,10 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
+import path from 'path';
 import { journalDeclaresAuditRecord } from '../journal/fingerprint';
 import { appendRunEvents } from './binding';
+import { AUDIT_SEGMENTS } from './custody';
 import { boundRunsAt } from './read';
 import { isModelId, isSafeId, opaqueRef, sha256, type AuditOrigin, type SessionProvider } from './schema';
 import { appendSessionEvents, resolveSession } from './sessions';
@@ -177,6 +179,17 @@ export interface LocalFactsOptions {
 }
 
 /**
+ * Un checkout vinculado tiene el registro de su ejecución en el árbol: sin él no hay a quién
+ * atribuir, y se sabe sin lanzar Git (el hook por edición pregunta en cada archivo).
+ */
+function holdsRunRecord(cwd: string): boolean {
+    for (let directory = path.resolve(cwd); ; directory = path.dirname(directory)) {
+        if (fs.existsSync(path.join(directory, ...AUDIT_SEGMENTS))) return true;
+        if (directory === path.dirname(directory)) return false;
+    }
+}
+
+/**
  * Ejecución a la que pertenece lo que observa un productor local (job, gate,
  * supervisor): la sesión del host si la expone, si no la pista `AWM_RUN_ID`, que
  * solo vale desde la raíz vinculada. Sin ninguna, no se registra nada.
@@ -194,7 +207,7 @@ export function recordLocalFacts(
     return bestEffort(() => {
         const started = clock();
         const session = sessionId && resolveSession(cwd, 'claude-code', sessionId).ok ? sessionId : null;
-        const bound = session === null && !hint && options.custody ? boundRunsAt(cwd) : [];
+        const bound = session === null && !hint && options.custody && holdsRunRecord(cwd) ? boundRunsAt(cwd) : [];
         const runId = hint ?? (bound.length === 1 ? bound[0].runId : undefined);
         if (session === null && runId === undefined) throw new Error('no run to record in');
         // Retenido no toca el archivo, así que no puede invalidar la evidencia de quien lo declare.
