@@ -698,7 +698,8 @@ describe('native seal', () => {
     const ended = (dispatch: string) => readRun(repo.root, repo.runId).events
       .filter((event) => event.type === 'review.end' && event.ids.dispatch === dispatch).map((event) => event.data);
     expect(ended(first)).toEqual([expect.objectContaining({ observedModel: 'claude-opus-4-1' })]);
-    expect(ended(second)).toEqual([expect.objectContaining({ outcome: 'unknown', observedModel: null })]);
+    expect(ended(second)).toEqual([expect.objectContaining({ outcome: 'unknown' })]);
+    expect(ended(second)[0]).not.toHaveProperty('observedModel');
   });
 
   test('slice reviews of the build phase are not the QA verdicts a seal needs', () => {
