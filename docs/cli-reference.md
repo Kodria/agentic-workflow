@@ -1452,7 +1452,7 @@ awm change new <slug> [--base <ref>] [--plan <path>] [--issue <url>] [--model <m
 
 The command requires a committed tree (changes under `docs/changes/` and the local `.awm` state excepted) and a valid receipt for HEAD, so the order is: commit, `awm sensors run`, `awm change new`.
 
-Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does).
+Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does). Before writing they also ask the delivery check about the file they would write and refuse, leaving the disk as it is, a record the delivery base already carries (`technical-change`) and one that would be the second record changed since the seal (`second-change-record`), both as `cycle-not-deliverable`.
 
 On a branch with a [quality cycle](#quality-cycle-awm-cycle) the receipt is the one of the **sealed** commit, which is what `verification` records; the fields are derived on HEAD, after the run record is committed, and nothing is run again. When the run record was missing, empty or unavailable, `risks` carries one notice naming it.
 

@@ -11,6 +11,7 @@
     "tests/commands/change/new-after-seal-record.test.ts": 450,
     "tests/commands/change/new-after-seal.test.ts": 367,
     "tests/commands/change/new.test.ts": 98,
+    "tests/commands/change/record-admission.test.ts": 140,
     "tests/commands/change/validate-after-seal-record.test.ts": 328,
     "tests/commands/change/validate-after-seal.test.ts": 275,
     "tests/commands/change/validate-unmeasured.test.ts": 331,

@@ -8,6 +8,8 @@ import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot, runGit } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
+import { recordRefusal } from '../../core/evidence/delivery';
+import { detailsFor } from '../../core/evidence/reasons';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
 import { protocolRequired, unreadableRegistry } from '../../core/evidence/protocol';
 import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
@@ -95,6 +97,21 @@ function utcDate(deps: ChangeDeps): string | null {
     }
 }
 
+/** Antes de escribir `file`: lo que la entrega rechazaría después se rechaza ahora, sin tocar el disco. */
+function refusedRecord(root: string, runId: string, file: string, base: string): CommandResult | null {
+    const refusal = recordRefusal(root, runId, file, base);
+    if (refusal === null) return null;
+    const paths = refusal.paths.map(esc).join(', ');
+    const [message, remedy] = refusal.reason === 'technical-change'
+        ? [`${paths} is already in the delivery base: writing it would be a change after the seal (technical-change)`,
+            'record this change under its own name with `awm change new <slug>`']
+        : refusal.reason === 'second-change-record'
+            ? [`the branch already changes ${paths}: writing ${esc(file)} would leave two Change Records (second-change-record)`,
+                `keep a single Change Record: update ${paths} with \`awm change new <slug> --refresh\``]
+            : [`the seal of run ${runId} cannot be compared with this checkout (${refusal.reason})`, detailsFor([refusal.reason], new Map(), runId)[0].next!];
+    return failWithStep('cycle-not-deliverable', message, remedy);
+}
+
 function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps): CommandResult {
     if (typeof cwd !== 'string' || cwd.length === 0) return fail('invalid-input', 'the working directory must be a non-empty string');
     if (!isValidSlug(slug)) return fail('slug-invalid', `slug "${esc(slug)}" must match [a-z0-9]+(-[a-z0-9]+)* and be at most 64 characters`);
@@ -134,7 +151,8 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const existing = dir.kind === 'ok' ? recordsWithSlug(dir.dir, slug) : [];
     if (existing === null) return fail('io-failed', `could not list ${RECORD_DIR}`);
 
-    if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices });
+    const admits = (file: string): CommandResult | null => (cycle === null ? null : refusedRecord(root, cycle.runId, file, range.mergeBase));
+    if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices, admits });
 
     if (existing.length > 0) return fail('record-exists', `a record for slug "${slug}" already exists (${existing[0]})`, 'use --refresh to update derived fields');
     const date = utcDate(deps);
@@ -152,6 +170,8 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     if (problem) return fail('skeleton-invalid', `the generated record failed validation: ${esc(problem.code)}${problem.field ? ` (${esc(problem.field)})` : ''}`);
     const movedBeforeWrite = headMovedFailure(root, head);
     if (movedBeforeWrite) return failed(movedBeforeWrite);
+    const refused = admits(`${RECORD_DIR}/${id}.md`);
+    if (refused !== null) return refused;
 
     if (dir.kind === 'absent') dir = createRecordDir(root);
     if (dir.kind !== 'ok') return failed(recordDirProblem(dir, 'create'));
@@ -161,10 +181,13 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     return { code: 0, stdout: `Created ${RECORD_DIR}/${id}.md\n`, stderr: '' };
 }
 
-interface RefreshInput { dir: RecordDir; existing: string[]; slug: string; fields: DerivedFields; verification: Verification; head: string; root: string; notices: string[] }
+interface RefreshInput {
+    dir: RecordDir; existing: string[]; slug: string; fields: DerivedFields; verification: Verification; head: string; root: string; notices: string[];
+    admits: (file: string) => CommandResult | null;
+}
 
 /** R3.11: rewrites only the derived fields and verification of the one existing record. */
-function refresh({ dir, existing, slug, fields, verification, head, root, notices }: RefreshInput): CommandResult {
+function refresh({ dir, existing, slug, fields, verification, head, root, notices, admits }: RefreshInput): CommandResult {
     if (dir.kind !== 'ok' || existing.length === 0) return fail('record-missing', `no record found for slug "${slug}"`, `run awm change new ${slug} to create it`);
     if (existing.length > 1) return fail('record-ambiguous', `${existing.length} records exist for slug "${slug}"; keep one`);
     const name = existing[0];
@@ -176,6 +199,8 @@ function refresh({ dir, existing, slug, fields, verification, head, root, notice
     if (next === null) return fail('record-invalid', `${esc(name)} has unparseable frontmatter, misses a derived key, or cannot be refreshed safely`);
     const moved = headMovedFailure(root, head);
     if (moved) return failed(moved);
+    const refused = next === current.text ? null : admits(`${RECORD_DIR}/${name}`);
+    if (refused !== null) return refused;
     // Someone else may have edited (or replaced) the record since it was read: their version wins, nothing is written.
     if (!unchangedSince(target, current.snapshot)) return fail('record-changed', `${esc(name)} changed while it was being refreshed; run the command again`);
     const written = replaceRecord(target, next);

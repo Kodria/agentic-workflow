@@ -199,6 +199,26 @@ export function keepsCandidate(root: string, approval: Approval, base: string | 
     return since === null || (since.reasons.length === 0 && !moved(since.changes));
 }
 
+/** Por qué no se admitiría `file` como registro de la rama, con las rutas que lo causan. */
+export interface RecordRefusal { reason: 'seal-lost' | 'git-unavailable' | 'technical-change' | 'second-change-record'; paths: string[]; }
+
+/**
+ * Lo que la entrega respondería después de escribir `file`, preguntado antes: un registro que la base ya
+ * tiene es un cambio técnico, y junto a otro ya cambiado desde el sello sería el segundo.
+ */
+export function recordRefusal(cwd: string, runId: string, file: string, base: string): RecordRefusal | null {
+    const root = checkoutAt(cwd).root.path;
+    const approval = readApproval(root, runId);
+    const manifest = approval === null ? null : readWorktree(root, approval);
+    if (approval === null || manifest === null) return { reason: 'seal-lost', paths: [] };
+    if (!branchRecord(root, approval.commit, base, file)) return { reason: 'technical-change', paths: [file] };
+    const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${runId}.jsonl`);
+    if (since === null) return { reason: 'git-unavailable', paths: [] };
+    const others = [...new Set(since.changes.map((change) => change.file))]
+        .filter((other) => other !== file && branchRecord(root, approval.commit, base, other));
+    return others.length === 0 ? null : { reason: 'second-change-record', paths: others.sort() };
+}
+
 /** La prueba de sensores que el sello consumió sigue siendo la que era. */
 function sensorEvidence(root: string, approval: Approval): string | null {
     if (approval.sensors.level === 'certified') {
