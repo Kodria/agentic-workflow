@@ -30,6 +30,8 @@ function nextStep(reason: string, runId: string, closed: boolean): string | unde
     const retro = `run \`awm cycle finish --run ${runId} --phase retro\` again`;
     const record = `${AUDIT_DIR}/${runId}.jsonl`;
     const stage = `\`git add -f -- ${record}\``;
+    // Una ronda de otra obligación no sustituye a la anterior.
+    const same = 'with the same phase, role, lens and scope as the one it replaces';
     const steps: Record<string, string> = {
         'tree-dirty': 'commit or remove these changes, run the sensors on the new commit and seal again',
         'disk-differs-from-commit': 'make these files match the commit (clear skip-worktree or assume-unchanged, then restore or commit them), '
@@ -48,8 +50,8 @@ function nextStep(reason: string, runId: string, closed: boolean): string | unde
         'review-missing': 'complete at least one independent review of this commit',
         'run-abandoned': 'the run was abandoned and is terminal: open a new run with `awm cycle open --flow <id>` and take the change through QA again',
         'verdict-pending': 'wait for the pending review to return, or reserve a new round',
-        'verdict-stale': 'reserve a new QA review round on this commit',
-        'verdict-blocker': 'resolve the findings and reserve a new review round',
+        'verdict-stale': `reserve a new QA review round on this commit ${same}`,
+        'verdict-blocker': `resolve the findings and reserve a new review round ${same}`,
         'identity-not-distinct': 'have reviewers that differ from each other and from the implementers return the reviews',
         'verdict-order': 'run the code-quality review after the specification review',
         'journal-gate': 'run `awm job gate` to see what the journal still requires',
