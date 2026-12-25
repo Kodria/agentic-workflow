@@ -61,7 +61,7 @@ export function lockedRun<T>(checkout: Checkout, runId: string, critical: (run: 
 }
 
 export function assertOpen(owner: Owner): void {
-    if (owner.state === 'closed') throw new AuditError('closed', 'run is already closed');
+    if (owner.state === 'closed') throw new AuditError('closed', owner.abandoned === undefined ? 'run is already closed' : 'run was abandoned');
 }
 
 /** Solo la raíz vigente escribe: ni el checkout anterior ni una raíz ajena. */

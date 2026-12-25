@@ -67,7 +67,8 @@ function unreadable(error: unknown): PhaseReading {
             : `repair that file, or move ${RESERVATIONS}/${runId} aside, then try again`;
     } else if (where.startsWith(CYCLES.join('/'))) {
         next = 'repair that path without deleting it, it holds the seals, then try again'
-            + (runId === undefined ? '' : `; a lost seal goes back to QA with \`awm cycle reopen --run ${runId}\``);
+            + (runId === undefined ? '' : `; a lost seal goes back to QA with \`awm cycle reopen --run ${runId}\``
+                + `, and a run that stays unsealed can be released with \`awm cycle abandon --run ${runId} --reason <text>\``);
     } else next = 'repair that path, then try again';
     return { frozen: true, state: 'recovery', remedy: `${where === undefined ? 'the freeze state' : where}: ${cause}; ${next}` };
 }
@@ -141,25 +142,29 @@ function renamedSeal(root: string, runId: string, branch: string, git: Git): boo
 }
 
 /**
- * Las ejecuciones reservadas en este checkout bajo otra rama: su fase es de aquel trabajo, no del
- * actual. Sin rama en alguno de los dos lados, o sin reserva legible, no se descarta ninguna.
+ * Las ejecuciones reservadas en este checkout que no gobiernan lo que hay ahora: las de otra rama (su fase
+ * es de aquel trabajo) y las abandonadas, que no retienen ya el checkout. Sin rama en alguno de los dos
+ * lados, o sin reserva legible, no se descarta ninguna.
  */
-function otherBranchRuns(root: string, git: Git): Set<string> {
+function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned: Set<string> } {
     const others = new Set<string>();
+    const abandoned = new Set<string>();
     try {
         const branch = currentBranch(root);
         const checkout = git.checkout();
         const cycles = cyclesDir(checkout, false);
-        if (branch === null || cycles === null) return others;
+        if (cycles === null) return { others, abandoned };
         for (const runId of fs.readdirSync(cycles).filter(isRunId)) {
             try {
                 const owner = readOwner(runDir(checkout, runId), runId);
-                if (owner !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)
+                if (owner === null) continue;
+                if (owner.abandoned !== undefined) abandoned.add(runId);
+                else if (branch !== null && owner.branch !== null && owner.branch !== branch && samePlace(owner.root, checkout.root)
                     && !renamedSeal(root, runId, owner.branch, git)) others.add(runId);
             } catch { /* una reserva ilegible no descarta nada */ }
         }
     } catch { /* fuera de un repositorio no hay reservas */ }
-    return others;
+    return { others, abandoned };
 }
 
 function storedStates(root: string, others: ReadonlySet<string>): Map<string, StoredState> {
@@ -309,18 +314,18 @@ function underRun(root: string, states: Map<string, StoredState>, run: OpenRun &
  * Si este checkout guarda, o guardó, un ciclo al que pueda pertenecer el plan: un directorio de ciclo
  * o una reserva suya que no sea de otra rama, o de cualquier rama si sella o nombra ese plan.
  */
-function holdsCycle(root: string, others: ReadonlySet<string>, plan: string, git: Git): boolean {
+function holdsCycle(root: string, others: ReadonlySet<string>, abandoned: ReadonlySet<string>, plan: string, git: Git): boolean {
     const names = (runId: string): boolean => sealedPlan(root, runId) === plan || namedPlan(root, runId, git) === plan;
     const local = CYCLES.join('/');
     const cycles = reading(local, () => cycleStates(root));
     if (cycles !== null) {
         const found = reading(local, () => fs.readdirSync(cycles));
-        if (found.length === 0 || found.some((name) => !others.has(name) || names(name))) return true;
+        if (found.length === 0 || found.some((name) => !abandoned.has(name) && (!others.has(name) || names(name)))) return true;
     }
     const checkout = git.checkout();
     const reservations = reading(RESERVATIONS, () => cyclesDir(checkout, false));
     if (reservations === null) return false;
-    return reading(RESERVATIONS, () => fs.readdirSync(reservations)).filter(isRunId).some((runId) => {
+    return reading(RESERVATIONS, () => fs.readdirSync(reservations)).filter((name) => isRunId(name) && !abandoned.has(name)).some((runId) => {
         const owner = reading(`${RESERVATIONS}/${runId}/owner.json`, () => readOwner(runDir(checkout, runId), runId));
         // Una reserva que no se lee cuenta como propia.
         if (owner === null) return !others.has(runId);
@@ -333,7 +338,7 @@ function holdsCycle(root: string, others: ReadonlySet<string>, plan: string, git
  * sin sello es `recovery` donde hubo un ciclo; donde nunca lo hubo (un clon, CI) no hay sello perdido
  * que proteger: calla el hook y deniega la entrega, pero deja pedir la verificación.
  */
-function withoutRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>, git: Git): PhaseReading {
+function withoutRun(root: string, states: Map<string, StoredState>, others: ReadonlySet<string>, abandoned: ReadonlySet<string>, git: Git): PhaseReading {
     let legacy = false;
     let unproven = false;
     const listings: Listings = new Map();
@@ -341,7 +346,7 @@ function withoutRun(root: string, states: Map<string, StoredState>, others: Read
         if (sealedFor(root, states, plan, git)) continue;
         // El protocolo nuevo registra el sello antes de marcar, y una marca sin commit no acredita procedencia.
         if (markersOf(root, plan, listings)?.protocol === true) {
-            if (holdsCycle(root, others, plan, git)) return frozen('recovery');
+            if (holdsCycle(root, others, abandoned, plan, git)) return frozen('recovery');
             unproven = true;
         } else if (markedAt(root, 'HEAD', plan)) legacy = true;
         else unproven = true;
@@ -362,13 +367,13 @@ export function readPhaseState(cwd: string): PhaseReading {
     try {
         const root = rootOf(cwd);
         const git = gitAt(root);
-        const others = otherBranchRuns(root, git);
-        const states = storedStates(root, others);
+        const { others, abandoned } = inactiveRuns(root, git);
+        const states = storedStates(root, new Set([...others, ...abandoned]));
         const stored = new Set(states.values());
         if (stored.has('sealing')) return frozen('sealing');
         if (stored.has('sealed')) return frozen('sealed');
         const run = currentRun(root, states, others, git);
-        return run === null ? withoutRun(root, states, others, git) : underRun(root, states, run, git);
+        return run === null ? withoutRun(root, states, others, abandoned, git) : underRun(root, states, run, git);
     } catch (error) {
         return unreadable(error);
     }

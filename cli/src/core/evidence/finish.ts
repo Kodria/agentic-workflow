@@ -26,7 +26,7 @@ import { readApproval, readPhaseName, rootDigest, type Approval, type SealLevel 
 import { branchRecord, forkPoint, verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
 import { detailsFor, type ReasonDetail } from './reasons';
-import { heldByOpenRun, stillOnBranch, type Held } from './run-hold';
+import { heldByAbandonedRun, heldByOpenRun, stillOnBranch, type Held } from './run-hold';
 import { readRetroRecord, writeRetroRecord, type AuditWarning } from './store';
 import { bytesDigest } from './write-policy';
 
@@ -107,6 +107,7 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
 export type BranchCycle =
     | { kind: 'none' }
     | ({ kind: 'unsealed' } & Held)
+    | { kind: 'abandoned'; runId: string }
     | { kind: 'lost'; runId: string; closed: boolean }
     | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean; unrecorded: boolean }
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
@@ -166,6 +167,7 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
     let lost: { runId: string; closed: boolean } | null = null;
     let rewritten: { runId: string; approval: Approval; closed: boolean; unrecorded: boolean } | null = null;
+    const seals: Approval[] = [];
     for (const runId of names) {
         try {
             const phase = readPhaseName(root, runId);
@@ -175,6 +177,7 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
                 continue;
             }
             if (approval.rootDigest !== rootDigest(root)) continue;
+            seals.push(approval);
             const found = { runId, approval, closed: phase === 'closed' };
             if (!isAncestor(root, approval.commit, head)) {
                 if (carriedWithoutItsCommit(root, runId, mergeBase, head)) rewritten = { ...found, unrecorded: false };
@@ -189,7 +192,9 @@ export function branchCycle(checkout: string, mergeBase: string, head: string): 
     if (rewritten !== null) return { kind: 'rewritten', ...rewritten };
     if (lost !== null) return { kind: 'lost', ...lost };
     const open = heldByOpenRun(root, mergeBase, head);
-    return open === null ? { kind: 'none' } : { kind: 'unsealed', ...open };
+    if (open !== null) return { kind: 'unsealed', ...open };
+    const abandoned = heldByAbandonedRun(root, mergeBase, head, seals);
+    return abandoned === null ? { kind: 'none' } : { kind: 'abandoned', runId: abandoned };
 }
 
 export type Closure =
@@ -203,12 +208,18 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
     const { runId } = cycle;
     const close = `\`awm cycle finish --run ${runId} --phase close\``;
     const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
+    if (cycle.kind === 'abandoned') {
+        return refused('cycle-not-sealed', `run ${runId}, which carried work of this branch, was abandoned without a seal`,
+            'open a new run with `awm cycle open --flow <id>`, bind it, take the change through QA, seal and close it; '
+            + 'or declare the change with the `Change-Record: none` trailer');
+    }
     if (cycle.kind === 'unsealed') {
-        const finishIt = `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}`;
+        const finishIt = `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}; `
+            + `if the run is stuck, \`awm cycle abandon --run ${runId} --reason <text>\` releases the checkout, and this work then needs a sealed run of its own`;
         if (cycle.via === 'branch') return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`, finishIt);
         if (cycle.via === 'descends') {
             return refused('cycle-not-sealed', `this branch descends from the commit run ${runId} was bound at (${cycle.boundAt.slice(0, 12)}), `
-                + 'so it may carry the work of that unsealed run', finishIt);
+                + 'so it may carry that run\'s work, which no seal covers here', finishIt);
         }
         return refused('cycle-not-sealed', `run ${runId}, bound to another checkout of this repository, is not closed and this branch carries its work`,
             `from that checkout, ${finishIt}`);

@@ -295,6 +295,8 @@ const SHAPES = {
         protocol: opt(oneOf(CYCLE_PROTOCOL)), cliVersion: opt(when(isCliVersion)), indexDigest: opt(hex64), base: opt(commit),
     },
     'run.resume': { generation: req(count) },
+    // El motivo es texto libre: aquí solo su huella; el texto queda en el registro local de la ejecución.
+    'run.abandon': { reasonDigest: req(digest) },
     'run.close': { decision: req(oneOf('merged', 'pull-request', 'kept', 'discarded', 'unknown')) },
     'custody.transfer': { fromBranch: opt(branchName), toBranch: opt(branchName), fromCommit: req(commit), toCommit: req(commit), generation: req(count) },
     route: { fact: req(oneOf(...FLOW_FACTS.filter((fact) => fact !== 'always'))), value: req(bool) },

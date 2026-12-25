@@ -88,7 +88,7 @@ function assertUnowned(checkout: Checkout, runId: string, target: Place): void {
         if (samePlace(root, target) && stillThere(root)) {
             throw new AuditError('destination-occupied', `destination is owned by another run, ${name}, which is not closed (<git-common-dir>/awm/cycles/${name}): `
                 + `continue it with \`awm cycle resume --run ${name}\` and close it with \`awm cycle finish --run ${name} --phase close\` once sealed, `
-                + 'or bind this run to another worktree (`git worktree add`)');
+                + `bind this run to another worktree (\`git worktree add\`), or, if that run is stuck and unsealed, release this checkout with \`awm cycle abandon --run ${name} --reason <text>\``);
         }
     }
 }

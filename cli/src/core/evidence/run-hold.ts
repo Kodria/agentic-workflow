@@ -8,7 +8,7 @@ import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
 import { readOwner, samePlace, type Checkout, type Owner } from '../audit/owner';
 import { AUDIT_DIR, isRunId } from '../audit/schema';
 import { commitSha, currentBranch, isAncestor, runGit } from '../changes/git';
-import { readApproval } from './approval-record';
+import { readApproval, type Approval } from './approval-record';
 
 /** `branch`: la rama de la ejecución; `descends`: nacida de su commit vinculado; `elsewhere`: lleva trabajo de otro checkout. */
 export type HeldVia = 'branch' | 'descends' | 'elsewhere';
@@ -102,4 +102,33 @@ export function heldByOpenRun(cwd: string, mergeBase: string, head: string): Hel
     });
     const order: HeldVia[] = ['branch', 'descends', 'elsewhere'];
     return held.sort((left, right) => order.indexOf(left.via) - order.indexOf(right.via))[0] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Ejecuciones abandonadas
+
+/** La base ya tiene un sello tomado después de soltar la ejecución y que contiene el commit donde se vinculó. */
+function superseded(root: string, seals: readonly Approval[], at: string, since: string, mergeBase: string): boolean {
+    return seals.some((seal) => Date.parse(seal.sealedAt) >= Date.parse(since)
+        && isAncestor(root, at, seal.commit) && isAncestor(root, seal.commit, mergeBase));
+}
+
+/**
+ * La ejecución abandonada cuyo trabajo está en `mergeBase..head`: la rama lo llevaba (mismo nombre y
+ * encarnación) o contiene commits que existían al abandonarla. `seals` son los de este checkout.
+ */
+export function heldByAbandonedRun(cwd: string, mergeBase: string, head: string, seals: readonly Approval[]): string | null {
+    const checkout = checkoutAt(cwd);
+    const root = checkout.root.path;
+    const current = currentBranch(root);
+    const found = repositoryRuns(checkout).find((owner) => {
+        const { abandoned, pair } = owner;
+        if (abandoned === undefined || pair === undefined || abandoned.tips.length === 0) return false;
+        const at = owner.boundAt ?? owner.base;
+        if (superseded(root, seals, at, abandoned.at, mergeBase)) return false;
+        const named = current === null || abandoned.branches.includes(current);
+        if (named && stillOnBranch(root, owner.runId, { branch: current, base: owner.base, boundAt: owner.boundAt }, mergeBase, head)) return true;
+        return abandoned.tips.some((tip) => carriesWork(root, tip, at, mergeBase, head));
+    });
+    return found?.runId ?? null;
 }

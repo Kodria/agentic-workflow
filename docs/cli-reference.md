@@ -1280,6 +1280,7 @@ report instead, where each detail names the next step.
 | `open --flow <id>` | Reserve a run and freeze the expectations of a flow. Prints `runId`, `state`, `protocol`. |
 | `bind --run <id> --worktree <path>` | Transfer custody once to a worktree of this repository, or to this checkout. Required before `reserve` or `seal`, even when you stay in the same checkout. |
 | `resume --run <id>` | Continue a run from its bound root. |
+| [`abandon --run <id> --reason <text>`](#unsealed-runs-and-abandon) | Release the checkout of a run that was never sealed. Its work still needs a sealed run. |
 | `observe --run <id>` | Record one typed fact, a JSON object read from stdin, as an agent declaration. |
 | `reserve --run <id> --scope <id> ...` | Reserve one delegated dispatch (see below). |
 | `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. |
@@ -1290,7 +1291,21 @@ report instead, where each detail names the next step.
 | `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
 | `apply`, `finish` | The steps after the seal (below). |
 
-There is currently no command that abandons a run that was never sealed.
+### Unsealed runs and `abandon`
+
+A run that negotiated the protocol, is bound and is not sealed holds the delivery of its work: `change new` and `change validate` answer `cycle-not-sealed`, never the historic rules. It holds:
+
+- the branch of the run, also after the base moves under it;
+- in its own checkout, every branch or detached HEAD that descends from the commit the run was bound at. Git cannot tell a branch cut there for the work from an unrelated one, so both are held, and so is an older branch cut from that very commit;
+- in any other checkout, a branch that carries commits the run's branch added since then and that the base does not have. Other branches of other worktrees are not held.
+
+```
+awm cycle abandon --run <id> --reason <text>
+```
+
+`abandon` drops a run that is stuck. It takes an explicit run id and a reason of one line (at most 500 characters). A sealed or closed run is refused (`reopen` a sealed one first), and so is a run of another checkout while that checkout exists. It is also refused while the run's checkout has uncommitted changes (commit or discard them first): they belong to no branch yet. It also works while the pinned CLI and registry pair differs. It adds `run.abandon` to the run's audit record with a digest of the reason (the text stays in the local cycle record, out of Git), deletes neither the run directory nor any seal state, and repeating it changes nothing. It prints `runId`, `status`, `repeated`, `recorded` (`audit`, or `local` when the audit record cannot be written), `branches` and `next`.
+
+Afterwards the checkout is free: the edit hook and explicit launches are no longer held by that run and a new run can be opened and bound. A QA mark left in a plan without a seal keeps silencing the edit hook, as any such mark does, until it is removed (`reopen` removes it). The abandoned run's audit record stays in `docs/awm/audit/`: commit it before sealing another run. The work is not released. The branch of the run, the branch you were on if it had commits of its own, and any branch with commits that existed at that moment since the bound commit still need a sealed run, or the `Change-Record: none` trailer. Branches with no such commits, branches that do not descend from the bound commit and branches cut later from something else are free. A sealed run taken afterwards covers the work, and once its sealed commit is in the base the abandoned run holds nothing of it.
 
 ### `awm cycle reserve`
 

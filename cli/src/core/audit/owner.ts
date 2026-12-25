@@ -16,6 +16,11 @@ export type RunState = 'pending' | 'moving' | 'bound' | 'closed';
 export interface Place extends FileIdentity { path: string; }
 /** La pareja que negoció el protocolo de evidencia al abrir (diseño §7). */
 export interface ProtocolPair { protocol: 'quality-evidence/v1'; cli: string; registry: { name: string; commit: string }; }
+/**
+ * Por qué y cuándo se soltó una ejecución sin sello, y qué trabajo suyo sigue exigiendo uno: las ramas que
+ * lo llevaban y los commits que había entonces. Sin commits, la ejecución no llegó a vincularse.
+ */
+export interface Abandonment { at: string; reason: string; branches: string[]; tips: string[]; }
 export interface Owner {
     schema: typeof OWNER_SCHEMA;
     protocol: typeof CYCLE_PROTOCOL;
@@ -36,6 +41,8 @@ export interface Owner {
     cursor: AuditCursor;
     /** Ausente en una ejecución que no negoció: sigue el flujo anterior, sin sello. */
     pair?: ProtocolPair;
+    /** Solo en una ejecución `closed` sin sello, soltada con `cycle abandon`. */
+    abandoned?: Abandonment;
 }
 export interface Checkout { root: Place; commonDir: string; repository: FileIdentity; }
 export interface RunHandle { runId: string; generation: number; state: RunState; root: string; }
@@ -61,6 +68,14 @@ function parsePair(raw: unknown): ProtocolPair | undefined {
 
 const isBranch = (value: unknown): value is string | null => value === null || (typeof value === 'string' && value.length > 0 && value.length <= 4096);
 
+function parseAbandonment(raw: unknown): Abandonment | undefined {
+    if (!isPlain(raw) || typeof raw.at !== 'string' || Number.isNaN(Date.parse(raw.at)) || typeof raw.reason !== 'string') return undefined;
+    const { at, reason, branches, tips } = raw;
+    if (!Array.isArray(branches) || !branches.every((branch): branch is string => typeof branch === 'string' && isBranch(branch))) return undefined;
+    if (!Array.isArray(tips) || !tips.every((tip): tip is string => typeof tip === 'string' && /^[0-9a-f]{40,64}$/.test(tip))) return undefined;
+    return { at, reason, branches, tips };
+}
+
 function parseOwner(raw: unknown, runId: string): Owner | undefined {
     if (!isPlain(raw) || raw.schema !== OWNER_SCHEMA || raw.protocol !== CYCLE_PROTOCOL || raw.runId !== runId) return undefined;
     const { repository, base, boundAt, branch, generation, state, transfer, sessions } = raw;
@@ -79,9 +94,11 @@ function parseOwner(raw: unknown, runId: string): Owner | undefined {
     }
     const pair = raw.pair === undefined ? undefined : parsePair(raw.pair);
     if (raw.pair !== undefined && pair === undefined) return undefined;
+    const abandoned = raw.abandoned === undefined ? undefined : parseAbandonment(raw.abandoned);
+    if (raw.abandoned !== undefined && (abandoned === undefined || state !== 'closed')) return undefined;
     if (boundAt !== undefined && (typeof boundAt !== 'string' || !/^[0-9a-f]{40,64}$/.test(boundAt))) return undefined;
     return {
-        ...(pair === undefined ? {} : { pair }), ...(boundAt === undefined ? {} : { boundAt: boundAt as string }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
+        ...(pair === undefined ? {} : { pair }), ...(abandoned === undefined ? {} : { abandoned }), ...(boundAt === undefined ? {} : { boundAt: boundAt as string }), schema: OWNER_SCHEMA, protocol: CYCLE_PROTOCOL, runId, repository: { dev: repository.dev, ino: repository.ino }, emitter, base, branch,
         generation: generation as number, state: state as RunState, root, transfer: parsedTransfer, sessions: sessions as string[], cursor,
     };
 }

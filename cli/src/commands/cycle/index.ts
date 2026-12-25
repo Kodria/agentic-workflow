@@ -1,6 +1,6 @@
 // cli/src/commands/cycle/index.ts
 //
-// `awm cycle open|bind|resume|observe|reserve|capsule|verdict`. La custodia la decide el checkout desde el
+// `awm cycle open|bind|resume|abandon|observe|reserve|capsule|verdict`. La custodia la decide el checkout desde el
 // que se invoca (no hay `--cwd`) y los diagnósticos nunca repiten entrada ni rutas.
 import { Command } from 'commander';
 import type { Readable } from 'stream';
@@ -25,6 +25,7 @@ import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
 import { registerPolicyVerbs, registerSealVerbs } from './quality';
 import { assertPair, negotiatePair } from '../../core/evidence/protocol';
+import { abandonRun } from '../../core/evidence/abandon';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
 function registerSession(run: RunHandle): void {
@@ -197,6 +198,16 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             const run = resumeRun(process.cwd(), continuing(options.run));
             registerSession(run);
             emit({ runId: run.runId, generation: run.generation, state: run.state });
+        }));
+
+    cycle
+        .command('abandon')
+        .description('release the checkout of a run that was never sealed; its work still needs a sealed run')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--reason <text>', 'why it is dropped (one line)')
+        .action((options: { run?: string; reason?: string }) => guarded('abandon', () => {
+            // Sin `continuing`: una ejecución suspendida por su pareja también se puede soltar.
+            emit(abandonRun(process.cwd(), runId(options.run), required(options.reason, '--reason')));
         }));
 
     cycle
