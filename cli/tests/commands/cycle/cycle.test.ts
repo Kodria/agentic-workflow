@@ -1,9 +1,11 @@
 import fs from 'fs';
+import path from 'path';
 import { Readable } from 'stream';
 import { Command } from 'commander';
 import { registerCycleCommand } from '../../../src/commands/cycle';
 import { program as realProgram } from '../../../src/index';
 import { resolveSession } from '../../../src/core/audit/sessions';
+import { acceptPolicy, proposePolicy } from '../../../src/core/evidence/write-policy';
 import { auditFile, auditLines, check, makeAuditRepo, type AuditRepo } from '../../helpers/audit-fixture';
 
 let repo: AuditRepo;
@@ -35,6 +37,39 @@ async function cycle(cwd: string, args: string[], stdin = ''): Promise<{ out: st
     } finally { spy.mockRestore(); }
     return { out: out.join(''), err: err.join(''), code: Number(process.exitCode ?? 0) };
 }
+
+test('open freezes the flow exceptions the project approved, in the shape the flow reads', async () => {
+    const home = process.env.AWM_HOME!;
+    const installed = path.join(home, 'registries', 'flows');
+    const step = (id: string, after: string[]) => ({ id, phase: id, after, alternatives: [], repeat: 'once', when: 'always', kind: 'required' });
+    const flow = { flowId: 'development-process', revision: 1, steps: [step('spec', []), step('design-review', ['spec'])] };
+    fs.mkdirSync(path.join(installed, 'skills', 'development-process'), { recursive: true });
+    fs.writeFileSync(path.join(installed, 'skills', 'development-process', 'SKILL.md'),
+        `---\nname: development-process\ndescription: flujo\n---\n\n<!-- AWM:FLOW v1 -->\n${JSON.stringify(flow)}\n<!-- /AWM:FLOW -->\n`);
+    fs.writeFileSync(path.join(home, 'registries.json'), JSON.stringify([{ name: 'flows', remote: 'file:///flows' }]));
+    try {
+        repo.git('config', 'user.name', 'test');
+        repo.git('config', 'user.email', 'test@example.invalid');
+        repo.git('config', 'commit.gpgsign', 'false');
+        const raw = { schema: 'awm-workflow/v1', docs: [], retro: [], technical: [],
+            flows: [{ id: 'development-process', revision: 1, stepException: 'design-review', reason: 'project-opt-out' }] };
+        acceptPolicy(repo.root, raw, proposePolicy(repo.root, raw).digest);
+        if (repo.git('status', '--porcelain', '--', 'docs/awm/workflow.json') !== '') {
+            repo.git('add', '-A'); repo.git('commit', '-q', '-m', 'chore: policy');
+        }
+
+        const { runId } = JSON.parse((await cycle(repo.root, ['open', '--flow', 'development-process'])).out);
+        await cycle(repo.root, ['bind', '--run', runId, '--worktree', repo.root]);
+
+        const [opened] = auditLines(repo.root, runId).filter((event) => event.type === 'run.open') as Array<{ data: { flow: { state: string; exceptions: unknown[] } } }>;
+        expect(opened.data.flow).toMatchObject({ state: 'selected', exceptions: [
+            { flowId: 'development-process', revision: 1, stepId: 'design-review', reason: 'project-opt-out', source: 'docs/awm/workflow.json' },
+        ] });
+    } finally {
+        fs.rmSync(installed, { recursive: true, force: true });
+        fs.rmSync(path.join(home, 'registries.json'), { force: true });
+    }
+});
 
 test('open, bind, resume and observe drive one run end to end', async () => {
     process.env.CLAUDE_CODE_SESSION_ID = 'session-cli';

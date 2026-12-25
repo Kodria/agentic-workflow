@@ -125,6 +125,12 @@ export function policyAt(root: string, revision: string): PolicyReading {
     return approvedFrom(root, content.toString('utf8'));
 }
 
+/** Las excepciones aprobadas con la forma que lee la selección de flujo; sin aprobación, ninguna. */
+export function flowExceptions(reading: PolicyReading): Array<{ flowId: string; revision: number; stepId: string; reason: string; source: string }> {
+    return reading.state !== 'approved' ? [] : reading.policy.flows.map(({ id, revision, stepException, reason }) => (
+        { flowId: id, revision, stepId: stepException, reason, source: POLICY_PATH }));
+}
+
 /** Destinos de una fase. Una entrada técnica gana a cualquier permiso. */
 export function writableBy(reading: PolicyReading, phase: WritePhase): string[] {
     if (reading.state !== 'approved') return [];

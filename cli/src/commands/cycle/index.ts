@@ -7,6 +7,7 @@ import type { Readable } from 'stream';
 import { cliVersion } from '../../core/cli-version';
 import { collectFlowIndex } from '../../core/orchestrators';
 import { openFlowSelection } from '../../core/process/flow-selection';
+import { flowExceptions, policyAt } from '../../core/evidence/write-policy';
 import { isFlowId, type FlowIndex } from '../../core/process/flow-index';
 import { bindRun, observeEvent, openRun, resumeRun, type RunHandle } from '../../core/audit/binding';
 import { bindSession } from '../../core/audit/sessions';
@@ -18,7 +19,7 @@ import { collectCodexVerdict } from '../../core/evidence/codex-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 import { buildCapsule, type CapsuleRequest, type JournalRepair } from '../../core/evidence/capsule';
 import { boundRun } from '../../core/evidence/dispatch-record';
-import { currentBranch } from '../../core/changes/git';
+import { currentBranch, repoRoot } from '../../core/changes/git';
 import { computeFingerprint } from '../../core/journal/fingerprint';
 import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
@@ -160,7 +161,9 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             const flowId = required(options.flow, '--flow');
             if (!isFlowId(flowId)) throw new AuditError('invalid-event', '--flow must be a lowercase slug');
             const index = collectFlowIndex();
-            const flow = openFlowSelection(index, flowId);
+            // Solo la política confirmada y aprobada relaja un paso.
+            const root = repoRoot(process.cwd());
+            const flow = openFlowSelection(index, flowId, { exceptions: root === null ? [] : flowExceptions(policyAt(root, 'HEAD')) });
             // Antes del primer despacho: la pareja que negoció el protocolo rige hasta el cierre.
             const pair = negotiatePair();
             const run = openRun(process.cwd(), { flow, cliVersion: cliVersion(), indexDigest: indexDigest(index), ...(pair ? { pair } : {}) });
