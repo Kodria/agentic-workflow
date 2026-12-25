@@ -16,7 +16,7 @@ import { insertMarker } from '../evidence/post-qa';
 import { detailsFor, type ReasonDetail } from '../evidence/reasons';
 import { readRetroRecord, writeRetroRecord, type AuditWarning, type RetroRecord } from '../evidence/store';
 import { reviewsIn, type ReviewStatus } from './reviews';
-import { LedgerArchiveConflict, archiveRunLedger, detectBranch, entriesIn, ledgerPath, runArchivePath } from './store';
+import { archiveRunLedger, detectBranch, entriesIn, ledgerPath, runArchivePath } from './store';
 
 /** Solo metadatos: que haya un archivo corriente y no vacío. No se abre ni se interpreta. */
 export function probeAudit(root: string, runId: string): AuditWarning | null {
@@ -48,6 +48,9 @@ export function ledgerFacts(cwd: string, branch: string, runId?: string): Ledger
         reviews,
     };
 }
+
+/** Lo único que la entrega rechaza y la retro deja pasar con un aviso: no escribe en ese registro. */
+const TOLERATED: readonly string[] = ['audit-unreadable'];
 
 export type RetroOutcome = { archiveCount: number; warnings: AuditWarning[] } & (
     /** `ledger` es `null` si no pudo leerse; `path` es el plan marcado, `null` sin plan. */
@@ -82,7 +85,7 @@ function recordPhase(root: string, runId: string, seal: string): AuditWarning | 
 const including = (warnings: readonly AuditWarning[], found: AuditWarning | null): AuditWarning[] =>
     [...new Set([...warnings, ...(found === null ? [] : [found])])];
 
-function transition(root: string, runId: string, now: () => Date): RetroOutcome {
+function transition(root: string, runId: string, now: () => Date, unreadable: AuditWarning | null): RetroOutcome {
     const approval = readApproval(root, runId)!;
     const prior = readRetroRecord(root, runId);
     // La intención ya registrada para este sello fija la rama y los avisos; otro sello empieza otra retro.
@@ -90,29 +93,27 @@ function transition(root: string, runId: string, now: () => Date): RetroOutcome 
         seal: approval.digest, branch: detectBranch(root),
         warnings: including(prior?.warnings ?? [], probeAudit(root, runId)), complete: false,
     };
+    record = { ...record, warnings: including(record.warnings, unreadable) };
     const { branch } = record;
     const ledger = [ledgerPath(root, branch), runArchivePath(root, branch, runId)].map((file) => relative(root, file));
-    let facts: LedgerFacts | null = null;
-    try { facts = ledgerFacts(root, branch, runId); } catch { /* el archivado diagnostica un ledger que no se lee */ }
     const rejected = (refusal: { reasons: string[]; details: ReasonDetail[] }): RetroOutcome => (
         { status: 'rejected', retroComplete: false, archiveCount: archiveCount(root, branch, runId), warnings: record.warnings, ...refusal }
     );
 
-    if (!record.complete) {
-        writeRetroRecord(root, runId, record);
-        try {
-            archiveRunLedger(root, branch, runId);
-        } catch (error) {
-            return rejected(error instanceof LedgerArchiveConflict
-                ? failure(runId, 'ledger-archive-conflict', ledger)
-                : failure(runId, 'ledger-archive-failed', ledger, error));
-        }
+    writeRetroRecord(root, runId, record);
+    // También al repetir una retro terminada: lo anotado después entra en el archivo de la ejecución.
+    try {
+        archiveRunLedger(root, branch, runId);
+    } catch (error) {
+        return rejected(failure(runId, 'ledger-archive-failed', ledger, error));
     }
+    let facts: LedgerFacts | null = null;
+    try { facts = ledgerFacts(root, branch, runId); } catch { /* archivado, pero ilegible: no se inventan cuentas */ }
 
     const plan = approval.plan?.ref ?? null;
     if (plan !== null) {
         try {
-            const marked = insertMarker(root, runId, 'retro', now);
+            const marked = insertMarker(root, runId, 'retro', now, TOLERATED);
             if (marked.status === 'rejected') return rejected({ reasons: marked.reasons, details: marked.details ?? detailsFor(marked.reasons, new Map([[marked.reasons[0], new Set([plan])]]), runId) });
         } catch (error) {
             return rejected(failure(runId, 'plan-write-failed', [plan], error));
@@ -132,17 +133,18 @@ function transition(root: string, runId: string, now: () => Date): RetroOutcome 
 
 /**
  * Cierra la retro de una ejecución sellada: un archivo operativo por ejecución y una marca. Sin una
- * entrega intacta no se escribe nada.
+ * entrega intacta no se escribe nada; un registro de auditoría que no se lee solo se avisa (RET-06).
  */
 export function finishRetro(cwd: string, runId: string, now: () => Date = () => new Date()): RetroOutcome {
     const delivery = verifyDelivery(cwd, runId);
     const root = checkoutAt(cwd).root.path;
-    if (!delivery.canDeliver) {
+    if (!delivery.reasons.every((reason) => TOLERATED.includes(reason))) {
         const known = delivery.approved ? readRetroRecord(root, runId) : null;
         return {
             status: 'rejected', retroComplete: false, archiveCount: known === null ? 0 : archiveCount(root, known.branch, runId),
             warnings: known?.warnings ?? [], reasons: delivery.reasons, details: delivery.details,
         };
     }
-    return sealLocked(root, runId, () => transition(root, runId, now));
+    const unreadable = delivery.reasons.length === 0 ? null : 'audit-unavailable';
+    return sealLocked(root, runId, () => transition(root, runId, now, unreadable));
 }

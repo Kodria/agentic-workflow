@@ -20,13 +20,13 @@ export function markersIn(text: string): { qa: boolean; protocol: boolean } {
     return found;
 }
 
-/** El texto sin sus líneas de marca de QA. Las citadas en un bloque de código y los finales de línea quedan como están. */
-export function withoutQaMarkers(text: string): string {
+/** El texto sin las líneas de marca de esas fases. Las citadas en un bloque de código y los finales de línea quedan como están. */
+export function withoutMarkers(text: string, phases: readonly string[]): string {
     let fenced = false;
     return text.split(/(?<=\n)/).filter((line) => {
         const body = line.replace(/\r?\n$/, '');
         if (/^\s*(?:```|~~~)/.test(body)) { fenced = !fenced; return true; }
-        return fenced || !QA_MARKER.test(body);
+        return fenced || !phases.includes(MARKER_LINE.exec(body)?.[1] ?? '');
     }).join('');
 }
 

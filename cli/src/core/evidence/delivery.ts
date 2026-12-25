@@ -14,7 +14,7 @@ import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { markedPlanProblem, markerLine } from './plan-markers';
 import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
-import { uncommittedChanges, type Change, type WorktreeManifest } from './worktree-manifest';
+import { uncommittedChanges, UNREADABLE, type Change, type WorktreeManifest } from './worktree-manifest';
 import { POLICY_PATH, policyAt, writableBy, type PolicyReading } from './write-policy';
 
 export interface Delivery {
@@ -94,6 +94,8 @@ function authorized(root: string, approval: Approval, policy: PolicyReading, rec
     let written: string | null = null;
     try { written = writtenContent(checkoutAt(root), approval.runId); } catch { /* sin custodia no se descuenta */ }
     return (change) => {
+        // Lo que no se lee no se puede dar por bueno: se rechaza con su propio motivo.
+        if (change.file === audit && change.newMode === UNREADABLE) return 'audit-unreadable';
         // Ni borrados, ni cambios de modo, ni enlaces o submódulos: solo archivos corrientes.
         const regular = change.newMode === '100644' || change.newMode === '100755';
         if (!regular || (change.oldMode === '000000' ? change.newMode !== '100644' : change.oldMode !== change.newMode)) return 'forbidden-change';

@@ -126,6 +126,9 @@ function newFiles(root: string, tree: Map<string, Entry>, manifest: WorktreeMani
     }
 }
 
+/** El modo de una entrada que está en el disco y no se pudo leer. */
+export const UNREADABLE = 'unreadable';
+
 /**
  * Lo que el índice y el disco tienen hoy y el sello no: el índice contra `HEAD`, cada ruta
  * rastreada contra lo que había al sellar (o contra el commit sellado) y lo nuevo sin rastrear.
@@ -137,6 +140,15 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
     const index = indexEntries(root);
     const changes: Change[] = [];
     const listings: Listings = new Map();
+    // Que el registro de auditoría no se lea no impide mirar el resto: se anota como tal, con su ruta.
+    const onDisk = (file: string): ReturnType<typeof diskState> => {
+        try {
+            return diskState(root, file, listings);
+        } catch (error) {
+            if (file !== audit) throw error;
+            return { mode: UNREADABLE, digest: '', content: null };
+        }
+    };
     for (const file of new Set([...head.keys(), ...index.keys()])) {
         const [from, to] = [head.get(file), index.get(file)];
         if (isRuntimeState(file) || (from && to && to.stage === '0' && from.mode === to.mode && from.oid === to.oid)) continue;
@@ -145,7 +157,7 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
     for (const file of new Set([...Object.keys(manifest.files), ...tree.keys(), ...index.keys()])) {
         if (isRuntimeState(file)) continue;
         const then = Object.prototype.hasOwnProperty.call(manifest.files, file) ? manifest.files[file] : undefined;
-        const now = diskState(root, file, listings);
+        const now = onDisk(file);
         const oldMode = then?.split(' ')[0] ?? '000000';
         if (now === null) {
             if (then !== undefined) changes.push({ file, oldMode, newMode: '000000', source: null });
@@ -159,7 +171,7 @@ export function uncommittedChanges(root: string, commit: string, manifest: Workt
         changes.push({ file, oldMode, newMode: now.mode, source: null });
     }
     for (const file of newFiles(root, tree, manifest, audit)) {
-        const now = diskState(root, file.replace(/\/$/, ''), listings);
+        const now = onDisk(file.replace(/\/$/, ''));
         if (now !== null) changes.push({ file, oldMode: '000000', newMode: now.mode, source: null });
     }
     return changes;

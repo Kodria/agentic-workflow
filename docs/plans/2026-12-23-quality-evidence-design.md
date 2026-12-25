@@ -263,6 +263,8 @@ La identidad de una ejecución nueva se conserva tanto en la reserva común como
 
 **Precisión del 24-12-2026 (S9, pendiente de auditoría).** En un checkout que nunca tuvo estado local del ciclo (por ejemplo, un clon nuevo o la CI de un PR ya sellado), una petición explícita de verificación se ejecuta, el hook automático sigue apagado y la entrega sigue denegada. La fila de sello perdido prohíbe la ejecución automática, no la vuelta explícita a verificación.
 
+**Precisión del 25-12-2026 (S10, pendiente de auditoría).** La vuelta explícita retira del plan las marcas de QA, docs y retro que no venían de la base, solo en líneas fuera de bloques de código y sin tocar los finales de línea. El enrutado de fases lee las marcas: una de docs o retro que sobreviva salta esa fase tras el retrabajo o da por terminada una retro pendiente o rechazada.
+
 **PostToolUse.** S8 sustituye la entrada exacta gestionada `awm sensors run --fast` por `awm sensors hook-fast` y migra solo esa entrada al instalar o sincronizar, conservando hooks ajenos y desinstalación. Consultar el lector antes de preparar o lanzar el primer sensor. Proteger igualmente la ruta histórica `run --fast` en el CLI nuevo para instalaciones aún sin migrar. Durante congelación o recuperación devolver omisión explícita con motivo, nunca `pass`. Las mediciones cuentan procesos del sensor, no el lector de estado del hook. Comparar con el mismo evento de edición en una ejecución previa a QA que lanza una vez.
 
 ### 6.3 Inventario de escrituras gestionadas tras QA · B5
@@ -287,6 +289,8 @@ Lista cerrada. La raíz local L es `.awm/evidence/cycles/<runId>`. Las rutas adm
 Los marcadores son únicos, de formato exacto y específicos de fase. Contrastar `executionDigest` y el delta autorizado. Revalidar el digest completo de admisión y la vinculación del journal sin autorizar cambios de instrucciones. El CLI usa la ruta acotada de actualización administrativa del journal cuando existe. Registrar el progreso sujeto a journal solo mediante su escritor autorizado y la vinculación vigente. Un cambio ajeno, de modo, enlace, submódulo, configuración o archivo nuevo técnico, incluso intermedio revertido, detiene la entrega. Comprobar ascendencia, commits, índice y árbol antes de escribir y justo antes de entregar. Restringir las herramientas del rol donde sea posible. La garantía del CLI no impide una escritura fuera de sus canales.
 
 **Retro.** Consultar solo existencia segura y tamaño positivo antes de añadir los eventos de retro. Ante ausencia, error o cero bytes, guardar un código de aviso una vez en el estado operativo independiente del archivo de auditoría para trasladarlo a `risks` cuando exista registro. No parsear la auditoría para esta comprobación. Fallar al archivar hallazgos operativos sí impide el marcador. Reanudar con la misma clave. Nunca reponer evidencia ejecutando sensores.
+
+**Precisión del 25-12-2026 (S10, pendiente de auditoría).** Lo anotado después de creado el archivo de la ejecución se añade a ese mismo archivo. Antes se aparta en el temporal propio `.awm/ledger/<rama-segura>-<runId>.pending`, que desaparece al añadirse, para no perder una línea escrita mientras tanto. Un registro de auditoría que no se puede leer solo avisa (`audit-unavailable`) en la retro; la entrega lo sigue rechazando como `audit-unreadable`.
 
 ### 6.4 Orden de Git y límite de portabilidad · I1, I3
 

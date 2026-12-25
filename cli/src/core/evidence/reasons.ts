@@ -56,7 +56,7 @@ function nextStep(reason: string, runId: string): string | undefined {
         'seal-foreign-checkout': `deliver from the checkout that sealed, or ${reopen}`,
         'second-change-record': 'keep a single Change Record',
         'ledger-archive-failed': `make these ledger paths a real file and real directories of the project that can be written, then ${retro}`,
-        'ledger-archive-conflict': `set the newer entries aside with \`awm ledger archive\`, then ${retro}`,
+        'audit-unreadable': 'make the run audit record readable (its permissions, or a program holding it open), then try again',
         'plan-write-failed': `make the plan writable, then ${retro}`,
     };
     for (const after of ['history-rewritten', 'technical-change', 'merge-after-seal', 'too-many-commits',

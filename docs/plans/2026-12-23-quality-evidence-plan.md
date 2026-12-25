@@ -766,6 +766,8 @@ expect(retry.archiveCount).toBe(1)
 
 `bounded` · La operación usa los permisos cerrados de S9. Si requiere aumentar destinos o privilegios, volver a S9 y revisar ese cambio antes de continuar. Aplicar el protocolo común de enmienda y revisión.
 
+Precisión del 25-12-2026 (pendiente de auditoría): la revisión de S9 que pide este fallback cambia `cycle reopen`, que retira las marcas de QA, docs y retro de la ronda reabierta (diseño §6.2).
+
 <a id="slice-s11"></a>
 ### Slice S11: Entrega y Change Record sobre la versión aprobada
 

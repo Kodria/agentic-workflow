@@ -32,7 +32,7 @@ import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
 import { consumeVerdict } from './dispatch-store';
 import { boundRun, listRecords, readDispatch, recordDir, type DispatchRecord } from './dispatch-record';
-import { markerLine, markersIn, withoutQaMarkers } from './plan-markers';
+import { markerLine, markerPhases, markersIn, withoutMarkers } from './plan-markers';
 import { captureWorktree } from './worktree-manifest';
 import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
 import { POLICY_PATH, policyAt } from './write-policy';
@@ -430,8 +430,9 @@ function take(root: string, runId: string, base: string, options: SealOptions, p
 // Volver a ejecución
 
 /**
- * Vuelta explícita a ejecución y QA (diseño §6.2): aparta el sello, retira el marcador de QA que no
- * venía de la base y deja la ejecución activa. No recertifica ni borra la historia del sello.
+ * Vuelta explícita a ejecución y QA (diseño §6.2): aparta el sello, retira las marcas de QA, docs y
+ * retro que no venían de la base y deja la ejecución activa. Las tres, porque el enrutado lee las
+ * marcas y una que sobreviva salta esa fase tras el retrabajo. No recertifica ni borra la historia.
  */
 export function reopenCycle(cwd: string, runId: string): { state: 'active'; markerRemoved: boolean } {
     const { root, base } = custodyRoot(cwd, runId);
@@ -446,10 +447,12 @@ export function reopenCycle(cwd: string, runId: string): { state: 'active'; mark
         const approval = path.join(directory, 'approval.json');
         if (fs.existsSync(approval)) fs.renameSync(approval, path.join(directory, `superseded-${Date.now()}-${process.pid}.json`));
         let markerRemoved = false;
-        if (plan !== undefined && isRegularFileInside(root, plan) && !markersIn(contentAt(root, base, plan) ?? '').qa) {
+        if (plan !== undefined && isRegularFileInside(root, plan)) {
+            const inherited = markerPhases(contentAt(root, base, plan) ?? '');
             const file = path.join(root, ...plan.split('/'));
             const text = readBounded(file, MAX_PLAN_BYTES)!.toString('utf8');
-            if (markersIn(text).qa) { replaceFile(file, withoutQaMarkers(text), 0o644); markerRemoved = true; }
+            const cleared = withoutMarkers(text, ['qa', 'docs', 'retro'].filter((phase) => !inherited.includes(phase)));
+            if (cleared !== text) { replaceFile(file, cleared, 0o644); markerRemoved = true; }
         }
         writePhase(root, runId, 'active');
         return { state: 'active', markerRemoved } as const;

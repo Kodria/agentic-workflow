@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { addEntry, listEntries, ledgerPath, detectBranch, recurring, archiveLedger, resolveById, archiveRunLedger, archivedLedgers, runArchivePath, LedgerArchiveConflict } from '../../../src/core/ledger/store';
+import { addEntry, listEntries, ledgerPath, detectBranch, recurring, archiveLedger, resolveById, archiveRunLedger, archivedLedgers, runArchivePath } from '../../../src/core/ledger/store';
 import { ledgerFacts } from '../../../src/core/ledger/retro';
 import { addReviewRecord, attribute, listReviews } from '../../../src/core/ledger/reviews';
 import { scanProjectLedgers } from '../../../src/core/ledger/scan';
@@ -810,14 +810,40 @@ describe('retro ledger facts and the run archive', () => {
         expect(fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8')).toBe(first);
     });
 
-    test('entries newer than the run archive are neither merged nor overwritten', () => {
-        addEntry(cwd, entry());
+    test('entries newer than the run archive are added to it, once', () => {
+        addEntry(cwd, entry({ id: 'first' }));
         archiveRunLedger(cwd, 'feat-x', RUN);
         const archived = fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8');
-        addEntry(cwd, entry({ signature: 'later' }));
+        addEntry(cwd, entry({ id: 'second', signature: 'later' }));
+        resolveById(cwd, 'feat-x', 'second', 'fixed', '2026-12-24T11:00:00.000Z', 'cause-1');
 
-        expect(() => archiveRunLedger(cwd, 'feat-x', RUN)).toThrow(LedgerArchiveConflict);
-        expect(fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8')).toBe(archived);
-        expect(listEntries(cwd, 'feat-x').map((item) => item.signature)).toEqual(['later']);
+        expect(archiveRunLedger(cwd, 'feat-x', RUN)).toBe(true);
+
+        const merged = fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8');
+        expect(merged.startsWith(archived)).toBe(true);
+        expect(merged.trim().split('\n')).toHaveLength(3);
+        expect(fs.existsSync(ledgerPath(cwd, 'feat-x'))).toBe(false);
+        expect(ledgerFacts(cwd, 'feat-x', RUN)).toMatchObject({ findings: 2 });
+    });
+
+    test('a merge interrupted before the ledger is removed adds nothing twice', () => {
+        addEntry(cwd, entry({ id: 'first' }));
+        archiveRunLedger(cwd, 'feat-x', RUN);
+        addEntry(cwd, entry({ id: 'second', signature: 'later' }));
+        const real = fs.unlinkSync;
+        const spy = jest.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+            if (String(file).endsWith('.pending')) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+            return real(file);
+        });
+        try {
+            expect(() => archiveRunLedger(cwd, 'feat-x', RUN)).toThrow('busy');
+        } finally { spy.mockRestore(); }
+        addEntry(cwd, entry({ id: 'third', signature: 'latest' }));
+
+        expect(archiveRunLedger(cwd, 'feat-x', RUN)).toBe(true);
+
+        const lines = fs.readFileSync(runArchivePath(cwd, 'feat-x', RUN), 'utf8').trim().split('\n');
+        expect(lines.map((line) => (JSON.parse(line) as LedgerEntry).id)).toEqual(['first', 'second', 'third']);
+        expect(fs.existsSync(ledgerPath(cwd, 'feat-x'))).toBe(false);
     });
 });

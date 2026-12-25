@@ -46,9 +46,11 @@ export function finishPhase(cwd: string, runId: string, phase: 'docs', now: () =
 }
 
 /** Inserta la marca exacta de la fase en el plan sellado, una sola vez. */
-export function insertMarker(cwd: string, runId: string, phase: 'docs' | 'retro', now: () => Date = () => new Date()): PostQaOutcome {
+export function insertMarker(
+    cwd: string, runId: string, phase: 'docs' | 'retro', now: () => Date = () => new Date(), tolerated: readonly string[] = [],
+): PostQaOutcome {
     const delivery = verifyDelivery(cwd, runId);
-    if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
+    if (!delivery.reasons.every((reason) => tolerated.includes(reason))) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const root = checkoutAt(cwd).root.path;
     const ref = readApproval(root, runId)!.plan?.ref;
     if (ref === undefined) return { status: 'rejected', reasons: ['no-bound-plan'] };

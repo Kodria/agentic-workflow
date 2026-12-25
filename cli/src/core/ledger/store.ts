@@ -7,6 +7,7 @@ import type { LedgerEntry, LedgerResolveRecord, ResolvedHow } from './types';
 import { clusterEntries } from './cluster';
 import type { RecurringCluster } from './cluster';
 import { programPath } from '../program-path';
+import { writeFileAtomicDurable } from '../atomic-file';
 
 const LEDGER_DIR = path.join('.awm', 'ledger');
 
@@ -285,23 +286,41 @@ export function runArchivePath(cwd: string, branch: string, runId: string): stri
     return path.join(cwd, LEDGER_DIR, 'archive', `${ledgerFilename(branch)}-${archiveLabel(runId)}.jsonl`);
 }
 
-export class LedgerArchiveConflict extends Error {
-    constructor() {
-        super('the run already has an archive and the branch ledger has newer entries');
-    }
+const endedLine = (text: string): string => (text === '' || text.endsWith('\n') ? text : `${text}\n`);
+
+/** Appends the set-aside entries to the archive, unless it already ends with them, and drops them. */
+function addToArchive(archive: string, pending: string): void {
+    const kept = endedLine(destinationExists(archive) ? fs.readFileSync(archive, 'utf8') : '');
+    const added = endedLine(fs.readFileSync(pending, 'utf8'));
+    if (!`\n${kept}`.endsWith(`\n${added}`)) writeFileAtomicDurable(archive, `${kept}${added}`);
+    fs.unlinkSync(pending);
 }
 
 /**
- * Archives the branch ledger under the run, once. Repeating it keeps the archive already made and
- * never merges or replaces it. Returns whether the run has an archive afterwards.
+ * Brings the run archive up to date with the branch ledger. The first time it is a rename; later
+ * entries are first set aside, so a line written meanwhile stays in the ledger, and then appended.
+ * Repeating it after any interruption adds nothing twice. Returns whether the run has an archive.
  */
 export function archiveRunLedger(cwd: string, branch: string, runId: string): boolean {
     const destination = runArchivePath(cwd, branch, runId);
-    if (!destinationExists(destination)) return archiveLedger(cwd, branch, runId);
+    const pending = path.join(cwd, LEDGER_DIR, `${ledgerFilename(branch)}-${archiveLabel(runId)}.pending`);
+    if (!destinationExists(destination) && !sourceExists(pending)) return archiveLedger(cwd, branch, runId);
     const projectRoot = fs.realpathSync(cwd);
     const ledgerRoot = assertSafeDirectory(path.join(projectRoot, LEDGER_DIR), projectRoot, 'root');
-    const archiveRoot = assertSafeDirectory(path.join(ledgerRoot, 'archive'), ledgerRoot, 'archive');
-    assertSafeLedgerSource(path.join(archiveRoot, path.basename(destination)), archiveRoot);
-    if (sourceExists(ledgerPath(cwd, branch))) throw new LedgerArchiveConflict();
+    const archive = path.join(ledgerRoot, 'archive', path.basename(destination));
+    if (!sourceExists(path.dirname(archive))) fs.mkdirSync(path.dirname(archive));
+    const archiveRoot = assertSafeDirectory(path.dirname(archive), ledgerRoot, 'archive');
+    if (destinationExists(archive)) assertSafeLedgerSource(archive, archiveRoot);
+    const merge = (): void => {
+        assertSafeLedgerSource(pending, ledgerRoot);
+        addToArchive(archive, pending);
+    };
+    if (sourceExists(pending)) merge();
+    const active = ledgerPath(cwd, branch);
+    if (sourceExists(active)) {
+        assertSafeLedgerSource(active, ledgerRoot);
+        fs.renameSync(active, pending);
+        merge();
+    }
     return true;
 }
