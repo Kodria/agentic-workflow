@@ -9,9 +9,10 @@ import { isDeepStrictEqual } from 'util';
 import { appendRunEvents, closeRun } from '../audit/binding';
 import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
 import { operationOf } from '../audit/events';
-import { readOwner, samePlace, type Checkout, type Owner } from '../audit/owner';
+import { neverBound, readOwner, samePlace, type Checkout, type Owner } from '../audit/owner';
 import { AUDIT_DIR, AuditError, isRunId } from '../audit/schema';
-import { changedFiles, currentBranch, isAncestor, runGit } from '../changes/git';
+import { changedFiles, currentBranch, headSha, isAncestor, isSafeRef, mergeBase as mergeBaseWith, runGit } from '../changes/git';
+import { resolveRange } from '../changes/range';
 import { loadFrontmatter, RECORD_FILE_RE, splitRecord } from '../changes/parse';
 import { isRegularFileInside } from '../changes/fs-safe';
 import { readRecord, replaceRecord, unchangedSince } from '../changes/record-io';
@@ -105,7 +106,7 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
 
 export type BranchCycle =
     | { kind: 'none' }
-    | { kind: 'unsealed'; runId: string }
+    | { kind: 'unsealed'; runId: string; unbound: boolean }
     | { kind: 'abandoned'; runId: string }
     | { kind: 'lost'; runId: string; closed: boolean }
     | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean; unrecorded: boolean }
@@ -134,15 +135,18 @@ function knownRuns(checkout: Checkout): string[] {
  * Manda, en este orden: una ejecución sin sellar; una abandonada que no sustituye ningún sello posterior
  * (uno que cubre la rama, o tomado en este checkout y esta rama y presente en su historia); la sellada más
  * reciente cuyo commit está en el rango; un commit sellado que salió de la historia; un sello perdido.
+ *
+ * Una abandonada que nunca se vinculó no anula el sello que cubre la rama, y sin nombre de rama no es de
+ * ninguna. `droppingUnbound` contesta lo que quedaría tras abandonar las abiertas sin vincular.
  */
-export function branchCycle(cwd: string, mergeBase: string, head: string): BranchCycle {
+export function branchCycle(cwd: string, mergeBase: string, head: string, options: { droppingUnbound?: boolean } = {}): BranchCycle {
     // La ruta con la que se selló: Git puede escribir la misma carpeta de otra forma.
     const checkout = checkoutAt(cwd);
     const root = checkout.root.path;
     const carries = (commit: string, runId: string): boolean => runGit(root, ['cat-file', '-e', `${commit}:${auditPath(runId)}`]) !== null;
     const current = currentBranch(root);
-    let unsealed: string | null = null;
-    const abandoned: Array<{ runId: string; at: string }> = [];
+    let unsealed: { runId: string; unbound: boolean } | null = null;
+    const abandoned: Array<{ runId: string; at: string; unbound: boolean }> = [];
     let superseding = 0;
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
     let rewritten: Extract<BranchCycle, { kind: 'rewritten' }> | null = null;
@@ -178,19 +182,24 @@ export function branchCycle(cwd: string, mergeBase: string, head: string): Branc
                 superseding = Math.max(superseding, Date.parse(approval.sealedAt));
             }
             if (owner?.abandoned !== undefined) {
-                if (inRange || named()) abandoned.push({ runId, at: owner.abandoned.at });
+                if (inRange || named()) abandoned.push({ runId, at: owner.abandoned.at, unbound: false });
             } else if (inRange) sealed.push({ runId, approval, closed });
             else if (!reachable && tied()) rewritten = { kind: 'rewritten', runId, approval, closed, unrecorded: !carries(head, runId) };
         } else if (owner?.abandoned !== undefined) {
-            if (named()) abandoned.push({ runId, at: owner.abandoned.at });
+            const unbound = neverBound(owner);
+            if (!(unbound && owner.branch === null) && named()) abandoned.push({ runId, at: owner.abandoned.at, unbound });
         } else if (broken) {
             if (tied()) lost = { kind: 'lost', runId, closed };
-        } else if (owner !== null && owner.state !== 'closed' && named()) unsealed = runId;
+        } else if (owner !== null && owner.state !== 'closed' && named()) {
+            const unbound = neverBound(owner);
+            // Entre varias manda la vinculada: soltar la otra no cambia nada.
+            if (!(unbound && options.droppingUnbound) && (unsealed === null || !unbound)) unsealed = { runId, unbound };
+        }
     }
-    if (unsealed !== null) return { kind: 'unsealed', runId: unsealed };
-    const dropped = abandoned.find((run) => superseding < Date.parse(run.at));
-    if (dropped !== undefined) return { kind: 'abandoned', runId: dropped.runId };
+    if (unsealed !== null) return { kind: 'unsealed', ...unsealed };
     const newest = sealed.sort((left, right) => left.approval.sealedAt.localeCompare(right.approval.sealedAt)).at(-1);
+    const dropped = abandoned.find((run) => superseding < Date.parse(run.at) && !(run.unbound && newest !== undefined));
+    if (dropped !== undefined) return { kind: 'abandoned', runId: dropped.runId };
     if (newest !== undefined) return { kind: 'sealed', ...newest };
     return rewritten ?? lost ?? { kind: 'none' };
 }
@@ -223,6 +232,53 @@ const listed = (items: readonly string[]): string => `${items.slice(0, 10).join(
  * pregunta exija el sello (`requireSeal`): entonces no encontrar la ejecución también es un rechazo.
  */
 export function branchClosure(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean } = {}): Closure | null {
+    const closure = closureAt(root, mergeBase, head, options);
+    if (closure === null || closure.ok) return closure;
+    const other = otherBase(root, mergeBase, head);
+    return other === null ? closure : {
+        ...closure,
+        remedy: `pass \`--base ${other.arg}\` ${other.when}: the seal of run ${other.closure.runId} covers the branch from there; otherwise ${closure.remedy}`,
+    };
+}
+
+/**
+ * Otra base de entrega desde la que un sello que este checkout ya tiene cubre la rama, comprobada con el mismo
+ * juicio. Solo dos se proponen: la rama sobre la que se abrió la ejecución, si va por delante de la pedida
+ * (ramas apiladas), y, trabajando sobre esa misma rama (el tronco), el commit desde el que QA leyó. Una base
+ * fijada a un commit o atrasada no: es justo lo que `unseenPaths` rechaza.
+ */
+function otherBase(root: string, mergeBase: string, head: string): { arg: string; when: string; closure: Closure & { ok: true } } | null {
+    const checkout = checkoutAt(root);
+    const current = currentBranch(checkout.root.path);
+    for (const runId of knownRuns(checkout)) {
+        let owner: Owner | null;
+        let approval: Approval | null;
+        try {
+            owner = readOwner(runDir(checkout, runId), runId);
+            approval = readApproval(checkout.root.path, runId);
+        } catch { continue; }
+        const ref = owner?.baseRef;
+        if (owner === null || approval === null || ref === undefined || !isSafeRef(ref) || !namesHere(checkout, owner, current)) continue;
+        // Una etiqueta o un commit no siguen a la entrega.
+        const full = runGit(root, ['rev-parse', '--symbolic-full-name', ref])?.trim() ?? '';
+        const branch = /^refs\/(?:heads|remotes\/[^/]+)\/(.+)$/.exec(full)?.[1];
+        if (branch === undefined) continue;
+        const stacked = mergeBaseWith(root, ref);
+        const candidates = [
+            ...(stacked !== null && isAncestor(root, mergeBase, stacked) ? [{ from: stacked, arg: ref, when: `if this branch is delivered onto ${ref}` }] : []),
+            ...(current === branch ? [{ from: approval.base, arg: approval.base, when: 'where QA read from on this trunk' }] : []),
+        ];
+        for (const { from, arg, when } of candidates) {
+            if (from === mergeBase) continue;
+            const closure = closureAt(root, from, head, { requireSeal: true });
+            if (closure?.ok) return { arg, when, closure };
+        }
+    }
+    return null;
+}
+
+/** El juicio de `branchClosure` desde una base concreta. */
+function closureAt(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean }): Closure | null {
     const cycle = branchCycle(root, mergeBase, head);
     const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
     if (cycle.kind === 'none') {
@@ -259,6 +315,12 @@ export function branchClosure(root: string, mergeBase: string, head: string, opt
         return refused('cycle-not-sealed', `run ${runId} of this branch was abandoned and certifies nothing`, `${OPEN_AND_SEAL}: the new seal supersedes it`);
     }
     if (cycle.kind === 'unsealed') {
+        const without = cycle.unbound ? branchCycle(root, mergeBase, head, { droppingUnbound: true }) : null;
+        if (without?.kind === 'sealed') {
+            return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`,
+                `it was never bound: drop it with \`awm cycle abandon --run ${runId} --reason <text>\`, which leaves the seal of run ${without.runId} in force; `
+                + `or take it through QA and seal it`);
+        }
         return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`,
             `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}; `
             + `if the run is stuck, \`awm cycle abandon --run ${runId} --reason <text>\` releases the checkout, and this work then needs a sealed run of its own`);
@@ -352,6 +414,24 @@ function touched(before: Parsed, after: Parsed): string[] {
     return [...keys, ...(sections ? [] : ['body'])];
 }
 
+/**
+ * La cobertura que exige `change new --refresh` (enmienda A1, punto 1), desde la base de entrega por defecto o
+ * desde la que ese rechazo propondría: `apply` no recibe `--base`. `null` cuando el sello de `runId` cubre la rama.
+ */
+function uncoveredBy(root: string, runId: string): (Closure & { ok: false }) | null {
+    const head = headSha(root);
+    if (head === null) throw new AuditError('io', 'git could not read HEAD');
+    const range = resolveRange(root, undefined);
+    // Sin base que resolver no hay nada por delante de ella: solo cabe la que el tronco proponga.
+    const mergeBase = range.ok ? range.mergeBase : head;
+    const closure = closureAt(root, mergeBase, head, { requireSeal: true })!;
+    if (closure.ok && closure.runId === runId) return null;
+    if (otherBase(root, mergeBase, head)?.closure.runId === runId) return null;
+    return closure.ok
+        ? { ok: false, code: 'cycle-not-sealed', message: `run ${closure.runId} is the one that covers this branch`, remedy: `apply the record with \`--run ${closure.runId}\`` }
+        : closure;
+}
+
 /** `cycle apply --phase record`: sustituye la narrativa del único Change Record nuevo de un ciclo certificado y cerrado. */
 export function applyRecord(cwd: string, runId: string, raw: unknown): PostQaOutcome {
     const patch = parsePatch(raw);
@@ -370,6 +450,10 @@ export function applyRecord(cwd: string, runId: string, raw: unknown): PostQaOut
     const name = path.posix.basename(patch.path);
     if (patch.path !== `${RECORD_DIR}/${name}` || !RECORD_FILE_RE.test(name) || !isRegularFileInside(root, patch.path)
         || !branchRecord(root, delivery.commit!, forkPoint(root), patch.path)) return rejected('record-not-authorized', [patch.path]);
+    const uncovered = uncoveredBy(root, runId);
+    if (uncovered !== null) {
+        return { status: 'rejected', reasons: [uncovered.code], details: [{ reason: uncovered.code, paths: [patch.path], next: `${uncovered.message}; ${uncovered.remedy}` }] };
+    }
     const target = path.join(root, ...patch.path.split('/'));
     const current = readRecord(target, name);
     if (!current.ok || bytesDigest(Buffer.from(current.text, 'utf8')) !== patch.priorDigest) return rejected('record-changed', [patch.path]);

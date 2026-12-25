@@ -62,6 +62,10 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
         if (request.base !== undefined && (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(request.base) || !isAncestor(run.root, request.base, 'HEAD'))) {
             throw usage('--base must be a commit id that HEAD descends from');
         }
+        // El sello certifica desde la base de QA del run: una revisión de rama que leyera desde más tarde dejaría fuera lo primero.
+        if (request.branch === true && request.base !== undefined && !isAncestor(run.root, request.base, run.base)) {
+            throw usage(`--base: a branch review reads from the QA base of the run, ${run.base}, or earlier`);
+        }
 
         const digestNow = (): string => reviewCandidateDigest(run.root, run.base, run.auditExclude);
         const candidate = digestNow();

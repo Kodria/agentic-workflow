@@ -8,11 +8,13 @@ import { bindRun } from '../../../src/core/audit/binding';
 import { reopenCycle, sealCycle } from '../../../src/core/evidence/approval';
 import { readApproval } from '../../../src/core/evidence/approval-record';
 import { candidateChanges } from '../../../src/core/evidence/candidate';
+import { bytesDigest } from '../../../src/core/evidence/write-policy';
+import { PENDING_MARKER } from '../../../src/core/changes/types';
 import { readPhaseState } from '../../../src/core/evidence/phase-state';
 import type { CommandResult } from '../../../src/core/command-result';
 import { makeAuditRepo, commonCycleDir, type AuditRepo } from '../../helpers/audit-fixture';
 import {
-    accreditReviews, closeCycle, installRegistry, makeNativeRepo, makeSealedRepo, openCycle, PROTOCOL, runCli, SEALED_PLAN, sealRework,
+    accreditReviews, applyCli, closeCycle, installRegistry, makeNativeRepo, makeSealedRepo, openCycle, PROTOCOL, runCli, SEALED_PLAN, sealRework,
     type InstalledRegistry, type NativeRepo, type SealedRepo,
 } from '../../helpers/native-fixture';
 
@@ -289,6 +291,9 @@ describe('a seal certifies only what its QA reviewed', () => {
         const unknown = runCli(['cycle', 'open', '--flow', 'development-process', '--base', 'nowhere'], repo.root);
         expect(unknown.status).toBe(1);
         expect(unknown.stderr).toContain('--base');
+        const syntax = runCli(['cycle', 'open', '--flow', 'development-process', '--base', 'HEAD~1'], repo.root);
+        expect(syntax.status).toBe(1);
+        expect(syntax.stderr).toContain('revision syntax');
 
         const runId = sealOver('--base', 'trunk');
 
@@ -467,6 +472,173 @@ describe('what reaches the delivery base after the run opened', () => {
     });
 });
 
+/** Replaces the pending narrative of the record, as `cycle apply --phase record` receives it. */
+const applyNarrative = (made: SealedRepo) => {
+    const file = path.join(made.root, ...record.split('/'));
+    const text = fs.readFileSync(file, 'utf8');
+    return applyCli(made, 'record', { path: record, priorDigest: bytesDigest(Buffer.from(text)), content: text.split(PENDING_MARKER).join('filled') });
+};
+
+describe('a run opened and never bound', () => {
+    const abandon = (runId: string): { next: string } => {
+        const dropped = runCli(['cycle', 'abandon', '--run', runId, '--reason', 'opened twice'], repo.root);
+        expect({ status: dropped.status, stderr: dropped.stderr }).toEqual({ status: 0, stderr: '' });
+        return JSON.parse(dropped.stdout) as { next: string };
+    };
+
+    it('blocks while it is open, names abandon, and once dropped leaves the covering seal in force', () => {
+        const made = sealed();
+        closeCycle(made);
+        const { runId } = openCycle(made.root);
+
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr).toContain(`awm cycle abandon --run ${runId}`);
+        expect(refused.stderr).toContain(`the seal of run ${made.runId} in force`);
+        expect(abandon(runId).next).toContain('stays in force');
+        expect(runChangeNew(made.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0, stderr: '' });
+        expect(applyNarrative(made).body).toMatchObject({ status: 'applied' });
+    });
+
+    it('still counts once dropped where no seal covers the branch', () => {
+        protocolInstalled();
+        abandon(openCycle(repo.root).runId);
+
+        const refused = create();
+
+        uncertified(refused);
+        expect(refused.stderr).toContain('was abandoned');
+    });
+
+    it('does not spare the seal from a run that was bound and then dropped', () => {
+        const made = sealed();
+        closeCycle(made);
+        const { runId } = openCycle(made.root);
+        bindRun(made.root, runId, made.root);
+        expect(abandon(runId).next).toContain('needs a sealed run of its own');
+
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr).toContain('was abandoned');
+    });
+
+    /** A run opened with HEAD detached, so no branch name says where it belongs; `then` follows its opening. */
+    const detached = (then: (runId: string) => void): void => {
+        protocolInstalled();
+        git('checkout', '-q', '--detach');
+        const { runId } = openCycle(repo.root);
+        then(runId);
+        git('checkout', '-q', '-b', 'feat/declared', 'main');
+        declare();
+    };
+
+    it('does not apply to any branch once dropped, having no branch to name it', () => {
+        detached((runId) => { abandon(runId); });
+
+        expect(validate()).toMatchObject({ code: 0, state: 'exempt' });
+        git('checkout', '-q', 'feat/x');
+        const refused = create();
+        uncertified(refused);
+        expect(refused.stderr).not.toContain('was abandoned');
+    });
+
+    it('keeps applying while it is open', () => {
+        detached(() => undefined);
+
+        expect(validate()).toMatchObject({ code: 2, codes: ['cycle-not-sealed'] });
+    });
+});
+
+describe('cycle apply --phase record holds the coverage of change new --refresh', () => {
+    it.each<[string, (made: SealedRepo, partial: string) => void]>([
+        ['the delivery base took commits of the branch', (made, partial) => { made.git('branch', '-q', '-f', 'main', partial); }],
+        ['another run of the branch is open', (made) => { openCycle(made.root); }],
+    ])('refuses once %s', (_name, uncover) => {
+        let partial = '';
+        const made = sealed({
+            beforeSeal: (built) => {
+                built.put('half.txt', 'half\n');
+                built.snapshot('feat: half');
+                partial = built.git('rev-parse', 'HEAD');
+                built.git('rm', '-q', 'half.txt');
+                built.git('commit', '-q', '-m', 'fix: drop half');
+            },
+        });
+        closeCycle(made);
+        expect(runChangeNew(made.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0, stderr: '' });
+        uncover(made, partial);
+        uncertified(runChangeNew(made.root, 'feature', { base: 'main', refresh: true }, { now }));
+        const before = fs.readFileSync(path.join(made.root, record), 'utf8');
+
+        const refused = applyNarrative(made);
+
+        expect(refused.status).toBe(1);
+        expect(refused.body).toMatchObject({ status: 'rejected', reasons: ['cycle-not-sealed'], details: [{ paths: [record] }] });
+        expect(fs.readFileSync(path.join(made.root, record), 'utf8')).toBe(before);
+    });
+});
+
+describe('a branch stacked on another', () => {
+    /** `parent` carries one commit over `main`; the run of `feat/x`, cut from it, was opened with `--base parent`. */
+    function stacked(parentWork = true): SealedRepo {
+        const made = sealed({ branch: undefined });
+        closeCycle(made);
+        git('checkout', '-q', '-b', 'parent');
+        if (parentWork) commit('parent.txt');
+        git('checkout', '-q', '-b', 'feat/x');
+        const opened = runCli(['cycle', 'open', '--flow', 'development-process', '--base', 'parent'], repo.root);
+        const { runId } = JSON.parse(opened.stdout) as { runId: string };
+        bindRun(repo.root, runId, repo.root);
+        commit('work.txt');
+        expect(JSON.parse(runCli(['sensors', 'run'], repo.root).stdout)).toMatchObject({ overall: 'pass' });
+        accreditReviews(repo.root, runId);
+        expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
+        const stackedRun = { ...made, runId };
+        expect(runCli(['cycle', 'finish', '--phase', 'close', '--run', runId], repo.root).status).toBe(0);
+        git('add', '-A', '--', 'docs/awm');
+        git('commit', '-q', '-m', 'chore: record');
+        return stackedRun;
+    }
+
+    it('names the base of the run first, which certifies with the seal it has', () => {
+        const made = stacked();
+
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr).toContain('delivered onto parent');
+        expect(refused.stderr.indexOf('`--base parent`')).toBeGreaterThan(-1);
+        expect(refused.stderr.indexOf('`--base parent`')).toBeLessThan(refused.stderr.indexOf('awm cycle open'));
+        const verdict = runChangeValidate(made.root, undefined, { base: 'main', json: true });
+        expect(verdict.stdout).toContain('--base parent');
+        expect(runChangeNew(made.root, 'feature', { base: 'parent' }, { now })).toMatchObject({ code: 0, stderr: '' });
+        expect(applyNarrative(made).body).toMatchObject({ status: 'applied' });
+    });
+
+    it('never offers a ref that is behind the delivery base asked for', () => {
+        // `parent` stayed where the run started while the delivery base took part of the branch.
+        const made = stacked(false);
+        git('branch', '-q', '-f', 'main', 'HEAD~1');
+
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr).not.toContain('--base parent');
+    });
+
+    it('does not offer it when it would not certify either', () => {
+        const made = stacked();
+        openCycle(made.root);
+        // An open run holds the branch whatever the base.
+        const refused = runChangeNew(made.root, 'feature', { base: 'main' }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr).not.toContain('--base parent');
+    });
+});
+
 describe('a delivery base that moved under a QA base that did not follow it', () => {
     const open = (args: string[]): string => {
         const opened = runCli(['cycle', 'open', '--flow', 'development-process', ...args], repo.root);
@@ -538,6 +710,8 @@ describe('a delivery base that moved under a QA base that did not follow it', ()
         expect(verdict.code).toBe(2);
         expect(verdict.stdout).toContain('shared.txt');
 
+        // Naming the older base would certify what the trunk already holds as part of this branch: never offered.
+        expect(refused.stderr).not.toContain(`--base ${fork}`);
         // Exactly what the refusal prints: close first when it says so, then a run from the base it names.
         const closing = /awm cycle finish --run ([0-9a-f-]{36}) --phase close/.exec(refused.stderr);
         expect(closing?.[1]).toBe(closed ? undefined : runId);
@@ -563,6 +737,32 @@ describe('a trunk without a remote', () => {
         expect(refused.stderr).toMatch(/remedy: .*--base <ref>/);
 
         expect(runChangeNew(made.root, 'feature', { base: start }, { now })).toMatchObject({ code: 0, stderr: '' });
+        expect(applyNarrative(made).body).toMatchObject({ status: 'applied' });
+    });
+
+    it('names where the run read from when a narrower --base leaves a file half seen', () => {
+        let narrow = '';
+        const made = sealed({
+            branch: undefined,
+            beforeSeal: (built) => {
+                built.put('twice.txt', 'one\n');
+                built.snapshot('feat: one');
+                narrow = built.git('rev-parse', 'HEAD');
+                built.put('twice.txt', 'two\n');
+                built.snapshot('fix: two');
+            },
+        });
+        closeCycle(made);
+        const { base } = readApproval(made.root, made.runId)!;
+
+        // On the trunk the default base is HEAD itself, which no seal can cover from: name where the seal does.
+        expect(runChangeNew(made.root, 'feature', {}, { now }).stderr).toContain(`\`--base ${base}\``);
+        const refused = runChangeNew(made.root, 'feature', { base: narrow }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr.indexOf(`\`--base ${base}\``)).toBeGreaterThan(-1);
+        expect(refused.stderr.indexOf(`\`--base ${base}\``)).toBeLessThan(refused.stderr.indexOf('awm cycle open'));
+        expect(runChangeNew(made.root, 'feature', { base }, { now })).toMatchObject({ code: 0, stderr: '' });
     });
 });
 

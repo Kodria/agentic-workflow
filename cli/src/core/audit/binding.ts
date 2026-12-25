@@ -10,7 +10,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { readApproval, readPhaseName, writePhase } from '../evidence/approval-record';
-import { currentBranch, headSha, isAncestor, listWorktreeRoots } from '../changes/git';
+import { currentBranch, headSha, isAncestor, isSafeRef, listWorktreeRoots } from '../changes/git';
 import { deliveryBase } from '../changes/range';
 import { emptyCursor, recoverCursor } from './cursor';
 import {
@@ -35,6 +35,9 @@ export function openRun(cwd: string, options: OpenRunOptions): RunHandle {
         const openedAt = headSha(checkout.root.path);
         if (openedAt === null) throw new AuditError('not-repository', 'the repository has no commit to anchor the run');
         // QA revisa desde el merge-base con la base de entrega, resuelta como lo hace `change new`; sin resolverla, desde HEAD.
+        if (options.baseRef !== undefined && !isSafeRef(options.baseRef)) {
+            throw new AuditError('invalid-event', '--base does not accept revision syntax or option-like names: pass a branch, a tag or a commit id');
+        }
         const delivery = deliveryBase(checkout.root.path, options.baseRef);
         if (delivery === null && options.baseRef !== undefined) {
             throw new AuditError('invalid-event', '--base must name a commit that shares history with HEAD');

@@ -448,6 +448,17 @@ describe('stale verdict (VAL-03)', () => {
     expect(field(branchCapsule(['--role', 'quality-lens']).capsule, 'surfaces')).toContain('src/feature.ts');
   });
 
+  it('never narrows a branch QA capsule to a base later than the one the seal certifies from', () => {
+    const first = field(branchCapsule(['--role', 'quality-lens']).capsule, 'evidence').match(/base: ([0-9a-f]{40})/)![1];
+    const later = commitAll('the work');
+    for (const role of ['fidelity', 'quality-lens']) {
+      expect(() => branchCapsule(['--role', role, '--base', later])).toThrow('--base');
+      expect(field(branchCapsule(['--role', role, '--base', first]).capsule, 'evidence')).toContain(`base: ${first}`);
+    }
+    // A slice role still starts where the controller says.
+    expect(field(capsule(['--role', 'code-quality', '--base', later]).capsule, 'evidence')).toContain(`base: ${later}`);
+  });
+
   it('does not record a base declared once the slice was already under review', () => {
     const done = commitAll('implemented by the controller');
     review(['--scope', 'S1', '--role', 'code-quality']);

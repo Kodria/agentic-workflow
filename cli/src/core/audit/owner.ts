@@ -56,6 +56,9 @@ export type SessionResolution =
     | { ok: false; reason: 'no-binding' | 'invalid-index' | 'not-bound' | 'stale-generation' | 'destination-unavailable' };
 
 export const isPlain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** Sigue como `open` la dejó: nunca tuvo un checkout en el que trabajar. Abandonarla no la vincula. */
+export const neverBound = (owner: Owner): boolean => owner.boundAt === undefined && owner.generation === 1;
+
 export const samePlace = (left: FileIdentity, right: FileIdentity): boolean => sameIdentity(left, right);
 export const handle = (owner: Owner): RunHandle => ({ runId: owner.runId, generation: owner.generation, state: owner.state, root: owner.root.path });
 

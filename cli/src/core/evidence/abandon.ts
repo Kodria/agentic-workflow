@@ -5,7 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { checkoutAt, hold, locked, lockedRun, placeOf, write } from '../audit/custody';
-import { samePlace, saveOwner, type Abandonment, type Checkout, type Owner, type Place } from '../audit/owner';
+import { neverBound, samePlace, saveOwner, type Abandonment, type Checkout, type Owner, type Place } from '../audit/owner';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { dropPointers } from '../audit/sessions';
 import { sanitized } from '../audit/store';
@@ -137,11 +137,14 @@ export function abandonRun(cwd: string, runId: string, reason: string, options: 
         };
         const outcome = (owner: Owner, recorded?: 'audit' | 'local'): AbandonOutcome => {
             const file = `${AUDIT_DIR}/${owner.runId}.jsonl`;
+            const branch = neverBound(owner)
+                ? 'it was never bound, so a seal of another run that covers the branch stays in force; without one, the branch needs a sealed run of its own'
+                : 'its branch needs a sealed run of its own';
             const commit = fs.existsSync(`${root}/${file}`) ? ` Commit \`${file}\` before sealing another run.` : '';
             return {
                 runId, status: 'abandoned', repeated: recorded === undefined, ...(recorded === undefined ? {} : { recorded }),
                 next: 'the run is terminal and certifies nothing, even if its checkout reappears: open and bind a new run with '
-                    + `\`awm cycle open --flow <id>\` and \`awm cycle bind\`; its branch needs a sealed run of its own.${commit}`,
+                    + `\`awm cycle open --flow <id>\` and \`awm cycle bind\`; ${branch}.${commit}`,
             };
         };
         const before = lockedRun(checkout, runId, ({ owner }) => owner);
