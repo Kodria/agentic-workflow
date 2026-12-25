@@ -1277,7 +1277,7 @@ report instead, where each detail names the next step.
 
 | Verb | What it does |
 |---|---|
-| `open --flow <id>` | Reserve a run and freeze the expectations of a flow. Prints `runId`, `state`, `protocol`. |
+| `open --flow <id> [--base <ref>]` | Reserve a run and freeze the expectations of a flow. Prints `runId`, `state`, `protocol`. The [run base](#the-run-base), from which QA reviews, is the merge base of HEAD with the delivery base. |
 | `bind --run <id> --worktree <path>` | Transfer custody once to a worktree of this repository, or to this checkout. Required before `reserve` or `seal`, even when you stay in the same checkout. |
 | `resume --run <id>` | Continue a run from its bound root. |
 | [`abandon --run <id> --reason <text>`](#abandon) | Drop a run for good: an unsealed one from its checkout, or with `--checkout-lost` one whose checkout is gone. It certifies nothing. |
@@ -1291,6 +1291,10 @@ report instead, where each detail names the next step.
 | `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
 | `apply`, `finish` | The steps after the seal (below). |
 
+### The run base
+
+QA reviews a run from its base: the merge base of HEAD with the delivery base, resolved as `change new` resolves it (`--base`, else the first default branch that shares history with HEAD), not the HEAD the run was opened at. So design, plan and code committed before `open` are reviewed too. Pass `--base <ref>` when the branch delivers somewhere else; a ref that cannot be resolved is refused. When no default base can be resolved, the run base is HEAD, and such a run covers only what comes after it. Phase marks and the worktree `bind` accepts are still judged against the HEAD at `open`.
+
 ### When a sealed run is required
 
 With the protocol required, `change new` and `change new --refresh` certify only what a sealed, closed, certified and still deliverable run covers. Anything else is refused, and a sensor receipt for HEAD is never used instead: not finding a run does not fall back to the historic rules.
@@ -1303,9 +1307,9 @@ The protocol is **required** when:
 
 So a run keeps its obligations when the CLI and registry pair changes or the registry is removed: restore the pair and complete a cycle, or use the [exemption](#awm-change-validate-path). A repository that abandoned a run keeps requiring a seal after uninstalling the registry. Everywhere else the historic rules apply.
 
-A run **covers** a branch when this checkout sealed it, the sealed commit is in `merge-base(base, HEAD)..HEAD`, and nothing after that commit goes beyond what the delivery check allows. Local cycle state **applies** to the branch when it is:
+A run **covers** a branch when this checkout sealed it, its run base is the delivery merge base or an ancestor of it, the sealed commit is in `merge-base(base, HEAD)..HEAD`, and nothing after that commit goes beyond what the delivery check allows. A run whose base is later than the merge base is refused (`cycle-not-sealed`), naming the commits its QA never reviewed: open a run with `--base <merge-base>` and take the change through QA. Local cycle state **applies** to the branch when it is:
 
-- a seal whose commit is in that range;
+- a seal whose commit is in that range, held by this checkout even if it was taken while the checkout had another path (renamed or copied): the delivery check then refuses it (`seal-foreign-checkout`);
 - a lost seal, or one whose commit left the history, of a run whose record names this checkout and this branch (or whose audit record the branch adds), while the audit record is not in the base;
 - a run that did not close, or was abandoned, whose record names this checkout and this branch, while its audit record is not in the base. A seal taken after an abandonment supersedes it when that seal covers the branch, or was taken by this checkout for this branch and is in its history; a seal of another branch that reached the base does not. An open run is never superseded: seal it or abandon it.
 
@@ -1320,7 +1324,7 @@ awm cycle abandon --run <id> --reason <text> [--checkout-lost]
 `abandon` drops a run for good. It takes an explicit run id and a reason of one line (at most 500 characters).
 
 - **Without `--checkout-lost`** it admits only an unsealed run, from the checkout that holds it (the same directory, even after it was moved or renamed; the record is then written where it is now). A sealed run is refused (`reopen` it first), and so is a closed one, a run of another checkout, and a checkout with uncommitted changes (commit or discard them first).
-- **With `--checkout-lost`** it is the administrative recovery of a run whose checkout is gone for good, and the only way out for a sealed one. It is accepted only when all of this holds: the path of the checkout does not exist (one that cannot be read does not count); no registered worktree is that checkout, and no registered worktree has a missing directory (run `git worktree repair` or `git worktree prune` first); and neither this checkout nor another registered worktree holds the local state of the run (`.awm/evidence/cycles/<id>`). On any doubt it is refused.
+- **With `--checkout-lost`** it is the administrative recovery of a run whose checkout is gone for good, and the only way out for a sealed one. It is accepted only when all of this holds: the path of the checkout does not exist (one that cannot be read does not count); no registered worktree is that checkout, and no registered worktree has a missing directory (run `git worktree repair` or `git worktree prune` first); and neither this checkout nor another registered worktree holds the local state of the run (`.awm/evidence/cycles/<id>`). On any doubt it is refused. When another directory now stands at the path of the checkout, neither form works while it is there: move it elsewhere (or remove it), then use `--checkout-lost`.
 
 Both work while the pinned CLI and registry pair differs. `abandon` adds `run.abandon` to the run's audit record with a digest of the reason (the text stays in the local cycle record, out of Git), deletes neither the run directory, the seal state nor any other evidence, and repeating it changes nothing. It prints `runId`, `status`, `repeated`, `recorded` (`audit`, or `local` when the audit record cannot be written) and `next`.
 
@@ -1368,7 +1372,8 @@ a worktree`). In order:
    not implementers and with no blocker or pending dispatch. What is required
    follows the flow frozen at `open`:
    - `development-process`, a flow that declares a `qa` step that applies or
-     whose applicability is unknown, and a flow that cannot be reconstructed
+     whose applicability is unknown (an approved project exception on that step
+     changes nothing), and a flow that cannot be reconstructed
      from the run record: both QA tracks, a `fidelity` review and a
      `quality-lens` (or `security`) review, by different reviewers;
    - any other admitted flow (for example `systematic-debugging`): at least one
