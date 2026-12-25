@@ -11,6 +11,7 @@ import { reopenCycle, sealCycle, type SealOutcome } from '../../core/evidence/ap
 import { readPhaseState } from '../../core/evidence/phase-state';
 import { verifyDelivery } from '../../core/evidence/delivery';
 import { applyRecord, DELIVERY_DECISIONS, finishClose } from '../../core/evidence/finish';
+import { BASE_OPTION_HELP } from '../../core/changes/range';
 import { detailsFor } from '../../core/evidence/reasons';
 import { assertPair, pinnedPair, suspension } from '../../core/evidence/protocol';
 import { applyPatch, finishPhase, type PostQaOutcome } from '../../core/evidence/post-qa';
@@ -137,12 +138,15 @@ export function registerSealVerbs(cycle: Command, { guarded, required, emit }: V
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--phase <phase>', 'docs, retro or record')
         .requiredOption('--file <path>', 'JSON {path, priorDigest, content}')
-        .action((options: { run?: string; phase?: string; file?: string }) => guarded('apply', () => {
+        .option('--base <ref>', `record only: ${BASE_OPTION_HELP}`)
+        .action((options: { run?: string; phase?: string; file?: string; base?: string }) => guarded('apply', () => {
             const id = run(options.run);
             const phase = required(options.phase, '--phase');
             if (phase !== 'docs' && phase !== 'retro' && phase !== 'record') throw new AuditError('invalid-event', '--phase must be docs, retro or record');
+            const { base } = options;
+            if (base !== undefined && phase !== 'record') throw new AuditError('invalid-event', '--base only applies to --phase record');
             const patch = readDocument(required(options.file, '--file'), 2 * MAX_WRITE_BYTES);
-            writeFailure(() => outcome(phase === 'record' ? applyRecord(process.cwd(), id, patch) : applyPatch(process.cwd(), id, phase, patch)));
+            writeFailure(() => outcome(phase === 'record' ? applyRecord(process.cwd(), id, patch, base) : applyPatch(process.cwd(), id, phase, patch)));
         }));
 
     cycle

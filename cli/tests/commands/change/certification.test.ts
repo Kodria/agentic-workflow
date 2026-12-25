@@ -473,10 +473,10 @@ describe('what reaches the delivery base after the run opened', () => {
 });
 
 /** Replaces the pending narrative of the record, as `cycle apply --phase record` receives it. */
-const applyNarrative = (made: SealedRepo) => {
+const applyNarrative = (made: SealedRepo, ...flags: string[]) => {
     const file = path.join(made.root, ...record.split('/'));
     const text = fs.readFileSync(file, 'utf8');
-    return applyCli(made, 'record', { path: record, priorDigest: bytesDigest(Buffer.from(text)), content: text.split(PENDING_MARKER).join('filled') });
+    return applyCli(made, 'record', { path: record, priorDigest: bytesDigest(Buffer.from(text)), content: text.split(PENDING_MARKER).join('filled') }, ...flags);
 };
 
 describe('a run opened and never bound', () => {
@@ -580,27 +580,100 @@ describe('cycle apply --phase record holds the coverage of change new --refresh'
     });
 });
 
-describe('a branch stacked on another', () => {
-    /** `parent` carries one commit over `main`; the run of `feat/x`, cut from it, was opened with `--base parent`. */
-    function stacked(parentWork = true): SealedRepo {
+/** On the branch in place: a run opened with `flags`, one commit of work, its QA, seal and closure. */
+function cycleOn(made: SealedRepo, ...flags: string[]): SealedRepo {
+    const opened = runCli(['cycle', 'open', '--flow', 'development-process', ...flags], repo.root);
+    const { runId } = JSON.parse(opened.stdout) as { runId: string };
+    bindRun(repo.root, runId, repo.root);
+    commit('work.txt');
+    expect(JSON.parse(runCli(['sensors', 'run'], repo.root).stdout)).toMatchObject({ overall: 'pass' });
+    accreditReviews(repo.root, runId);
+    expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
+    expect(runCli(['cycle', 'finish', '--phase', 'close', '--run', runId], repo.root).status).toBe(0);
+    git('add', '-A', '--', 'docs/awm');
+    git('commit', '-q', '-m', 'chore: record');
+    return { ...made, runId };
+}
+
+/** `parent` carries one commit over `main`, and `feat/x` is cut from it. */
+function stackedBranches(parentWork = true): SealedRepo {
+    const made = sealed({ branch: undefined });
+    closeCycle(made);
+    git('checkout', '-q', '-b', 'parent');
+    if (parentWork) commit('parent.txt');
+    git('checkout', '-q', '-b', 'feat/x');
+    return made;
+}
+
+describe('cycle apply --phase record takes --base as change new does', () => {
+    const newRecord = (base?: string) => runChangeNew(repo.root, 'feature', base === undefined ? {} : { base }, { now });
+
+    it.each<[string, () => string]>([
+        ['a commit id', () => git('rev-parse', 'parent')],
+        ['a tag', () => { git('tag', 'v-parent', 'parent'); return 'v-parent'; }],
+    ])('applies on a stacked branch whose run was opened against %s', (_name, pinned) => {
+        const made = stackedBranches();
+        const base = pinned();
+        const run = cycleOn(made, '--base', base);
+        expect(newRecord(base)).toMatchObject({ code: 0, stderr: '' });
+
+        // Without it the default base is `main`, which this run does not cover from: as change new --refresh.
+        for (const refused of [applyNarrative(run), applyNarrative(run, '--base', 'main')]) {
+            expect(refused.body).toMatchObject({ status: 'rejected', reasons: ['cycle-not-sealed'], details: [{ paths: [record] }] });
+        }
+        expect(applyNarrative(run, '--base', base).body).toEqual({ status: 'applied', path: record });
+    });
+
+    it('applies with a base other than the one the run was opened against', () => {
+        const run = cycleOn(stackedBranches());
+        expect(newRecord('parent')).toMatchObject({ code: 0, stderr: '' });
+
+        expect(applyNarrative(run, '--base', 'parent').body).toEqual({ status: 'applied', path: record });
+    });
+
+    it('applies in a repository whose delivery branch is not a default one', () => {
         const made = sealed({ branch: undefined });
         closeCycle(made);
-        git('checkout', '-q', '-b', 'parent');
-        if (parentWork) commit('parent.txt');
+        git('branch', '-q', '-m', 'main', 'develop');
         git('checkout', '-q', '-b', 'feat/x');
-        const opened = runCli(['cycle', 'open', '--flow', 'development-process', '--base', 'parent'], repo.root);
-        const { runId } = JSON.parse(opened.stdout) as { runId: string };
-        bindRun(repo.root, runId, repo.root);
-        commit('work.txt');
-        expect(JSON.parse(runCli(['sensors', 'run'], repo.root).stdout)).toMatchObject({ overall: 'pass' });
-        accreditReviews(repo.root, runId);
-        expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
-        const stackedRun = { ...made, runId };
-        expect(runCli(['cycle', 'finish', '--phase', 'close', '--run', runId], repo.root).status).toBe(0);
-        git('add', '-A', '--', 'docs/awm');
-        git('commit', '-q', '-m', 'chore: record');
-        return stackedRun;
-    }
+        const run = cycleOn(made);
+        expect(newRecord().stderr).toMatch(/^base-unresolved:/);
+        expect(newRecord('develop')).toMatchObject({ code: 0, stderr: '' });
+
+        const bare = applyNarrative(run);
+        expect(bare.body).toMatchObject({ status: 'rejected', reasons: ['base-unresolved'] });
+        expect(bare.body.details[0].next).toContain('--base <ref>');
+        expect(applyNarrative(run, '--base', 'develop').body).toEqual({ status: 'applied', path: record });
+    });
+
+    it('validates it as change new does, and only for the record phase', () => {
+        const run = cycleOn(stackedBranches(), '--base', 'parent');
+        expect(newRecord('parent')).toMatchObject({ code: 0, stderr: '' });
+
+        expect(applyNarrative(run, '--base', 'HEAD~1').body).toMatchObject({ status: 'rejected', reasons: ['invalid-input'] });
+        expect(applyNarrative(run, '--base', 'no-such').body).toMatchObject({ status: 'rejected', reasons: ['base-unresolved'] });
+        const docs = applyCli(run, 'docs', { path: 'docs/x.md', priorDigest: null, content: 'x' }, '--base', 'parent');
+        expect(docs.status).toBe(1);
+        expect(docs.stderr).toContain('--base only applies');
+        openCycle(repo.root);
+        expect(applyNarrative(run, '--base', 'parent').body).toMatchObject({ status: 'rejected', reasons: ['cycle-not-sealed'] });
+    });
+});
+
+describe('a branch stacked on another', () => {
+    /** The run of `feat/x` was opened with `--base parent`. */
+    const stacked = (parentWork = true): SealedRepo => cycleOn(stackedBranches(parentWork), '--base', 'parent');
+
+    it.each(['HEAD', 'feat/x'])('is not on the trunk because its run was opened against %s', (ref) => {
+        const run = cycleOn(stackedBranches(), '--base', ref);
+        const { base } = readApproval(repo.root, run.runId)!;
+
+        const refused = runChangeNew(repo.root, 'feature', { base: 'main' }, { now });
+
+        uncertified(refused);
+        expect(refused.stderr).not.toContain(`\`--base ${base}\``);
+        expect(refused.stderr).not.toContain('on this trunk');
+    });
 
     it('names the base of the run first, which certifies with the seal it has', () => {
         const made = stacked();
@@ -614,7 +687,11 @@ describe('a branch stacked on another', () => {
         const verdict = runChangeValidate(made.root, undefined, { base: 'main', json: true });
         expect(verdict.stdout).toContain('--base parent');
         expect(runChangeNew(made.root, 'feature', { base: 'parent' }, { now })).toMatchObject({ code: 0, stderr: '' });
-        expect(applyNarrative(made).body).toMatchObject({ status: 'applied' });
+        // What apply proposes is an option it has.
+        const bare = applyNarrative(made);
+        expect(bare.body).toMatchObject({ status: 'rejected', reasons: ['cycle-not-sealed'] });
+        expect(bare.body.details[0].next).toContain('`--base parent`');
+        expect(applyNarrative(made, '--base', 'parent').body).toMatchObject({ status: 'applied' });
     });
 
     it('never offers a ref that is behind the delivery base asked for', () => {
@@ -737,7 +814,7 @@ describe('a trunk without a remote', () => {
         expect(refused.stderr).toMatch(/remedy: .*--base <ref>/);
 
         expect(runChangeNew(made.root, 'feature', { base: start }, { now })).toMatchObject({ code: 0, stderr: '' });
-        expect(applyNarrative(made).body).toMatchObject({ status: 'applied' });
+        expect(applyNarrative(made, '--base', start).body).toMatchObject({ status: 'applied' });
     });
 
     it('names where the run read from when a narrower --base leaves a file half seen', () => {

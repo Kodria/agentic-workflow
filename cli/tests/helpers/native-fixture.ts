@@ -276,10 +276,10 @@ export function cycleCli(repo: SealedRepo, ...args: string[]): { status: number 
 }
 
 /** Submits `patch` to `awm cycle apply --phase <phase>`. */
-export function applyCli(repo: SealedRepo, phase: string, patch: { path: string; priorDigest: string | null; content: string }) {
+export function applyCli(repo: SealedRepo, phase: string, patch: { path: string; priorDigest: string | null; content: string }, ...flags: string[]) {
     const file = path.join(repo.home, `patch-${phase}.json`);
     fs.writeFileSync(file, JSON.stringify(patch));
-    return cycleCli(repo, 'apply', '--phase', phase, '--file', file);
+    return cycleCli(repo, 'apply', '--phase', phase, '--file', file, ...flags);
 }
 
 const must = (step: ReturnType<typeof cycleCli>): Record<string, any> => {
