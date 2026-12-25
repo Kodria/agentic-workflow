@@ -8,6 +8,7 @@ import fs from 'fs';
 import os from 'os';
 import { journalDeclaresAuditRecord } from '../journal/fingerprint';
 import { appendRunEvents } from './binding';
+import { boundRunsAt } from './read';
 import { isModelId, isSafeId, opaqueRef, sha256, type AuditOrigin, type SessionProvider } from './schema';
 import { appendSessionEvents, resolveSession } from './sessions';
 
@@ -171,6 +172,8 @@ export interface LocalFactsOptions {
     clock?: () => number;
     /** Retener en estado local hasta el siguiente anexado, sin tocar el árbol. */
     held?: boolean;
+    /** Sin sesión ni pista, atribuir a la única ejecución que este checkout custodia: cualquier host o una consola. */
+    custody?: boolean;
 }
 
 /**
@@ -187,11 +190,13 @@ export function recordLocalFacts(
     const clock = options.clock ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
     const sessionId = env.CLAUDE_CODE_SESSION_ID;
     const hint = env.AWM_RUN_ID;
-    if (!sessionId && !hint) return false;
+    if (!sessionId && !hint && !options.custody) return false;
     return bestEffort(() => {
         const started = clock();
         const session = sessionId && resolveSession(cwd, 'claude-code', sessionId).ok ? sessionId : null;
-        if (session === null && !hint) throw new Error('no run to record in');
+        const bound = session === null && !hint && options.custody ? boundRunsAt(cwd) : [];
+        const runId = hint ?? (bound.length === 1 ? bound[0].runId : undefined);
+        if (session === null && runId === undefined) throw new Error('no run to record in');
         // Retenido no toca el archivo, así que no puede invalidar la evidencia de quien lo declare.
         if (!options.held && journalDeclaresAuditRecord(cwd)) {
             // Escribir invalidaría la evidencia de quien lo declara: la captura se degrada, no se excluye su insumo.
@@ -200,7 +205,7 @@ export function recordLocalFacts(
         }
         const inputs = build(() => Math.max(0, Math.round(clock() - started)));
         if (session !== null) appendSessionEvents(cwd, 'claude-code', session, origin, inputs, { held: options.held });
-        else appendRunEvents(cwd, hint!, origin, inputs, { held: options.held });
+        else appendRunEvents(cwd, runId!, origin, inputs, { held: options.held });
     });
 }
 
@@ -224,14 +229,14 @@ export function checksRequested(cwd: string, command: CheckRequester, checks: re
     const request = crypto.randomUUID();
     let written = true;
     for (let at = 0; at < checks.length; at += BATCH) {
-        written = recordLocalFacts(cwd, () => checks.slice(at, at + BATCH).map(({ name, durationMs, ...check }, index) => ({
+        written = recordLocalFacts(cwd, (captureMs) => checks.slice(at, at + BATCH).map(({ name, durationMs, ...check }, index) => ({
             type: 'check.result', operationId: request, ordinal: at + index,
             data: {
-                ...check, command,
+                ...check, command, captureMs: captureMs(),
                 checkId: isSafeId(name) ? name : operationOf('check', String(name)),
                 durationMs: Number.isFinite(durationMs) && durationMs! >= 0 ? Math.round(durationMs!) : undefined,
             },
-        })), { held: true }) && written;
+        })), { held: true, custody: true }) && written;
     }
     return written;
 }

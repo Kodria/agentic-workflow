@@ -30,18 +30,21 @@ describe('request records and the clean tree', () => {
 
     const awm = (runId: string | undefined, ...args: string[]) => {
         const env: NodeJS.ProcessEnv = { ...process.env, USERPROFILE: repo.home };
+        delete env.CLAUDE_CODE_SESSION_ID;
         if (runId === undefined) delete env.AWM_RUN_ID; else env.AWM_RUN_ID = runId;
         const result = spawnSync(process.execPath, [CLI, ...args], { cwd: repo.root, env, encoding: 'utf8' });
         return { code: result.status, text: `${result.stdout}${result.stderr}` };
     };
     const status = () => repo.git('status', '--porcelain', '--untracked-files=all');
 
-    it.each([['outside', false], ['inside', true]])('%s an open audit run: sensors, receipt, record and validation succeed', (_name, audited) => {
-        let runId: string | undefined;
+    it.each([['outside', false, false], ['inside', true, true], ['from a plain shell in the checkout of', true, false]] as const)(
+        '%s an open audit run: sensors, receipt, record and validation succeed', (_name, audited, hinted) => {
+        let custody: string | undefined;
         if (audited) {
-            runId = openRun(repo.root, openOptions()).runId;
-            bindRun(repo.root, runId, '.');
+            custody = openRun(repo.root, openOptions()).runId;
+            bindRun(repo.root, custody, '.');
         }
+        const runId = hinted ? custody : undefined;
         repo.commit({ 'src/a.ts': 'export const a = 1;\n' }, 'feat: a');
 
         // Twice on the same commit: the second request still finds a clean tree and earns its own receipt.
@@ -61,9 +64,11 @@ describe('request records and the clean tree', () => {
         const validated = awm(runId, 'change', 'validate', '--strict');
         expect({ code: validated.code, text: validated.text }).toEqual({ code: 0, text: expect.any(String) });
 
-        if (runId !== undefined) {
-            const records = readRun(repo.root, runId).events.filter((event) => event.type === 'check.result');
+        if (custody !== undefined) {
+            const records = readRun(repo.root, custody).events.filter((event) => event.type === 'check.result');
             expect(records.map((event) => event.data.command)).toEqual(['sensors-run', 'hook', 'sensors-run']);
+            // Each cause says what capturing it cost.
+            for (const record of records) expect(record.data.captureMs).toEqual(expect.any(Number));
         }
     });
 });
