@@ -50,6 +50,32 @@ it('refuses a second record before writing it, and lets the rework of the one of
     expect(create('feature', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
 });
 
+it('counts the record a branch already carries from an earlier seal, unless the base branch has it too', () => {
+    certified();
+    expect(create()).toMatchObject({ code: 0 });
+    narrate();
+    repo = rework();
+    const before = records();
+
+    const second = create('other');
+
+    expect(second).toMatchObject({ code: 2, stdout: '' });
+    expect(second.stderr).toContain('second-change-record');
+    expect(second.stderr).toContain(record);
+    expect(records()).toEqual(before);
+
+    // Delivered by squash the record is on the base branch, though not in the merge base: it no longer counts.
+    const main = repo.git('rev-parse', 'main');
+    repo.git('branch', '-f', 'main', repo.git('commit-tree', 'HEAD^{tree}', '-p', main, '-m', 'feat: squashed'));
+    expect(create('other')).toMatchObject({ code: 0, stderr: '' });
+    fs.rmSync(path.join(repo.root, 'docs/changes/2026-10-17-other.md'));
+    repo.git('branch', '-f', 'main', main);
+
+    expect(create('feature', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
+    narrate();
+    expect(runChangeValidate(repo.root, undefined, { base: 'main', strict: true })).toMatchObject({ code: 0 });
+});
+
 it('refuses to refresh a record the delivery base already carries, leaving its bytes, and takes a new one', () => {
     certified();
     expect(create()).toMatchObject({ code: 0 });

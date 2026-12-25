@@ -3,6 +3,7 @@
 // ¿Sigue siendo entregable lo que se selló? (diseño §6.2 y §6.3). Se lee el sello, no los caches, y
 // se compara todo lo ocurrido desde el commit sellado: cada commit, el índice, el árbol y lo no
 // versionado. Nunca se lanza un sensor ni una prueba: si algo no cuadra, la entrega se detiene.
+import fs from 'fs';
 import path from 'path';
 import { checkoutAt, runDir } from '../audit/custody';
 import { readOwner } from '../audit/owner';
@@ -10,6 +11,8 @@ import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
 import { plainGit } from '../changes/disk';
+import { isRecordPath } from '../changes/parse';
+import { RECORD_DIR } from '../changes/types';
 import { headSha, isAncestor, mergeBase, resolveBaseCommit, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
@@ -203,19 +206,39 @@ export function keepsCandidate(root: string, approval: Approval, base: string | 
 export interface RecordRefusal { reason: 'seal-lost' | 'git-unavailable' | 'technical-change' | 'second-change-record'; paths: string[]; }
 
 /**
- * Lo que la entrega respondería después de escribir `file`, preguntado antes: un registro que la base ya
- * tiene es un cambio técnico, y junto a otro ya cambiado desde el sello sería el segundo.
+ * Los registros que la rama ya lleva, vengan del sello que vengan: los del disco que ninguna de
+ * `delivered` tiene. `null` si Git no puede listarlas.
  */
-export function recordRefusal(cwd: string, runId: string, file: string, base: string): RecordRefusal | null {
+function carriedRecords(root: string, delivered: readonly string[]): string[] | null {
+    const known = new Set<string>();
+    for (const revision of delivered) {
+        const out = runGit(root, plainGit(['ls-tree', '--name-only', '-z', '--full-name', revision, '--', `${RECORD_DIR}/`]));
+        if (out === null) return null;
+        for (const file of out.split('\0')) known.add(file);
+    }
+    const directory = path.join(root, ...RECORD_DIR.split('/'));
+    const onDisk = fs.existsSync(directory) ? fs.readdirSync(directory).map((name) => `${RECORD_DIR}/${name}`) : [];
+    return onDisk.filter((file) => isRecordPath(file) && !known.has(file));
+}
+
+/**
+ * Antes de escribir `file`: un registro que la base ya tiene es un cambio técnico, y junto a otro cambiado
+ * desde el sello la entrega lo daría por el segundo. Crear uno nuevo mira además los que la rama ya lleva
+ * de sellos anteriores (frente al merge-base y la punta de la base de entrega): la entrega no los cuenta,
+ * pero `change validate` sí. Refrescar uno existente no añade ninguno.
+ */
+export function recordRefusal(cwd: string, runId: string, file: string, base: string, tip: string | null): RecordRefusal | null {
     const root = checkoutAt(cwd).root.path;
     const approval = readApproval(root, runId);
     const manifest = approval === null ? null : readWorktree(root, approval);
     if (approval === null || manifest === null) return { reason: 'seal-lost', paths: [] };
     if (!branchRecord(root, approval.commit, base, file)) return { reason: 'technical-change', paths: [file] };
     const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${runId}.jsonl`);
-    if (since === null) return { reason: 'git-unavailable', paths: [] };
-    const others = [...new Set(since.changes.map((change) => change.file))]
-        .filter((other) => other !== file && branchRecord(root, approval.commit, base, other));
+    const creating = !fs.existsSync(path.join(root, ...file.split('/')));
+    const carried = creating ? carriedRecords(root, tip === null ? [base] : [base, tip]) : [];
+    if (since === null || carried === null) return { reason: 'git-unavailable', paths: [] };
+    const changed = since.changes.map((change) => change.file).filter((other) => branchRecord(root, approval.commit, base, other));
+    const others = [...new Set([...changed, ...carried])].filter((other) => other !== file);
     return others.length === 0 ? null : { reason: 'second-change-record', paths: others.sort() };
 }
 

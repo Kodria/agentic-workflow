@@ -12,7 +12,7 @@ import { recordRefusal } from '../../core/evidence/delivery';
 import { detailsFor } from '../../core/evidence/reasons';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
 import { protocolRequired, unreadableRegistry } from '../../core/evidence/protocol';
-import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
+import { BASE_OPTION_HELP, deliveryBase, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
 import { allOptOut, hasOptOut } from '../../core/changes/trailers';
 import { readReceipt, sensorPairs } from '../../core/changes/receipt';
@@ -98,16 +98,17 @@ function utcDate(deps: ChangeDeps): string | null {
 }
 
 /** Antes de escribir `file`: lo que la entrega rechazaría después se rechaza ahora, sin tocar el disco. */
-function refusedRecord(root: string, runId: string, file: string, base: string): CommandResult | null {
-    const refusal = recordRefusal(root, runId, file, base);
+function refusedRecord(root: string, runId: string, file: string, base: string, tip: string | null): CommandResult | null {
+    const refusal = recordRefusal(root, runId, file, base, tip);
     if (refusal === null) return null;
     const paths = refusal.paths.map(esc).join(', ');
     const [message, remedy] = refusal.reason === 'technical-change'
         ? [`${paths} is already in the delivery base: writing it would be a change after the seal (technical-change)`,
             'record this change under its own name with `awm change new <slug>`']
         : refusal.reason === 'second-change-record'
-            ? [`the branch already changes ${paths}: writing ${esc(file)} would leave two Change Records (second-change-record)`,
-                `keep a single Change Record: update ${paths} with \`awm change new <slug> --refresh\``]
+            ? [`the branch already carries ${paths}: writing ${esc(file)} would leave two Change Records (second-change-record)`,
+                `keep a single Change Record: update ${paths} with \`awm change new <slug> --refresh\`, `
+                + 'or pass `--base <ref>` naming the branch this one is delivered onto if that record belongs there']
             : [`the seal of run ${runId} cannot be compared with this checkout (${refusal.reason})`, detailsFor([refusal.reason], new Map(), runId)[0].next!];
     return failWithStep('cycle-not-deliverable', message, remedy);
 }
@@ -151,7 +152,7 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const existing = dir.kind === 'ok' ? recordsWithSlug(dir.dir, slug) : [];
     if (existing === null) return fail('io-failed', `could not list ${RECORD_DIR}`);
 
-    const admits = (file: string): CommandResult | null => (cycle === null ? null : refusedRecord(root, cycle.runId, file, range.mergeBase));
+    const admits = (file: string): CommandResult | null => (cycle === null ? null : refusedRecord(root, cycle.runId, file, range.mergeBase, deliveryBase(root, opts.base)?.ref ?? null));
     if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices, admits });
 
     if (existing.length > 0) return fail('record-exists', `a record for slug "${slug}" already exists (${existing[0]})`, 'use --refresh to update derived fields');
