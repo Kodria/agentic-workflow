@@ -9,7 +9,7 @@ import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
 import { plainGit } from '../changes/disk';
-import { headSha, isAncestor, runGit, runGitBytes } from '../changes/git';
+import { headSha, isAncestor, mergeBase, resolveBaseCommit, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
 import { markedPlanProblem, markerLine } from './plan-markers';
@@ -124,8 +124,23 @@ function unreadableCause(error: unknown): string | null {
     return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `reading it failed with ${code}` : 'reading it failed';
 }
 
+/** Desde dónde la rama se separó de la base por defecto; `null` si no hay base que resolver. */
+export function forkPoint(root: string): string | null {
+    const base = resolveBaseCommit(root);
+    return base === null ? null : mergeBase(root, base.sha);
+}
+
+/**
+ * El único Change Record que la entrega deja escribir (diseño §6.3): nuevo respecto del sello, o el que
+ * la rama ya traía y la base no tiene, para que el retrabajo tras un cierre pueda actualizarlo.
+ */
+export function branchRecord(root: string, sealed: string, base: string | null, file: string): boolean {
+    const absent = (commit: string): boolean => runGit(root, plainGit(['cat-file', '-e', `${commit}:${file}`])) === null;
+    return RECORD.test(file) && (absent(sealed) || (base !== null && absent(base)));
+}
+
 function authorized(
-    root: string, approval: Approval, policy: PolicyReading, records: Set<string>, unreadable: (cause: string) => void,
+    root: string, approval: Approval, policy: PolicyReading, records: Set<string>, unreadable: (cause: string) => void, base: string | null,
 ): (change: Change) => string | null {
     const plan = approval.plan?.ref ?? null;
     const audit = `${AUDIT_DIR}/${approval.runId}.jsonl`;
@@ -154,8 +169,7 @@ function authorized(
             const lost = current === '' && change.oldMode === '000000';
             return lost || (current !== null && written !== null && written.startsWith(current)) ? null : 'audit-foreign';
         }
-        // Un solo Change Record, nuevo respecto del sello.
-        if (RECORD.test(change.file) && runGit(root, plainGit(['cat-file', '-e', `${approval.commit}:${change.file}`])) === null) {
+        if (branchRecord(root, approval.commit, base, change.file)) {
             records.add(change.file);
             return records.size > 1 ? 'second-change-record' : null;
         }
@@ -191,8 +205,11 @@ function recordProblem(root: string, runId: string, committed: boolean, unreadab
     return committed && copy === 'uncommitted' ? 'audit-uncommitted' : null;
 }
 
-/** `committed` es la comprobación de entrega: además, el registro completo tiene que estar confirmado. */
-export function verifyDelivery(cwd: string, runId: string, options: { committed?: boolean } = {}): Delivery {
+/**
+ * `committed` es la comprobación de entrega: además, el registro completo tiene que estar confirmado.
+ * `base` es el merge-base de la entrega cuando quien pregunta ya lo fijó.
+ */
+export function verifyDelivery(cwd: string, runId: string, options: { committed?: boolean; base?: string } = {}): Delivery {
     const root = checkoutAt(cwd).root.path;
     let phase: string | null = null;
     // Una ejecución cerrada no se reabre: su paso siguiente es otra.
@@ -228,7 +245,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
         else {
             since.reasons.forEach((reason) => reasons.add(reason));
             const records = new Set<string>();
-            const judge = authorized(root, approval, policy, records, noteUnreadable);
+            const judge = authorized(root, approval, policy, records, noteUnreadable, options.base ?? forkPoint(root));
             for (const change of since.changes) {
                 const reason = judge(change);
                 if (reason !== null) add(reason, change.file);

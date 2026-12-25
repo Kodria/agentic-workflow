@@ -23,7 +23,7 @@ import { detectBranch } from '../ledger/store';
 import { probeAudit } from '../ledger/retro';
 import { sealLocked } from './approval';
 import { readApproval, readPhaseName, rootDigest, type Approval, type SealLevel } from './approval-record';
-import { verifyDelivery } from './delivery';
+import { branchRecord, forkPoint, verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
 import { pinnedPair } from './protocol';
 import { detailsFor, type ReasonDetail } from './reasons';
@@ -247,7 +247,7 @@ export function branchClosure(root: string, mergeBase: string, head: string): Cl
                 : `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`);
     }
     if (!cycle.closed) return refused('cycle-not-closed', `run ${runId} is not closed`, `run ${close}, commit the run record, then try again`);
-    const delivery = verifyDelivery(root, runId, { committed: true });
+    const delivery = verifyDelivery(root, runId, { committed: true, base: mergeBase });
     if (!delivery.canDeliver) {
         const found = delivery.details.map((d) => (d.paths.length === 0 ? d.reason : `${d.reason} (${d.paths.join(', ')})`)).join('; ');
         return refused('cycle-not-deliverable', `${found} [run ${runId}]`, delivery.details.map((d) => d.next).filter(Boolean).join('; '));
@@ -342,7 +342,7 @@ export function applyRecord(cwd: string, runId: string, raw: unknown): PostQaOut
 
     const name = path.posix.basename(patch.path);
     if (patch.path !== `${RECORD_DIR}/${name}` || !RECORD_FILE_RE.test(name) || !isRegularFileInside(root, patch.path)
-        || runGit(root, ['cat-file', '-e', `${delivery.commit!}:${patch.path}`]) !== null) return rejected('record-not-authorized', [patch.path]);
+        || !branchRecord(root, delivery.commit!, forkPoint(root), patch.path)) return rejected('record-not-authorized', [patch.path]);
     const target = path.join(root, ...patch.path.split('/'));
     const current = readRecord(target, name);
     if (!current.ok || bytesDigest(Buffer.from(current.text, 'utf8')) !== patch.priorDigest) return rejected('record-changed', [patch.path]);

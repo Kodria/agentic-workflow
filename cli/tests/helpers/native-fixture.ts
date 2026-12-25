@@ -232,6 +232,21 @@ export function makeSealedRepo(options: {
     return built;
 }
 
+/** Rework after a closed run: a new run on the same branch, opened, bound, reviewed and sealed again. */
+export function sealRework(repo: SealedRepo, change: () => void = () => undefined): SealedRepo {
+    const { runId } = openCycle(repo.root);
+    bindRun(repo.root, runId, repo.root);
+    change();
+    repo.put(SEALED_PLAN, '# Feature\n\n- [x] work\n- [x] rework\n');
+    repo.snapshot('fix: rework');
+    const run = runCli(['sensors', 'run'], repo.root);
+    if (run.status !== 0 || JSON.parse(run.stdout).overall !== 'pass') throw new Error(`no receipt: ${run.stdout}${run.stderr}`);
+    accreditReviews(repo.root, runId);
+    const sealed = sealCycle(repo.root, runId, { plan: SEALED_PLAN });
+    if (sealed.status !== 'sealed') throw new Error(`rework not sealed: ${sealed.reasons.join(', ')}`);
+    return { ...repo, runId };
+}
+
 /** `awm cycle <args> --run <id>` as the controller runs it; a rejection is returned, not thrown. */
 export function cycleCli(repo: SealedRepo, ...args: string[]): { status: number | null; stderr: string; body: Record<string, any> } {
     const result = runCli(['cycle', ...args, '--run', repo.runId], repo.root);

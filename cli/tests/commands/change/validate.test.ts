@@ -10,9 +10,10 @@ import * as gitModule from '../../../src/core/changes/git';
 import { buildReceipt, writeReceipt } from '../../../src/core/changes/receipt';
 import { MAX_RECORD_BYTES, PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
-import { applyCli, closeCycle, cycleCli, makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { applyCli, closeCycle, cycleCli, makeSealedRepo, sealRework, type SealedRepo } from '../../helpers/native-fixture';
 import { auditFile, auditLines } from '../../helpers/audit-fixture';
 import { bytesDigest } from '../../../src/core/evidence/write-policy';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -1259,6 +1260,36 @@ describe('awm change validate after the QA seal', () => {
         expect(refusal.remedy).not.toContain('…');
         expect(refusal.remedy!.match(/take the change through QA again/g)).toHaveLength(2);
         expect(runChangeValidate(cycle.root, undefined, { base: 'main' }).stdout).toContain(`remedy: ${refusal.remedy}`);
+    });
+
+    test.each(['the code is reworked', 'the base is merged'])('a new run refreshes the one record of the branch after %s', (how) => {
+        delivered();
+        if (how === 'the base is merged') {
+            cycle.git('checkout', '-q', 'main');
+            cycle.put('src/upstream.ts', 'export const upstream = 1;\n');
+            commit('feat: upstream', 'src/upstream.ts');
+            cycle.git('checkout', '-q', 'feat/x');
+            cycle.git('merge', '-q', '--no-edit', 'main');
+        }
+        cycle = sealRework(cycle, () => { if (how === 'the code is reworked') cycle.put('src/app.ts', 'export const app = 2;\n'); });
+        closeCycle(cycle);
+
+        expect(runChangeNew(cycle.root, 'feature', { base: 'main', refresh: true }, { now })).toMatchObject({ code: 0 });
+        const content = text().replace(/^title: .*$/m, 'title: reworked');
+        expect(applyCli(cycle, 'record', { path: rel, priorDigest: bytesDigest(fs.readFileSync(target())), content }).body).toMatchObject({ status: 'applied' });
+        commit('docs(changes): refresh', rel);
+
+        expect(validate()).toMatchObject({ code: 0, report: { state: 'valid' } });
+    });
+
+    test('a record the base already carries is not rewritten under a later cycle', () => {
+        delivered();
+        cycle = sealRework(cycle);
+        cycle.git('branch', '-q', '-f', 'main', 'HEAD');
+        fs.writeFileSync(target(), text().replace(/^title: .*$/m, 'title: by hand'));
+        commit('docs(changes): by hand', rel);
+
+        expect(verifyDelivery(cycle.root, cycle.runId)).toMatchObject({ canDeliver: false, reasons: ['technical-change'] });
     });
 
     test('a limited cycle with an uncommitted run record is not reported as ready to deliver', () => {
