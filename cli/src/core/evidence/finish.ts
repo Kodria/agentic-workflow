@@ -111,10 +111,9 @@ export type BranchCycle =
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
 
 /** El registro de propietario nombra este checkout y esta rama; sin rama que comparar, basta el checkout. */
-function namesHere(checkout: Checkout, owner: Owner): boolean {
+function namesHere(checkout: Checkout, owner: Owner, current: string | null): boolean {
     const custodian = owner.transfer?.target ?? owner.root;
     const branch = owner.transfer === null ? owner.branch : owner.transfer.branch;
-    const current = currentBranch(checkout.root.path);
     return samePlace(custodian, checkout.root) && (branch === null || current === null || branch === current);
 }
 
@@ -132,14 +131,15 @@ function knownRuns(checkout: Checkout): string[] {
  * lo que ningún sello cubre no se certifica. Sin estado local no hay nada que aplicar (límite de §6.4).
  *
  * Manda, en este orden: una ejecución sin sellar; una abandonada que no sustituye ningún sello posterior
- * (uno que cubre la rama, o tomado en este checkout y esta rama y presente en su historia); la sellada más reciente cuyo commit está en el rango; un commit sellado que salió de la historia; un sello
- * perdido.
+ * (uno que cubre la rama, o tomado en este checkout y esta rama y presente en su historia); la sellada más
+ * reciente cuyo commit está en el rango; un commit sellado que salió de la historia; un sello perdido.
  */
 export function branchCycle(cwd: string, mergeBase: string, head: string): BranchCycle {
     // La ruta con la que se selló: Git puede escribir la misma carpeta de otra forma.
     const checkout = checkoutAt(cwd);
     const root = checkout.root.path;
     const carries = (commit: string, runId: string): boolean => runGit(root, ['cat-file', '-e', `${commit}:${auditPath(runId)}`]) !== null;
+    const current = currentBranch(root);
     let unsealed: string | null = null;
     const abandoned: Array<{ runId: string; at: string }> = [];
     let superseding = 0;
@@ -149,10 +149,12 @@ export function branchCycle(cwd: string, mergeBase: string, head: string): Branc
     for (const runId of knownRuns(checkout)) {
         let owner: Owner | null = null;
         try { owner = readOwner(runDir(checkout, runId), runId); } catch { /* sin custodia legible manda lo que haya aquí */ }
+        const here = owner !== null && namesHere(checkout, owner, current);
         // Mientras su registro no esté en la base, la ejecución es de aquí si lo nombra o la rama lo añade.
-        const pending = !carries(mergeBase, runId);
-        const named = pending && owner !== null && namesHere(checkout, owner);
-        const tied = named || (pending && carries(head, runId));
+        // Se pregunta a Git solo cuando decide algo: las ejecuciones ajenas, sin estado aquí, no cuestan un proceso.
+        const pending = (): boolean => !carries(mergeBase, runId);
+        const named = (): boolean => here && pending();
+        const tied = (): boolean => pending() && (here || carries(head, runId));
         let closed = owner?.state === 'closed';
         let approval: Approval | null = null;
         let broken = false;
@@ -168,18 +170,18 @@ export function branchCycle(cwd: string, mergeBase: string, head: string): Branc
             const reachable = isAncestor(root, approval.commit, head);
             const inRange = reachable && !isAncestor(root, approval.commit, mergeBase);
             // Un sello de otra rama fundido en la base no sustituye el abandono de esta.
-            if (owner?.abandoned === undefined && reachable && (inRange || (owner !== null && namesHere(checkout, owner)))) {
+            if (owner?.abandoned === undefined && reachable && (inRange || here)) {
                 superseding = Math.max(superseding, Date.parse(approval.sealedAt));
             }
             if (owner?.abandoned !== undefined) {
-                if (inRange || named) abandoned.push({ runId, at: owner.abandoned.at });
+                if (inRange || named()) abandoned.push({ runId, at: owner.abandoned.at });
             } else if (inRange) sealed.push({ runId, approval, closed });
-            else if (!reachable && tied) rewritten = { kind: 'rewritten', runId, approval, closed, unrecorded: !carries(head, runId) };
+            else if (!reachable && tied()) rewritten = { kind: 'rewritten', runId, approval, closed, unrecorded: !carries(head, runId) };
         } else if (owner?.abandoned !== undefined) {
-            if (named) abandoned.push({ runId, at: owner.abandoned.at });
+            if (named()) abandoned.push({ runId, at: owner.abandoned.at });
         } else if (broken) {
-            if (tied) lost = { kind: 'lost', runId, closed };
-        } else if (named && owner?.pair !== undefined && owner.state !== 'closed') unsealed = runId;
+            if (tied()) lost = { kind: 'lost', runId, closed };
+        } else if (owner?.pair !== undefined && owner.state !== 'closed' && named()) unsealed = runId;
     }
     if (unsealed !== null) return { kind: 'unsealed', runId: unsealed };
     const dropped = abandoned.find((run) => superseding < Date.parse(run.at));
