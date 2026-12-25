@@ -16,11 +16,8 @@ export type RunState = 'pending' | 'moving' | 'bound' | 'closed';
 export interface Place extends FileIdentity { path: string; }
 /** La pareja que negoció el protocolo de evidencia al abrir (diseño §7). */
 export interface ProtocolPair { protocol: 'quality-evidence/v1'; cli: string; registry: { name: string; commit: string }; }
-/**
- * Por qué y cuándo se soltó una ejecución sin sello, y qué trabajo suyo sigue exigiendo uno: las ramas que
- * lo llevaban y los commits que había entonces. Sin commits, la ejecución no llegó a vincularse.
- */
-export interface Abandonment { at: string; reason: string; branches: string[]; tips: string[]; }
+/** Por qué y cuándo se soltó una ejecución; `checkoutLost`, que su checkout ya no existía. */
+export interface Abandonment { at: string; reason: string; checkoutLost?: true; }
 export interface Owner {
     schema: typeof OWNER_SCHEMA;
     protocol: typeof CYCLE_PROTOCOL;
@@ -41,7 +38,7 @@ export interface Owner {
     cursor: AuditCursor;
     /** Ausente en una ejecución que no negoció: sigue el flujo anterior, sin sello. */
     pair?: ProtocolPair;
-    /** Solo en una ejecución `closed` sin sello, soltada con `cycle abandon`. */
+    /** Solo en una ejecución soltada con `cycle abandon`: es terminal y no certifica nada. */
     abandoned?: Abandonment;
 }
 export interface Checkout { root: Place; commonDir: string; repository: FileIdentity; }
@@ -70,10 +67,9 @@ const isBranch = (value: unknown): value is string | null => value === null || (
 
 function parseAbandonment(raw: unknown): Abandonment | undefined {
     if (!isPlain(raw) || typeof raw.at !== 'string' || Number.isNaN(Date.parse(raw.at)) || typeof raw.reason !== 'string') return undefined;
-    const { at, reason, branches, tips } = raw;
-    if (!Array.isArray(branches) || !branches.every((branch): branch is string => typeof branch === 'string' && isBranch(branch))) return undefined;
-    if (!Array.isArray(tips) || !tips.every((tip): tip is string => typeof tip === 'string' && /^[0-9a-f]{40,64}$/.test(tip))) return undefined;
-    return { at, reason, branches, tips };
+    const { at, reason, checkoutLost } = raw;
+    if (checkoutLost !== undefined && checkoutLost !== true) return undefined;
+    return { at, reason, ...(checkoutLost === true ? { checkoutLost } : {}) };
 }
 
 function parseOwner(raw: unknown, runId: string): Owner | undefined {

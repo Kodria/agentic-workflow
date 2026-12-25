@@ -4,7 +4,8 @@
 // se compara todo lo ocurrido desde el commit sellado: cada commit, el índice, el árbol y lo no
 // versionado. Nunca se lanza un sensor ni una prueba: si algo no cuadra, la entrega se detiene.
 import path from 'path';
-import { checkoutAt } from '../audit/custody';
+import { checkoutAt, runDir } from '../audit/custody';
+import { readOwner } from '../audit/owner';
 import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
@@ -205,6 +206,11 @@ function recordProblem(root: string, runId: string, committed: boolean, unreadab
     return committed && copy === 'uncommitted' ? 'audit-uncommitted' : null;
 }
 
+/** Abandonada es terminal aunque su checkout y su sello reaparezcan. Sin custodia legible lo juzga lo que sigue. */
+function isAbandoned(root: string, runId: string): boolean {
+    try { return readOwner(runDir(checkoutAt(root), runId), runId)?.abandoned !== undefined; } catch { return false; }
+}
+
 /**
  * `committed` es la comprobación de entrega: además, el registro completo tiene que estar confirmado.
  * `base` es el merge-base de la entrega cuando quien pregunta ya lo fijó.
@@ -220,6 +226,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
     let approval: Approval | null = null;
     let unreadable: string | null = null;
     const noteUnreadable = (cause: string): void => { unreadable = cause; };
+    if (isAbandoned(root, runId)) return refused('run-abandoned');
     try {
         phase = readPhaseName(root, runId);
         approval = readApproval(root, runId);

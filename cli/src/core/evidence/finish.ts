@@ -7,10 +7,9 @@ import fs from 'fs';
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
 import { appendRunEvents, closeRun } from '../audit/binding';
-import { checkoutAt, runDir } from '../audit/custody';
+import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
 import { operationOf } from '../audit/events';
-import { readOwner, samePlace } from '../audit/owner';
-import { boundRunsAt } from '../audit/read';
+import { readOwner, samePlace, type Checkout, type Owner } from '../audit/owner';
 import { AUDIT_DIR, AuditError, isRunId } from '../audit/schema';
 import { changedFiles, currentBranch, isAncestor, runGit } from '../changes/git';
 import { loadFrontmatter, RECORD_FILE_RE, splitRecord } from '../changes/parse';
@@ -26,7 +25,6 @@ import { readApproval, readPhaseName, rootDigest, type Approval, type SealLevel 
 import { branchRecord, forkPoint, verifyDelivery } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
 import { detailsFor, type ReasonDetail } from './reasons';
-import { heldByAbandonedRun, heldByOpenRun, stillOnBranch, type Held } from './run-hold';
 import { readRetroRecord, writeRetroRecord, type AuditWarning } from './store';
 import { bytesDigest } from './write-policy';
 
@@ -106,123 +104,118 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
 
 export type BranchCycle =
     | { kind: 'none' }
-    | ({ kind: 'unsealed' } & Held)
+    | { kind: 'unsealed'; runId: string }
     | { kind: 'abandoned'; runId: string }
     | { kind: 'lost'; runId: string; closed: boolean }
     | { kind: 'rewritten'; runId: string; approval: Approval; closed: boolean; unrecorded: boolean }
     | { kind: 'sealed'; runId: string; approval: Approval; closed: boolean };
 
-/** La corrida custodiada por este checkout y su rama cuyo sello o estado no se puede leer. */
-function ownsBroken(root: string, runId: string, mergeBase: string, head: string): boolean {
-    try {
-        const checkout = checkoutAt(root);
-        const owner = readOwner(runDir(checkout, runId), runId);
-        return owner !== null && owner !== undefined && samePlace(owner.root, checkout.root)
-            && (owner.branch === null || owner.branch === currentBranch(root)) && stillOnBranch(root, runId, owner, mergeBase, head);
-    } catch {
-        return false;
-    }
+/** El registro de propietario nombra este checkout y esta rama; sin rama que comparar, basta el checkout. */
+function namesHere(checkout: Checkout, owner: Owner): boolean {
+    const custodian = owner.transfer?.target ?? owner.root;
+    const branch = owner.transfer === null ? owner.branch : owner.transfer.branch;
+    const current = currentBranch(checkout.root.path);
+    return samePlace(custodian, checkout.root) && (branch === null || current === null || branch === current);
+}
+
+/** Las ejecuciones que constan en el repositorio o en este checkout. */
+function knownRuns(checkout: Checkout): string[] {
+    const local = path.join(checkout.root.path, '.awm', 'evidence', 'cycles');
+    const names = [cyclesDir(checkout, false), local].flatMap((directory) => (
+        directory !== null && fs.existsSync(directory) ? fs.readdirSync(directory).filter(isRunId) : []));
+    return [...new Set(names)].sort();
 }
 
 /**
- * El commit sellado ya no está en la historia, pero el trabajo de la ejecución sigue en esta rama:
- * sigue abierta aquí, o la rama añade su registro. Tras fundirlo en la base ya no la retiene.
+ * El estado local que aplica a la rama `mergeBase..head` en este checkout (enmienda A1, punto 5). No se
+ * deduce de la ascendencia, el reflog ni el contenido qué otras ramas llevan el trabajo de una ejecución:
+ * lo que ningún sello cubre no se certifica. Sin estado local no hay nada que aplicar (límite de §6.4).
+ *
+ * Manda, en este orden: una ejecución sin sellar; una abandonada que no sustituye ningún sello posterior
+ * (uno que cubre la rama, o tomado en este checkout y esta rama y presente en su historia); la sellada más reciente cuyo commit está en el rango; un commit sellado que salió de la historia; un sello
+ * perdido.
  */
-function carriedWithoutItsCommit(root: string, runId: string, mergeBase: string, head: string): boolean {
-    const present = (commit: string): boolean => runGit(root, ['cat-file', '-e', `${commit}:${auditPath(runId)}`]) !== null;
-    return boundRunsAt(root).some((run) => run.runId === runId) || (present(head) && !present(mergeBase));
-}
-
-/**
- * Cerrada en esta rama sin que ninguna referencia contenga su registro: nada prueba que se entregó,
- * así que perder el commit sellado no la suelta. Una ejecución sin rama no retiene a ninguna.
- */
-function closedUnrecorded(root: string, runId: string): boolean {
-    try {
-        const checkout = checkoutAt(root);
-        const owner = readOwner(runDir(checkout, runId), runId);
-        if (!owner || !samePlace(owner.root, checkout.root) || owner.branch === null || owner.branch !== currentBranch(root)) return false;
-    } catch {
-        return false;
-    }
-    const recorded = runGit(root, ['log', '--all', '-1', '--format=%H', '--', `:(literal)${auditPath(runId)}`]);
-    return recorded === null || recorded.trim() === '';
-}
-
-/** `false` si ni el estado se puede leer: se ofrece reabrir, y la negativa de `reopen` dirá lo demás. */
-function isClosed(root: string, runId: string): boolean {
-    try { return readPhaseName(root, runId) === 'closed'; } catch { return false; }
-}
-
-/**
- * Qué ejecución gobierna la entrega de la rama `mergeBase..head` en este checkout: la sellada más
- * reciente cuyo commit está en el rango; si no, una cuyo commit sellado se perdió de la historia o
- * con el sello perdido; si no, una abierta bajo el protocolo y aún sin sellar (ver `run-hold`). Sin estado local no hay ninguna (límite local de §6.4).
- */
-export function branchCycle(checkout: string, mergeBase: string, head: string): BranchCycle {
+export function branchCycle(cwd: string, mergeBase: string, head: string): BranchCycle {
     // La ruta con la que se selló: Git puede escribir la misma carpeta de otra forma.
-    const root = checkoutAt(checkout).root.path;
-    const cycles = path.join(root, '.awm', 'evidence', 'cycles');
-    const names = fs.existsSync(cycles) ? fs.readdirSync(cycles).filter(isRunId).sort() : [];
+    const checkout = checkoutAt(cwd);
+    const root = checkout.root.path;
+    const carries = (commit: string, runId: string): boolean => runGit(root, ['cat-file', '-e', `${commit}:${auditPath(runId)}`]) !== null;
+    let unsealed: string | null = null;
+    const abandoned: Array<{ runId: string; at: string }> = [];
+    let superseding = 0;
     const sealed: Array<{ runId: string; approval: Approval; closed: boolean }> = [];
-    let lost: { runId: string; closed: boolean } | null = null;
-    let rewritten: { runId: string; approval: Approval; closed: boolean; unrecorded: boolean } | null = null;
-    const seals: Approval[] = [];
-    for (const runId of names) {
+    let rewritten: Extract<BranchCycle, { kind: 'rewritten' }> | null = null;
+    let lost: Extract<BranchCycle, { kind: 'lost' }> | null = null;
+    for (const runId of knownRuns(checkout)) {
+        let owner: Owner | null = null;
+        try { owner = readOwner(runDir(checkout, runId), runId); } catch { /* sin custodia legible manda lo que haya aquí */ }
+        // Mientras su registro no esté en la base, la ejecución es de aquí si lo nombra o la rama lo añade.
+        const pending = !carries(mergeBase, runId);
+        const named = pending && owner !== null && namesHere(checkout, owner);
+        const tied = named || (pending && carries(head, runId));
+        let closed = owner?.state === 'closed';
+        let approval: Approval | null = null;
+        let broken = false;
         try {
             const phase = readPhaseName(root, runId);
-            const approval = readApproval(root, runId);
-            if (approval === null) {
-                if ((phase === 'sealed' || phase === 'closed') && ownsBroken(root, runId, mergeBase, head)) lost = { runId, closed: phase === 'closed' };
-                continue;
-            }
-            if (approval.rootDigest !== rootDigest(root)) continue;
-            seals.push(approval);
-            const found = { runId, approval, closed: phase === 'closed' };
-            if (!isAncestor(root, approval.commit, head)) {
-                if (carriedWithoutItsCommit(root, runId, mergeBase, head)) rewritten = { ...found, unrecorded: false };
-                else if (found.closed && closedUnrecorded(root, runId)) rewritten = { ...found, unrecorded: true };
-            } else if (!isAncestor(root, approval.commit, mergeBase)) sealed.push(found);
+            if (phase !== null) closed = phase === 'closed';
+            approval = readApproval(root, runId);
+            broken = approval === null && (phase === 'sealed' || phase === 'closed');
         } catch {
-            if (ownsBroken(root, runId, mergeBase, head)) lost = { runId, closed: isClosed(root, runId) };
+            broken = true;
         }
+        if (approval !== null && approval.rootDigest === rootDigest(root)) {
+            const reachable = isAncestor(root, approval.commit, head);
+            const inRange = reachable && !isAncestor(root, approval.commit, mergeBase);
+            // Un sello de otra rama fundido en la base no sustituye el abandono de esta.
+            if (owner?.abandoned === undefined && reachable && (inRange || (owner !== null && namesHere(checkout, owner)))) {
+                superseding = Math.max(superseding, Date.parse(approval.sealedAt));
+            }
+            if (owner?.abandoned !== undefined) {
+                if (inRange || named) abandoned.push({ runId, at: owner.abandoned.at });
+            } else if (inRange) sealed.push({ runId, approval, closed });
+            else if (!reachable && tied) rewritten = { kind: 'rewritten', runId, approval, closed, unrecorded: !carries(head, runId) };
+        } else if (owner?.abandoned !== undefined) {
+            if (named) abandoned.push({ runId, at: owner.abandoned.at });
+        } else if (broken) {
+            if (tied) lost = { kind: 'lost', runId, closed };
+        } else if (named && owner?.pair !== undefined && owner.state !== 'closed') unsealed = runId;
     }
+    if (unsealed !== null) return { kind: 'unsealed', runId: unsealed };
+    const dropped = abandoned.find((run) => superseding < Date.parse(run.at));
+    if (dropped !== undefined) return { kind: 'abandoned', runId: dropped.runId };
     const newest = sealed.sort((left, right) => left.approval.sealedAt.localeCompare(right.approval.sealedAt)).at(-1);
     if (newest !== undefined) return { kind: 'sealed', ...newest };
-    if (rewritten !== null) return { kind: 'rewritten', ...rewritten };
-    if (lost !== null) return { kind: 'lost', ...lost };
-    const open = heldByOpenRun(root, mergeBase, head);
-    if (open !== null) return { kind: 'unsealed', ...open };
-    const abandoned = heldByAbandonedRun(root, mergeBase, head, seals);
-    return abandoned === null ? { kind: 'none' } : { kind: 'abandoned', runId: abandoned };
+    return rewritten ?? lost ?? { kind: 'none' };
 }
 
 export type Closure =
     | { ok: true; runId: string; verified: string; notices: string[] }
     | { ok: false; code: string; message: string; remedy: string };
 
-/** Lo que el Change Record de la rama puede certificar; `null` sin ejecución bajo el protocolo. */
-export function branchClosure(root: string, mergeBase: string, head: string): Closure | null {
+const OPEN_AND_SEAL = 'open a run with `awm cycle open --flow <id>`, bind it, take the change through QA, seal and close it';
+
+/**
+ * Lo que el Change Record de la rama puede certificar. Sin estado aplicable es `null`, salvo que quien
+ * pregunta exija el sello (`requireSeal`): entonces no encontrar la ejecución también es un rechazo.
+ */
+export function branchClosure(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean } = {}): Closure | null {
     const cycle = branchCycle(root, mergeBase, head);
-    if (cycle.kind === 'none') return null;
+    const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
+    if (cycle.kind === 'none') {
+        return options.requireSeal !== true ? null : refused('cycle-not-sealed', 'no sealed run of this checkout covers this branch',
+            `${OPEN_AND_SEAL} (with a registry that declares quality-evidence/v1 installed); `
+            + 'or declare the change with the `Change-Record: none` trailer on every commit of the branch');
+    }
     const { runId } = cycle;
     const close = `\`awm cycle finish --run ${runId} --phase close\``;
-    const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
     if (cycle.kind === 'abandoned') {
-        return refused('cycle-not-sealed', `run ${runId}, which carried work of this branch, was abandoned without a seal`,
-            'open a new run with `awm cycle open --flow <id>`, bind it, take the change through QA, seal and close it; '
-            + 'or declare the change with the `Change-Record: none` trailer');
+        return refused('cycle-not-sealed', `run ${runId} of this branch was abandoned and certifies nothing`, `${OPEN_AND_SEAL}: the new seal supersedes it`);
     }
     if (cycle.kind === 'unsealed') {
-        const finishIt = `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}; `
-            + `if the run is stuck, \`awm cycle abandon --run ${runId} --reason <text>\` releases the checkout, and this work then needs a sealed run of its own`;
-        if (cycle.via === 'branch') return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`, finishIt);
-        if (cycle.via === 'descends') {
-            return refused('cycle-not-sealed', `this branch descends from the commit run ${runId} was bound at (${cycle.boundAt.slice(0, 12)}), `
-                + 'so it may carry that run\'s work, which no seal covers here', finishIt);
-        }
-        return refused('cycle-not-sealed', `run ${runId}, bound to another checkout of this repository, is not closed and this branch carries its work`,
-            `from that checkout, ${finishIt}`);
+        return refused('cycle-not-sealed', `run ${runId} of this branch is not sealed`,
+            `complete its QA, seal it with \`awm cycle seal --run ${runId}\` and close it with ${close}; `
+            + `if the run is stuck, \`awm cycle abandon --run ${runId} --reason <text>\` releases the checkout, and this work then needs a sealed run of its own`);
     }
     if (cycle.kind === 'lost') {
         const [{ next }] = detailsFor(['seal-lost'], new Map(), runId, cycle.closed);

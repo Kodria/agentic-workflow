@@ -9,6 +9,7 @@ import { launchHold, readPhaseState } from '../../../src/core/evidence/phase-sta
 import { openOptions, auditLines, commonCycleDir } from '../../helpers/audit-fixture';
 import { accreditReviews, installRegistry, makeNativeRepo, makeSealedRepo, openCycle, runCli, type NativeRepo } from '../../helpers/native-fixture';
 import { bindRun, openRun } from '../../../src/core/audit/binding';
+import { abandonRun } from '../../../src/core/evidence/abandon';
 
 let repo: NativeRepo;
 afterEach(() => { repo.cleanup(); });
@@ -31,13 +32,23 @@ const commit = (file: string, message = `feat: ${file}`): void => {
     repo.git('commit', '-q', '-m', message);
 };
 const create = (base = 'main'): CommandResult => runChangeNew(repo.root, 'feature', { base });
+/** The abandonment speaks for this checkout and branch: only a new seal gets the work certified. */
 const requiresSeal = (result: CommandResult): void => {
-    expect(result.stderr).toMatch(/^cycle-not-sealed: .*abandoned.*\n {2}remedy: .*awm cycle open.*Change-Record: none.*\n$/);
+    expect(result.stderr).toMatch(/^cycle-not-sealed: .*abandoned.*\n {2}remedy: .*awm cycle open.*\n$/);
     expect(result.stderr).toContain(repo.runId);
 };
-/** No cycle governs the branch: the historic rules apply. */
-const free = (result: CommandResult): void => { expect(result.stderr).toMatch(/^receipt-missing:/); };
-const abandonments = () => auditLines(repo.root, repo.runId).filter((event) => event.type === 'run.abandon');
+/** No run is tied to this branch: the protocol still asks for one that covers it. */
+const unsealed = (result: CommandResult): void => {
+    expect(result.stderr).toMatch(/^cycle-not-sealed:/);
+    expect(result.stderr).not.toContain(repo.runId);
+};
+const lost = (cwd = repo.root, runId = repo.runId) => abandon(cwd, '--run', runId, '--reason', 'the checkout was deleted', '--checkout-lost');
+const ownerOf = (runId = repo.runId): Record<string, any> => JSON.parse(fs.readFileSync(path.join(commonCycleDir(repo.root, runId), 'owner.json'), 'utf8'));
+/** Read where the run is bound; a checkout that is gone leaves no record to read. */
+const abandonments = () => {
+    const root = [repo.bound, repo.root].find((candidate) => fs.existsSync(path.join(candidate, 'docs', 'awm', 'audit', `${repo.runId}.jsonl`)));
+    return root === undefined ? [] : auditLines(root, repo.runId).filter((event) => event.type === 'run.abandon');
+};
 
 describe('what abandoning records and releases', () => {
     test('records it once in the audit, keeps the run directory and the reason out of Git, and frees the checkout', () => {
@@ -92,15 +103,25 @@ describe('what abandoning records and releases', () => {
         expect(fs.existsSync(path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'state.json'))).toBe(true);
     });
 
-    test('refuses a run of another checkout while that checkout exists', () => {
+    test('refuses a run of another checkout, and a deleted one is only recovered explicitly', () => {
         make({ linked: true });
 
         const refused = abandon(repo.root, '--run', repo.runId, '--reason', 'x');
         expect(refused.status).toBe(1);
         expect(refused.stderr).toContain('wrong-root');
 
+        const there = lost();
+        expect(there.status).toBe(1);
+        expect(there.stderr).toContain('checkout-present');
+
         repo.git('worktree', 'remove', '--force', repo.bound);
-        expect(dropped()).toMatchObject({ status: 'abandoned', recorded: 'local' });
+        const gone = abandon(repo.root, '--run', repo.runId, '--reason', 'x');
+        expect(gone.status).toBe(1);
+        expect(gone.stderr).toContain('--checkout-lost');
+        expect(abandonments()).toEqual([]);
+
+        expect(lost().body).toMatchObject({ status: 'abandoned', recorded: 'local' });
+        expect(ownerOf()).toMatchObject({ state: 'closed', abandoned: { checkoutLost: true } });
     });
 
     test('works while the pinned pair is suspended, and on a run that was never bound', () => {
@@ -114,10 +135,9 @@ describe('what abandoning records and releases', () => {
         const pending = openCycle(repo.root).runId;
         // Never bound: no work to lose track of, so a dirty tree does not matter.
         fs.writeFileSync(path.join(repo.root, 'loose.txt'), 'loose\n');
-        expect(dropped(repo.root, pending)).toMatchObject({ status: 'abandoned', branches: [] });
-        // It was never bound, so it carried no work and leaves none to hold.
-        const record = JSON.parse(fs.readFileSync(path.join(commonCycleDir(repo.root, pending), 'owner.json'), 'utf8'));
-        expect(record.abandoned.tips).toEqual([]);
+        expect(dropped(repo.root, pending)).toMatchObject({ status: 'abandoned' });
+        // Nothing but why and when is kept: which branches carry the work is not tracked.
+        expect(Object.keys(ownerOf(pending).abandoned).sort()).toEqual(['at', 'reason']);
     });
 
     test('stops holding explicit launches the unsealed run was holding', () => {
@@ -147,7 +167,7 @@ describe('what abandoning records and releases', () => {
 });
 
 describe('abandoned work is never certified by the historic rules', () => {
-    test('on the branch of the run, however long it goes on', () => {
+    test('on the branch of the run, however long it goes on, trailer or not', () => {
         make({ branch: 'feat/x' });
         commit('work.txt');
         dropped();
@@ -159,22 +179,22 @@ describe('abandoned work is never certified by the historic rules', () => {
         expect(verdict.code).toBe(2);
         expect(verdict.stdout).toContain('cycle-not-sealed');
 
+        repo.git('reset', '-q', '--hard', 'main');
         repo.git('commit', '-q', '--allow-empty', '-m', 'chore: declared\n\nChange-Record: none');
-        expect(runChangeValidate(repo.root, undefined, { base: 'main', json: true }).stdout).toContain('"exempt"');
+        expect(runChangeValidate(repo.root, undefined, { base: 'main', json: true })).toMatchObject({ code: 2 });
     });
 
-    test('on a branch cut after bind, and on what is cut or renamed from it', () => {
-        make();
-        repo.git('checkout', '-q', '-b', 'feat/y');
+    test('on any other branch, which the protocol leaves without a seal', () => {
+        make({ branch: 'feat/y' });
         commit('work.txt');
         dropped();
         requiresSeal(create());
 
         repo.git('branch', '-m', 'feat/renamed');
-        requiresSeal(create());
+        unsealed(create());
         repo.git('checkout', '-q', '-b', 'feat/stacked');
         commit('more.txt');
-        requiresSeal(create());
+        unsealed(create());
     });
 
     // Uncommitted changes belong to no branch yet: they could be committed anywhere afterwards.
@@ -186,60 +206,32 @@ describe('abandoned work is never certified by the historic rules', () => {
         expect(refused.status).toBe(1);
         expect(refused.stderr).toContain('commit');
         expect(abandonments()).toEqual([]);
-
-        repo.git('checkout', '-q', '-b', 'feat/y');
-        repo.git('add', '-A');
-        repo.git('commit', '-q', '-m', 'feat: work');
-        dropped();
-        requiresSeal(create());
     });
 
-    test('of a removed worktree, on its branch checked out elsewhere', () => {
+    test('of a deleted worktree, on its branch checked out elsewhere', () => {
         make({ linked: true });
         fs.writeFileSync(path.join(repo.bound, 'work.txt'), 'work\n');
         repo.git('-C', repo.bound, 'add', '-A');
         repo.git('-C', repo.bound, 'commit', '-q', '-m', 'feat: work');
         repo.git('worktree', 'remove', '--force', repo.bound);
-        dropped();
+        expect(lost().status).toBe(0);
 
         repo.git('checkout', '-q', 'feature');
 
-        requiresSeal(create());
+        unsealed(create());
     });
 
-    test('while unrelated branches are free', () => {
-        make({ beforeOpen: (before) => {
-            before.git('checkout', '-q', '-b', 'feat/older');
-            before.commit({ 'older.txt': 'older\n' }, 'feat: older');
-            before.git('checkout', '-q', 'main');
-            // The run is bound past the commit that branch was cut from.
-            before.commit({ 'main.txt': 'main\n' }, 'feat: main moves on');
-        } });
-        // Abandoned from a clean branch with nothing of its own: the run's untracked record is not work of it.
-        repo.git('checkout', '-q', '-b', 'feat/idle');
-        expect(dropped().branches).toEqual(['main']);
-        repo.git('clean', '-qfd', '--', 'docs/awm/audit');
-
-        repo.git('checkout', '-q', 'feat/older');
-        free(create());
-        // Nothing of its own yet: the historic rules answer, as for any empty branch.
-        repo.git('checkout', '-q', 'feat/idle');
-        expect(create().stderr).toMatch(/^no-commits:/);
-        repo.git('checkout', '-q', '-b', 'feat/new', 'main');
-        commit('new.txt');
-        free(create());
-    });
-
-    // Git cannot tell it from the branch of the work: the documented cost of holding the latter.
-    test('but not a branch with commits of its own that descends from the bound commit', () => {
-        make();
-        repo.git('checkout', '-q', '-b', 'feat/other');
+    test('once the registry is uninstalled', () => {
+        const made = make({ branch: 'feat/x' }) as NativeRepo & { registry: ReturnType<typeof installRegistry> };
+        commit('work.txt');
+        dropped();
+        made.registry.remove();
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'chore: record of the dropped run');
+        repo.git('checkout', '-q', '-b', 'feat/other', 'main');
         commit('other.txt');
-        repo.git('checkout', '-q', 'main');
-        expect(dropped().branches).toEqual(['main']);
-        repo.git('checkout', '-q', 'feat/other');
 
-        requiresSeal(create());
+        unsealed(create());
     });
 
     test('until a sealed run of the branch covers it', () => {
@@ -260,14 +252,145 @@ describe('abandoned work is never certified by the historic rules', () => {
 
         const base = repo.git('merge-base', 'main', 'HEAD');
         expect(branchCycle(repo.root, base, repo.git('rev-parse', 'HEAD'))).toMatchObject({ kind: 'sealed', runId });
-        // The new run governs: it is limited, so no record, and the abandoned one no longer speaks.
+        // The new run governs: it is not closed yet, and the abandoned one no longer speaks.
         expect(create().stderr).toMatch(/^cycle-not-closed:/);
 
-        // Once that sealed work is in the base, the abandoned run holds nothing of the branch.
+        // Once that sealed work is in the base, the superseded abandonment does not come back.
         expect(runCli(['cycle', 'finish', '--phase', 'close', '--run', runId], repo.root).status).toBe(0);
         repo.git('branch', '-f', 'main', 'HEAD');
         commit('after.txt');
         expect(branchCycle(repo.root, repo.git('rev-parse', 'main'), repo.git('rev-parse', 'HEAD'))).toEqual({ kind: 'none' });
+    });
+
+    test('by a later seal of another branch that reached the base', () => {
+        make({ branch: 'feat/x' });
+        commit('work.txt');
+        dropped();
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'chore: record of the dropped run');
+
+        repo.git('checkout', '-q', '-b', 'feat/other', 'main');
+        fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
+        repo.git('add', '-f', '.awm/sensors.json');
+        commit('other.txt');
+        const { runId } = openCycle(repo.root);
+        bindRun(repo.root, runId, repo.root);
+        accreditReviews(repo.root, runId);
+        expect(sealCycle(repo.root, runId)).toMatchObject({ status: 'sealed' });
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'chore: record');
+        repo.git('branch', '-f', 'main', 'HEAD');
+
+        repo.git('checkout', '-q', 'feat/x');
+        repo.git('merge', '-q', '--no-edit', 'main');
+
+        requiresSeal(create());
+    });
+});
+
+describe('a checkout counts as lost only when that is certain', () => {
+    const elsewhere = (name: string): string => path.join(path.dirname(repo.bound), name);
+    const stands = (result: ReturnType<typeof abandon>, detail: RegExp): void => {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toMatch(detail);
+        expect(ownerOf()).toMatchObject({ state: 'bound' });
+        expect(abandonments()).toEqual([]);
+    };
+
+    test('not one moved with git worktree move: it abandons from where it is', () => {
+        make({ linked: true });
+        const moved = elsewhere('moved');
+        repo.git('worktree', 'move', repo.bound, moved);
+
+        stands(abandon(repo.root, '--run', repo.runId, '--reason', 'x'), /wrong-root/);
+        stands(lost(), /checkout-present.*moved or renamed/);
+
+        expect(dropped(moved)).toMatchObject({ status: 'abandoned', recorded: 'audit' });
+    });
+
+    test('not one renamed by hand, which Git has still registered at the old path', () => {
+        make({ linked: true });
+        const renamed = elsewhere('renamed');
+        fs.renameSync(repo.bound, renamed);
+
+        stands(lost(), /checkout-present.*git worktree repair/);
+    });
+
+    test('not one whose state a registered checkout still holds', () => {
+        make({ linked: true });
+        const held = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId);
+        repo.git('worktree', 'remove', '--force', repo.bound);
+        fs.mkdirSync(held, { recursive: true });
+
+        stands(lost(), /checkout-present.*local state/);
+    });
+
+    test('not one that cannot be inspected', () => {
+        make({ linked: true });
+        const bound = fs.realpathSync.native(repo.bound);
+        repo.git('worktree', 'remove', '--force', repo.bound);
+        const real = fs.lstatSync;
+        const spy = jest.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+            if (target === bound) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+            return (real as (...args: unknown[]) => fs.Stats)(target, ...rest);
+        }) as typeof fs.lstatSync);
+        try {
+            expect(() => abandonRun(repo.root, repo.runId, 'x', { checkoutLost: true })).toThrow('cannot be inspected');
+        } finally { spy.mockRestore(); }
+        expect(ownerOf()).toMatchObject({ state: 'bound' });
+    });
+});
+
+describe('a sealed run whose checkout was lost', () => {
+    const sealedPlan = 'docs/plans/feature.md';
+    /** A sealed linked worktree that disappears, is recovered, and comes back as it was. */
+    function recoveredAndBack(): { checkout: string } {
+        const made = makeNativeRepo({ negotiated: true, linked: true });
+        repo = made;
+        const checkout = fs.realpathSync.native(made.bound);
+        const git = (...args: string[]): string => made.git('-C', checkout, ...args);
+        fs.mkdirSync(path.join(checkout, '.awm'), { recursive: true });
+        fs.mkdirSync(path.join(checkout, 'docs', 'plans'), { recursive: true });
+        fs.writeFileSync(path.join(checkout, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'declared' }));
+        fs.writeFileSync(path.join(checkout, sealedPlan), '# Feature\n\n- [x] work\n');
+        git('add', '-f', '.awm/sensors.json');
+        git('add', '-A');
+        git('commit', '-q', '-m', 'feat: candidate');
+        accreditReviews(checkout, made.runId);
+        expect(sealCycle(checkout, made.runId, { plan: sealedPlan })).toMatchObject({ status: 'sealed' });
+
+        // Away, administrative files included: nothing registered corresponds to it and nothing here holds its state.
+        const admin = path.resolve(checkout, git('rev-parse', '--git-dir'));
+        fs.cpSync(admin, `${checkout}.admin`, { recursive: true });
+        fs.renameSync(checkout, `${checkout}.away`);
+        made.git('worktree', 'prune');
+
+        expect(lost().body).toMatchObject({ status: 'abandoned', recorded: 'local' });
+
+        fs.renameSync(`${checkout}.away`, checkout);
+        fs.cpSync(`${checkout}.admin`, admin, { recursive: true });
+        fs.rmSync(`${checkout}.admin`, { recursive: true });
+        return { checkout };
+    }
+
+    test('keeps its evidence and never completes anything afterwards', () => {
+        const { checkout } = recoveredAndBack();
+        expect(fs.existsSync(path.join(checkout, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json'))).toBe(true);
+        const cycle = (...args: string[]) => runCli(['cycle', ...args, '--run', repo.runId], checkout);
+
+        for (const phase of ['docs', 'retro', 'close']) {
+            const step = cycle('finish', '--phase', phase);
+            expect([phase, step.status, step.stdout.includes('run-abandoned')]).toEqual([phase, 1, true]);
+        }
+        for (const verb of ['seal', 'reopen', 'resume']) {
+            const step = cycle(verb);
+            expect([verb, step.status, `${step.stdout}${step.stderr}`.includes('abandoned')]).toEqual([verb, 1, true]);
+        }
+        expect(fs.readFileSync(path.join(checkout, sealedPlan), 'utf8')).not.toContain('awm-docs-complete');
+
+        const refused = runChangeNew(checkout, 'feature', { base: 'main' });
+        expect(refused.stderr).toMatch(/^cycle-not-sealed: .*abandoned/);
     });
 });
 

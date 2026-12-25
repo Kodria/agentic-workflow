@@ -9,9 +9,10 @@ import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/cha
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot, runGit } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
+import { protocolRequired } from '../../core/evidence/protocol';
 import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
-import { hasOptOut } from '../../core/changes/trailers';
+import { allOptOut, hasOptOut } from '../../core/changes/trailers';
 import { readReceipt, sensorPairs } from '../../core/changes/receipt';
 import { refreshDerived, renderSkeleton } from '../../core/changes/render';
 import { isRegularFileInside } from '../../core/changes/fs-safe';
@@ -109,7 +110,8 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     if (!range.ok) return failed(range.failure);
     const { head } = range;
     // Under the protocol the record describes the closed cycle: its sealed commit is the verified one, and nothing is run again.
-    const cycle = branchClosure(root, range.mergeBase, head);
+    // Where the protocol is required, finding no run is a refusal too: never a fall back to the receipt of HEAD.
+    const cycle = branchClosure(root, range.mergeBase, head, { requireSeal: protocolRequired(root) });
     if (cycle !== null && !cycle.ok) return failWithStep(cycle.code, cycle.message, cycle.remedy);
     const notices = cycle === null ? [] : cycle.notices;
     const derived = deriveFields(root, range.mergeBase, head);
@@ -255,7 +257,7 @@ interface ValidateRun {
     ancestors: Map<string, boolean>;
     /** The files changed since a verification commit, records apart: count and first MAX_LATE_PATHS (null: git failed). */
     late: Map<string, { count: number; first: string[] } | null>;
-    /** The protocol cycle that governs this branch; null when there is none (then the historic rules apply). */
+    /** The local cycle state that applies to this branch; null when there is none (then the historic rules apply). */
     closure: Closure | null;
 }
 
@@ -409,17 +411,28 @@ function validateOpts(rawOpts: unknown): ValidateOpts | string {
 
 const verdict = (records: RecordReport[]): { state: RunState; records: RecordReport[] } => ({ state: records.every((r) => r.state === 'valid') ? 'valid' : 'invalid', records });
 
+/**
+ * `Change-Record: none` exempts, and never certifies. Where the protocol is required or cycle state applies, every
+ * non-merge commit has to carry it and no run of the branch may be incomplete, limited or undeliverable.
+ */
+function exempted(run: ValidateRun): boolean {
+    const { closure } = run;
+    const range = `${run.mergeBaseSha}..${run.head}`;
+    if (closure === null && !protocolRequired(run.root)) return hasOptOut(run.root, [range]);
+    return (closure === null || closure.ok) && allOptOut(run.root, range);
+}
+
 /** The records added in the range, validated; the opt-out trailer exempts a branch that adds none. Null when git cannot list them. */
 function branchVerdict(run: ValidateRun): { state: RunState; records: RecordReport[] } | null {
     const added = addedFilesUnder(run.root, run.mergeBaseSha, run.head, RECORD_DIR);
     if (added === null) return null;
     const names = added.filter(isRecordPath);
     if (names.length === 0) {
-        if (hasOptOut(run.root, [`${run.mergeBaseSha}..${run.head}`])) return { state: 'exempt', records: [] };
+        if (exempted(run)) return { state: 'exempt', records: [] };
         // What holds the cycle is not a forgotten record: an undeliverable or limited one has none to add.
         const { closure } = run;
         if (closure !== null && !closure.ok) return verdict([finish(RECORD_DIR, [{ code: closure.code, message: closure.message, remedy: closure.remedy }])]);
-        return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: 'this branch adds no Change Record and no commit carries Change-Record: none' }])]);
+        return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: 'this branch adds no Change Record and Change-Record: none does not exempt it (under the protocol, every non-merge commit has to carry it)' }])]);
     }
     const records = names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true));
     if (names.length > MAX_RECORDS) records.push(finish(RECORD_DIR, [{ code: 'too-many-records', message: `${names.length} records were added; only the first ${MAX_RECORDS} were validated` }]));

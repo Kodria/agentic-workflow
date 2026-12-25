@@ -1158,6 +1158,12 @@ describe('awm change new after the QA seal', () => {
     const audit = () => `docs/awm/audit/${cycle.runId}.jsonl`;
     const notice = () => `AWM: the execution record ${audit()} was missing, empty or unavailable during this cycle.`;
 
+    /** No run speaks for the branch: refused all the same, without naming one. */
+    const unsealed = (result: CommandResult): void => {
+        refusal(result, 'cycle-not-sealed');
+        expect(result.stderr).not.toContain(cycle.runId);
+    };
+
     /** Every refusal of the closure names its next step. */
     const refusal = (result: CommandResult, code: string): void => {
         expect({ code: result.code, stdout: result.stdout }).toEqual({ code: 2, stdout: '' });
@@ -1277,13 +1283,13 @@ describe('awm change new after the QA seal', () => {
         refusal(refused, 'history-rewritten');
         expect(refused.stderr).toContain('awm cycle open');
         expect(refused.stderr).toContain(`.awm/evidence/cycles/${cycle.runId}`);
-        // Another branch is not held by it.
+        // Another branch is not held by it: it only lacks a sealed run of its own, as the protocol asks of any.
         cycle.git('checkout', '-q', '-b', 'feat/other');
-        expect(create().stderr).toMatch(/^receipt-missing:/);
+        unsealed(create());
         cycle.git('checkout', '-q', 'feat/x');
-        // The run was dropped on purpose: with its local state gone nothing holds the branch.
+        // The run was dropped on purpose: with its local state gone nothing of it speaks for the branch.
         fs.rmSync(path.join(cycle.root, '.awm', 'evidence', 'cycles', cycle.runId), { recursive: true });
-        expect(create().stderr).toMatch(/^receipt-missing:/);
+        unsealed(create());
     });
 
     test('a later branch is not held by a cycle that was already merged by squash', () => {
@@ -1297,7 +1303,10 @@ describe('awm change new after the QA seal', () => {
         cycle.git('add', '--', 'src/next.ts');
         cycle.git('commit', '-q', '-m', 'feat: next');
 
-        // No cycle governs this branch: the historic rules apply.
+        // The delivered cycle does not govern this branch, and the protocol asks for one that does.
+        unsealed(create());
+        // Without the protocol the historic rules apply.
+        cycle.registry!.remove();
         expect(create().stderr).toMatch(/^receipt-missing: no valid sensor receipt for HEAD/);
     });
 
@@ -1423,34 +1432,21 @@ describe('awm change new after the QA seal', () => {
             expect(refused.stderr).toContain(cycle.runId);
         });
 
-        // Bound at a commit of main: a branch cut from main afterwards cannot be told apart from the branch of the work.
-        test('holds every branch that descends from the commit the run was bound at, a recreated one too', () => {
+        // The run speaks for the branch and checkout its record names; ancestry ties it to no other.
+        test('speaks for the branch its record names, recreated or not, and for no other that descends from it', () => {
             bindBranchCutLater(false);
             advanceMain();
 
             cycle.git('checkout', '-q', '-b', 'feat/other', 'main');
             commit('other.txt', 'feat: other');
-            refusal(create(), 'cycle-not-sealed');
+            unsealed(create());
 
             cycle.git('branch', '-q', '-D', 'feat/y');
             cycle.git('checkout', '-q', '-b', 'feat/y', 'main');
             commit('again.txt', 'feat: again');
-            refusal(create(), 'cycle-not-sealed');
-        });
-
-        test('does not hold another branch, nor a new branch that reuses the name', () => {
-            // Bound at a commit only the branch of the cycle has: main never descends from it.
-            openRunOnBranch(true);
-            advanceMain();
-
-            cycle.git('checkout', '-q', '-b', 'feat/other', 'main');
-            commit('other.txt', 'feat: other');
-            expect(create().stderr).toMatch(/^receipt-missing:/);
-
-            cycle.git('branch', '-q', '-D', 'feat/x');
-            cycle.git('checkout', '-q', '-b', 'feat/x', 'main');
-            commit('again.txt', 'feat: again');
-            expect(create().stderr).toMatch(/^receipt-missing:/);
+            const reused = create();
+            refusal(reused, 'cycle-not-sealed');
+            expect(reused.stderr).toContain(cycle.runId);
         });
     });
 
@@ -1465,56 +1461,52 @@ describe('awm change new after the QA seal', () => {
             cycle = repo as unknown as SealedRepo;
             return repo;
         };
-        const held = (result: CommandResult): void => {
-            refusal(result, 'cycle-not-sealed');
-            expect(result.stderr).toContain(cycle.runId);
-        };
 
         test('from main, where the run was opened and bound, is not certified without the seal', () => {
             bound();
             cycle.git('checkout', '-q', '-b', 'feat/y');
             commit(cycle.root, 'work.txt');
 
-            held(create());
+            unsealed(create());
+            // Validation asks for no local QA state: it reports the record the branch lacks.
             const verdict = runChangeValidate(cycle.root, undefined, { base: 'main', json: true });
             expect(verdict.code).toBe(2);
-            expect(verdict.stdout).toContain('cycle-not-sealed');
+            expect(verdict.stdout).toContain('record-missing');
         });
 
-        test('stacked on the branch of the run is held, and so is a detached HEAD there', () => {
+        test('stacked on the branch of the run is refused, and so is a detached HEAD there', () => {
             bound({ branch: 'feat/x', beforeOpen: (repo) => { repo.commit({ 'first.txt': 'first\n' }, 'feat: first'); } });
             cycle.git('checkout', '-q', '-b', 'feat/stacked');
             commit(cycle.root, 'work.txt');
-            held(create());
+            unsealed(create());
 
+            // No branch to compare: the checkout of the run is enough for it to speak.
             cycle.git('checkout', '-q', '--detach');
-            held(create());
+            const detached = create();
+            refusal(detached, 'cycle-not-sealed');
+            expect(detached.stderr).toContain(cycle.runId);
         });
 
-        test('in a repository with no detectable default branch is held all the same', () => {
+        test('in a repository with no detectable default branch is refused all the same', () => {
             bound({ beforeOpen: (repo) => { repo.git('branch', '-m', 'main', 'trunk'); } });
             cycle.git('checkout', '-q', '-b', 'feat/y');
             commit(cycle.root, 'work.txt');
 
             expect(create({ base: undefined }).stderr).toMatch(/^base-unresolved:/);
-            held(create({ base: 'trunk' }));
+            unsealed(create({ base: 'trunk' }));
         });
 
-        test('that carries the work of a run bound in a linked worktree is held in every checkout, others are not', () => {
+        test('that carries the work of a run bound in a linked worktree is refused in every checkout', () => {
             const repo = bound({ linked: true });
             commit(repo.bound, 'work.txt');
 
-            cycle.git('checkout', '-q', '-b', 'feat/unrelated');
-            commit(cycle.root, 'other.txt');
-            expect(create().stderr).toMatch(/^receipt-missing:/);
-
             cycle.git('checkout', '-q', '-b', 'feat/copy', 'feature');
-            held(create());
+            unsealed(create());
 
-            // The worktree goes away: its branch, checked out here, still carries the work.
+            // The worktree goes away: its branch, checked out here, is still not sealed.
             cycle.git('worktree', 'remove', '--force', repo.bound);
             cycle.git('checkout', '-q', 'feature');
-            held(create());
+            unsealed(create());
         });
     });
 

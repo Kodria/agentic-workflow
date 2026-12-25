@@ -1,15 +1,15 @@
 // cli/src/core/evidence/abandon.ts
 //
-// Soltar una ejecución que nunca se selló (diseño §6.2). Libera su checkout y no certifica nada: deja
-// anotado qué ramas y commits llevaban su trabajo para que sigan exigiendo un sello. No borra la ejecución
-// ni su estado.
+// Soltar una ejecución para siempre (diseño §6.2): desde su checkout solo una sin sellar; sin checkout,
+// con `--checkout-lost`, también una sellada. No certifica nada y no borra la ejecución ni su estado.
 import fs from 'fs';
-import { checkoutAt, hold, locked, lockedRun, placeOf, stillThere, write } from '../audit/custody';
+import path from 'path';
+import { checkoutAt, hold, locked, lockedRun, placeOf, write } from '../audit/custody';
 import { samePlace, saveOwner, type Abandonment, type Checkout, type Owner, type Place } from '../audit/owner';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { dropPointers } from '../audit/sessions';
 import { sanitized } from '../audit/store';
-import { commitSha, currentBranch, headSha, isAncestor, isDirtyOutside, runGit } from '../changes/git';
+import { isDirtyOutside, listWorktreeRoots } from '../changes/git';
 import { isSingleLine } from '../changes/text-safety';
 import { sealLocked } from './approval';
 import { readApproval, readPhaseName } from './approval-record';
@@ -22,49 +22,48 @@ export interface AbandonOutcome {
     repeated: boolean;
     /** `local`: la auditoría de la ejecución no se pudo escribir. Ausente al repetir: no se volvió a escribir nada. */
     recorded?: 'audit' | 'local';
-    /** Ramas que llevaban el trabajo: siguen exigiendo un sello. */
-    branches: string[];
     next: string;
 }
 
 const custodianOf = (owner: Owner): Place => owner.transfer?.target ?? owner.root;
 
-function isAt(worktree: string, place: Place): boolean {
-    try { return samePlace(placeOf(worktree), place); } catch { return false; }
+const absentCode = (error: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
+
+/** Si hay algo en esa ruta, sin seguir enlaces. Lo que no se puede mirar lanza: no es que no esté. */
+function present(target: string, refused: (why: string) => AuditError): boolean {
+    try {
+        fs.lstatSync(target);
+        return true;
+    } catch (error) {
+        if (absentCode(error)) return false;
+        throw refused('the path of the checkout or of its cycle state cannot be inspected');
+    }
 }
 
-/** La carpeta de un worktree que ya no existe no reclama su rama. */
-const elsewhere = (worktree: string, here: Place): boolean => worktree !== '' && fs.existsSync(worktree) && !isAt(worktree, here);
-
 /**
- * El trabajo que la ejecución deja: con su checkout presente, lo que desciende del commit vinculado y no
- * está en otro worktree; sin él, lo que su rama alcanza. Una ejecución sin vincular no deja ninguno.
+ * `--checkout-lost` (enmienda A1, punto 7): el checkout de la ejecución se da por desaparecido solo si su
+ * ruta no existe, ningún worktree registrado le corresponde y ningún checkout conserva su estado. Ante
+ * cualquier duda se rechaza.
  */
-function workOf(checkout: Checkout, owner: Owner, present: boolean): { branches: string[]; tips: string[] } {
-    if (owner.state === 'pending') return { branches: [], tips: [] };
-    const root = checkout.root.path;
-    const at = owner.boundAt ?? owner.base;
-    const branch = owner.transfer === null ? owner.branch : owner.transfer.branch;
-    const own = branch === null ? null : commitSha(root, `refs/heads/${branch}`);
-    let descendants: Array<[string, string, string]> = [];
-    if (commitSha(root, at) !== null) {
-        const listed = runGit(root, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(worktreepath)', `--contains=${at}`, 'refs/heads']);
-        if (listed === null) throw new AuditError('io', 'git could not list the branches that carry the work of the run');
-        descendants = listed.split('\n').filter(Boolean).map((line) => line.split('\0') as [string, string, string]);
+function assertLost(checkout: Checkout, owner: Owner): void {
+    const refused = (why: string): AuditError => new AuditError('checkout-present', `--checkout-lost is refused: ${why}`);
+    const stale = 'run `git worktree repair` or `git worktree prune`, then try again';
+    const custodian = custodianOf(owner);
+    if (samePlace(custodian, checkout.root) || present(custodian.path, refused)) {
+        throw refused('the path of the checkout still exists, or this is that checkout: abandon the run from there without --checkout-lost');
     }
-    const tips = new Set([at, ...(own === null ? [] : [own])]);
-    const branches = new Set(branch === null ? [] : [branch]);
-    for (const [ref, sha, worktree] of descendants) {
-        const mine = ref === `refs/heads/${branch}`;
-        if (present ? mine || !elsewhere(worktree, checkout.root) : own === null) tips.add(sha);
+    const worktrees = listWorktreeRoots(checkout.root.path);
+    if (worktrees === null) throw refused(`the registered worktrees cannot be listed: ${stale}`);
+    for (const worktree of worktrees) {
+        let place: Place;
+        try { place = placeOf(worktree); } catch { throw refused(`a registered worktree has a missing or unreadable directory: ${stale}`); }
+        if (samePlace(place, custodian)) throw refused('a registered worktree is that checkout, moved or renamed: abandon the run from there');
     }
-    const head = headSha(root);
-    if (present && head !== null && isAncestor(root, at, head)) {
-        tips.add(head);
-        const current = currentBranch(root);
-        if (current !== null && head !== at) branches.add(current);
+    for (const worktree of [checkout.root.path, ...worktrees]) {
+        if (present(path.join(worktree, '.awm', 'evidence', 'cycles', owner.runId), refused)) {
+            throw refused('a checkout of this repository still holds the local state of the run: it may be a copy or the checkout itself');
+        }
     }
-    return { branches: [...branches], tips: [...tips] };
 }
 
 /** Sellada, sellando o cerrada se continúa por su camino; un estado que no se lee se repara antes. */
@@ -83,9 +82,9 @@ function assertUnsealed(root: string, runId: string): void {
 }
 
 /** El hecho entra en la auditoría de la ejecución; sin donde escribirla, queda retenido o solo en el registro local. */
-function record(directory: string, owner: Owner, reason: string, present: boolean, assertHeld: () => void): 'audit' | 'local' {
+function record(directory: string, owner: Owner, reason: string, here: boolean, assertHeld: () => void): 'audit' | 'local' {
     const inputs = [{ type: 'run.abandon', producer: 'cli', operationId: 'abandon', data: { reasonDigest: `sha256:${sha256(reason)}` } }];
-    for (const append of present ? [write, hold] : [hold]) {
+    for (const append of here ? [write, hold] : [hold]) {
         try {
             append(directory, owner, 'cli', inputs, assertHeld);
             // En una ejecución sin vincular queda en su cola, que ya no llegará a la auditoría.
@@ -98,53 +97,56 @@ function record(directory: string, owner: Owner, reason: string, present: boolea
     return 'local';
 }
 
-export function abandonRun(cwd: string, runId: string, reason: string): AbandonOutcome {
+export function abandonRun(cwd: string, runId: string, reason: string, options: { checkoutLost?: boolean } = {}): AbandonOutcome {
     if (typeof reason !== 'string' || reason.trim() === '' || reason.length > MAX_REASON || !isSingleLine(reason)) {
         throw new AuditError('invalid-event', `--reason must be one non-blank line of at most ${MAX_REASON} characters`);
     }
+    const lost = options.checkoutLost === true;
     return sanitized(() => {
         const checkout = checkoutAt(cwd);
         const root = checkout.root.path;
-        const assertMine = (owner: Owner): boolean => {
-            const custodian = custodianOf(owner);
-            const present = stillThere(custodian);
-            if (present && !samePlace(custodian, checkout.root)) {
-                throw new AuditError('wrong-root', 'the run belongs to another checkout of this repository: abandon it from there');
+        const assertMay = (owner: Owner): void => {
+            if (owner.state === 'closed') throw new AuditError('closed', 'run is already closed: a closed run is not abandoned');
+            if (lost) return assertLost(checkout, owner);
+            // La identidad, no la ruta: un checkout movido o renombrado sigue siendo el suyo.
+            if (!samePlace(custodianOf(owner), checkout.root)) {
+                throw new AuditError('wrong-root', 'the run belongs to another checkout of this repository: abandon it from there, '
+                    + 'or, only if that checkout is gone for good, use --checkout-lost');
             }
-            return present;
+            assertUnsealed(root, runId);
+            // Lo que aún no está en un commit no es de ninguna rama: podría confirmarse luego en cualquiera.
+            if (owner.state !== 'pending' && isDirtyOutside(root, [AUDIT_DIR])) {
+                throw new AuditError('invalid-state', 'the working tree has uncommitted changes: commit them on the branch that carries this work '
+                    + '(it will still need a seal) or discard them, then abandon the run');
+            }
         };
-        const outcome = (owner: Owner, abandoned: Abandonment, recorded?: 'audit' | 'local'): AbandonOutcome => {
+        const outcome = (owner: Owner, recorded?: 'audit' | 'local'): AbandonOutcome => {
             const file = `${AUDIT_DIR}/${owner.runId}.jsonl`;
             const commit = fs.existsSync(`${root}/${file}`) ? ` Commit \`${file}\` before sealing another run.` : '';
             return {
-                runId, status: 'abandoned', repeated: recorded === undefined, ...(recorded === undefined ? {} : { recorded }), branches: abandoned.branches,
-                next: 'the checkout is free: open and bind a new run with `awm cycle open --flow <id>` and `awm cycle bind`. '
-                    + `The work of this run still needs a sealed run, or the \`Change-Record: none\` trailer.${commit}`,
+                runId, status: 'abandoned', repeated: recorded === undefined, ...(recorded === undefined ? {} : { recorded }),
+                next: 'the run is terminal and certifies nothing, even if its checkout reappears: open and bind a new run with '
+                    + `\`awm cycle open --flow <id>\` and \`awm cycle bind\`; its branch needs a sealed run of its own.${commit}`,
             };
         };
         const before = lockedRun(checkout, runId, ({ owner }) => owner);
-        if (before.abandoned !== undefined) return outcome(before, before.abandoned);
-        const present = assertMine(before);
+        if (before.abandoned !== undefined) return outcome(before);
+        // Antes del lock del sello, que crea estado local de la ejecución en este checkout.
+        assertMay(before);
         const abandon = (): AbandonOutcome => locked(checkout, runId, ({ directory, owner }, assertHeld) => {
-            if (owner.abandoned !== undefined) return outcome(owner, owner.abandoned);
-            if (owner.state === 'closed') throw new AuditError('closed', 'run is already closed: a closed run is not abandoned');
-            if (assertMine(owner)) {
-                assertUnsealed(root, runId);
-                // Lo que aún no está en un commit no es de ninguna rama: podría confirmarse luego en cualquiera.
-                if (owner.state !== 'pending' && isDirtyOutside(root, [AUDIT_DIR])) {
-                    throw new AuditError('invalid-state', 'the working tree has uncommitted changes: commit them on the branch that carries this work '
-                        + '(it will still need a seal) or discard them, then abandon the run');
-                }
-            }
-            const abandoned: Abandonment = { at: new Date().toISOString(), reason, ...workOf(checkout, owner, present) };
-            const recorded = record(directory, owner, reason, present, assertHeld);
+            if (owner.abandoned !== undefined) return outcome(owner);
+            assertMay(owner);
+            // El mismo directorio en otra ruta (movido o renombrado): el registro se escribe donde está ahora.
+            if (!lost && samePlace(owner.root, checkout.root)) owner.root = checkout.root;
+            const recorded = record(directory, owner, reason, !lost, assertHeld);
             assertHeld();
+            const abandoned: Abandonment = { at: new Date().toISOString(), reason, ...(lost ? { checkoutLost: true } : {}) };
             Object.assign(owner, { state: 'closed', transfer: null, abandoned });
             saveOwner(directory, owner);
             dropPointers(checkout, owner);
-            return outcome(owner, abandoned, recorded);
+            return outcome(owner, recorded);
         });
-        // Bajo el lock del sello: un sellado concurrente no se cruza con el abandono.
-        return present ? sealLocked(root, runId, abandon) : abandon();
+        // Bajo el lock del sello: un sellado concurrente no se cruza con el abandono. Sin checkout no hay con quién.
+        return lost ? abandon() : sealLocked(root, runId, abandon);
     });
 }

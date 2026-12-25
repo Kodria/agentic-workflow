@@ -1307,7 +1307,7 @@ A run **covers** a branch when this checkout sealed it, the sealed commit is in 
 
 - a seal whose commit is in that range;
 - a lost seal, or one whose commit left the history, of a run whose record names this checkout and this branch (or whose audit record the branch adds), while the audit record is not in the base;
-- a run that did not close, or was abandoned, whose record names this checkout and this branch, while its audit record is not in the base. A seal taken after an abandonment supersedes it. An open run is never superseded: seal it or abandon it.
+- a run that did not close, or was abandoned, whose record names this checkout and this branch, while its audit record is not in the base. A seal taken after an abandonment supersedes it when that seal covers the branch, or was taken by this checkout for this branch and is in its history; a seal of another branch that reached the base does not. An open run is never superseded: seal it or abandon it.
 
 While applicable state is open, abandoned, limited, incompatible or not deliverable, there is neither success nor exemption. AWM does not guess from ancestry, the reflog, patch identity or content which other branches carry the work of a run: a branch that no sealed run covers is simply not certified.
 
@@ -1319,7 +1319,7 @@ awm cycle abandon --run <id> --reason <text> [--checkout-lost]
 
 `abandon` drops a run for good. It takes an explicit run id and a reason of one line (at most 500 characters).
 
-- **Without `--checkout-lost`** it admits only an unsealed run, from the checkout that holds it (the same directory, even after it was moved or renamed). A sealed run is refused (`reopen` it first), and so is a closed one, a run of another checkout, and a checkout with uncommitted changes (commit or discard them first).
+- **Without `--checkout-lost`** it admits only an unsealed run, from the checkout that holds it (the same directory, even after it was moved or renamed; the record is then written where it is now). A sealed run is refused (`reopen` it first), and so is a closed one, a run of another checkout, and a checkout with uncommitted changes (commit or discard them first).
 - **With `--checkout-lost`** it is the administrative recovery of a run whose checkout is gone for good, and the only way out for a sealed one. It is accepted only when all of this holds: the path of the checkout does not exist (one that cannot be read does not count); no registered worktree is that checkout, and no registered worktree has a missing directory (run `git worktree repair` or `git worktree prune` first); and neither this checkout nor another registered worktree holds the local state of the run (`.awm/evidence/cycles/<id>`). On any doubt it is refused.
 
 Both work while the pinned CLI and registry pair differs. `abandon` adds `run.abandon` to the run's audit record with a digest of the reason (the text stays in the local cycle record, out of Git), deletes neither the run directory, the seal state nor any other evidence, and repeating it changes nothing. It prints `runId`, `status`, `repeated`, `recorded` (`audit`, or `local` when the audit record cannot be written) and `next`.

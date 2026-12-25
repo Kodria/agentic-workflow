@@ -3,9 +3,10 @@
 // La capacidad `quality-evidence/v1` (diseño §7). Al abrir se negocia con el registry instalado y la
 // ejecución fija la pareja: versión del CLI y commit del registry. Mientras la pareja instalada no sea
 // esa, el ciclo queda suspendido con su sello intacto; no hay camino alternativo hacia el flujo anterior.
-import { runDir, checkoutAt } from '../audit/custody';
+import fs from 'fs';
+import { runDir, checkoutAt, cyclesDir } from '../audit/custody';
 import { readOwner, type ProtocolPair } from '../audit/owner';
-import { AuditError } from '../audit/schema';
+import { AuditError, isRunId } from '../audit/schema';
 import { sanitized } from '../audit/store';
 import { boundRunsAt } from '../audit/read';
 import { headSha, repoRoot } from '../changes/git';
@@ -51,6 +52,35 @@ export function negotiatePair(cli: string = cliVersion()): ProtocolPair | null {
     return null;
 }
 
+/** Un registry configurado declara el protocolo, o no se puede saber que no lo hace. */
+function registryDeclares(): boolean {
+    const declares = (registry: RegistrySource): boolean => {
+        try { return readRegistryManifest(registry.contentRoot).protocols?.includes(SEAL_PROTOCOL) === true; } catch { return true; }
+    };
+    try { return listRegistries().some(declares); } catch { return true; }
+}
+
+/** El repositorio conserva una ejecución del protocolo que no llegó a cerrarse, o un registro que no se puede leer. */
+function keepsUnclosedRun(root: string): boolean {
+    const checkout = checkoutAt(root);
+    const cycles = cyclesDir(checkout, false);
+    if (cycles === null) return false;
+    return fs.readdirSync(cycles).filter(isRunId).some((runId) => {
+        try {
+            const owner = readOwner(runDir(checkout, runId), runId);
+            return owner !== null && owner.pair !== undefined && (owner.state !== 'closed' || owner.abandoned !== undefined);
+        } catch {
+            return true;
+        }
+    });
+}
+
+/**
+ * Si una entrega de este repositorio necesita un sello (enmienda A1, punto 2). Una ejecución iniciada
+ * conserva sus obligaciones aunque cambie o desaparezca la pareja que la negoció.
+ */
+export const protocolRequired = (root: string): boolean => registryDeclares() || keepsUnclosedRun(root);
+
 /** La pareja que fijó la ejecución; `null` si no negoció el protocolo. */
 export function pinnedPair(cwd: string, runId: string): ProtocolPair | null {
     return sanitized(() => readOwner(runDir(checkoutAt(cwd), runId), runId)?.pair ?? null);
@@ -65,7 +95,7 @@ function installedState(name: string): { commit: string | null; declares: boolea
 }
 
 /** `null` si la pareja instalada es la fijada; si no, qué difiere y cómo seguir la misma ejecución. */
-export function pairProblem(pinned: ProtocolPair, cli: string = cliVersion()): string | null {
+export function pairProblem(pinned: ProtocolPair, cli: string = cliVersion(), runId = '<id>'): string | null {
     const { name, commit } = pinned.registry;
     let found: ReturnType<typeof installedState>;
     try { found = installedState(name); } catch { found = { commit: null, declares: false }; }
@@ -75,13 +105,14 @@ export function pairProblem(pinned: ProtocolPair, cli: string = cliVersion()): s
     if (cli === pinned.cli && registry === null) return null;
     const differs = [...(cli === pinned.cli ? [] : [`installed CLI is ${cli}`]), ...(registry === null ? [] : [registry])].join('; ');
     return `the run pinned CLI ${pinned.cli} with registry ${name} at ${commit.slice(0, 12)}; ${differs}: `
-        + 'restore that pair and continue with the same run id (the cycle and its seal are kept)';
+        + 'restore that pair and continue with the same run id (the cycle and its seal are kept), '
+        + `or drop an unsealed run with \`awm cycle abandon --run ${runId} --reason <text>\``;
 }
 
 /** Por qué la ejecución no puede continuar con lo instalado; `null` si puede o si no negoció nada. */
 export function suspension(cwd: string, runId: string): string | null {
     const pinned = pinnedPair(cwd, runId);
-    return pinned === null ? null : pairProblem(pinned);
+    return pinned === null ? null : pairProblem(pinned, cliVersion(), runId);
 }
 
 /** Lo mismo para las ejecuciones abiertas que este checkout custodia. */

@@ -202,12 +202,13 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
 
     cycle
         .command('abandon')
-        .description('release the checkout of a run that was never sealed; its work still needs a sealed run')
+        .description('drop a run for good: an unsealed one from its checkout, or one whose checkout is gone; it certifies nothing')
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--reason <text>', 'why it is dropped (one line)')
-        .action((options: { run?: string; reason?: string }) => guarded('abandon', () => {
+        .option('--checkout-lost', 'administrative recovery of a run whose checkout no longer exists; the only way out for a sealed one')
+        .action((options: { run?: string; reason?: string; checkoutLost?: boolean }) => guarded('abandon', () => {
             // Sin `continuing`: una ejecución suspendida por su pareja también se puede soltar.
-            emit(abandonRun(process.cwd(), runId(options.run), required(options.reason, '--reason')));
+            emit(abandonRun(process.cwd(), runId(options.run), required(options.reason, '--reason'), { checkoutLost: options.checkoutLost === true }));
         }));
 
     cycle
