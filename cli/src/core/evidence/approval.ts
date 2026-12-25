@@ -111,9 +111,9 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
     return null;
 }
 
-/** Los slices que declara el plan sellado. Un plan sin manifiesto compacto no declara ninguno. */
+/** Los slices que declara el plan sellado, en minúsculas. Un plan sin manifiesto compacto no declara ninguno. */
 function planSlices(root: string, commit: string, plan: SealedPlan | null): Set<string> {
-    return new Set(declaredSliceIds(plan === null ? '' : contentAt(root, commit, plan.ref) ?? ''));
+    return new Set(declaredSliceIds(plan === null ? '' : contentAt(root, commit, plan.ref) ?? '').map((id) => id.toLowerCase()));
 }
 
 /**
@@ -141,7 +141,7 @@ function nativeVerdicts(root: string, runId: string, qaTracks: boolean, slices: 
     }
     const implementers = new Set(records.flatMap((record) => record.implementers));
     if (current.some((record) => record.identity === null || implementers.has(record.identity))) reasons.add('identity-not-distinct');
-    const ofBranch = current.filter((record) => record.phase === 'qa' && !slices.has(record.scope));
+    const ofBranch = current.filter((record) => record.phase === 'qa' && !slices.has(record.scope.toLowerCase()));
     const fidelity = ofBranch.filter((record) => FIDELITY.includes(record.role));
     const quality = ofBranch.filter((record) => QUALITY_TRACK.includes(record.role));
     if (!qaTracks) {

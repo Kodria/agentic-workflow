@@ -215,6 +215,10 @@ describe('the phase and scope of a QA obligation', () => {
         track('fidelity', { scope: 'S1' });
         track('quality-lens', { scope: 'S2' });
         expect(planned()).toEqual(['verdicts-missing']);
+        // A slice is the same slice however its id is typed.
+        track('fidelity', { scope: 's1' });
+        track('quality-lens', { scope: 's2' });
+        expect(planned()).toEqual(['verdicts-missing']);
         track('fidelity', { scope: 'branch' });
         track('quality-lens', { scope: 'branch' });
         expect(planned()).toBe('sealed');
