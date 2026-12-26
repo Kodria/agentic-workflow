@@ -66,17 +66,52 @@ describe('Context Kernel v1 inspection', () => {
         return index;
     }
 
-    it.each([
-        ['an anchor after other text', 'CONSTITUTION.md', '<!-- awm-context:CTX-PROCESS-001 -->', 'see <!-- awm-context:CTX-PROCESS-001 -->'],
-        ['an indented anchor', 'CONSTITUTION.md', '<!-- awm-context:CTX-PROCESS-001 -->', '  <!-- awm-context:CTX-PROCESS-001 -->'],
-        ['an inline card anchor', 'docs/awm/context/releases.md', '<!-- awm-context:CTX-RELEASE-001 -->', '## Releases <!-- awm-context:CTX-RELEASE-001 -->'],
-        ['an indented start marker', 'AGENTS.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->', '  <!-- AWM:CONTEXT-KERNEL:START v1 -->'],
-    ])('says %s has to be on its own line', (_name, file, marker, replacement) => {
-        writeValidKernel();
+    const replaceIn = (file: string, marker: string, replacement: string): void => {
         const target = path.join(root, file);
-        fs.writeFileSync(target, fs.readFileSync(target, 'utf8').replace(marker, replacement));
-        expect(inspect()(root)).toMatchObject({ state: 'invalid', detail: expect.stringMatching(/on its own line, with no indentation or other text/) });
-        expect((inspect()(root) as { detail: string }).detail).toContain(file);
+        fs.writeFileSync(target, fs.readFileSync(target, 'utf8').replace(marker, () => replacement));
+    };
+    const ANCHOR = '<!-- awm-context:CTX-PROCESS-001 -->';
+    const CARD_ANCHOR = '<!-- awm-context:CTX-RELEASE-001 -->';
+    const START = '<!-- AWM:CONTEXT-KERNEL:START v1 -->';
+    const END = '<!-- AWM:CONTEXT-KERNEL:END v1 -->';
+
+    // What origin/main accepts: a marker that appears once counts wherever it sits.
+    it.each([
+        ['an anchor after other text', 'CONSTITUTION.md', ANCHOR, `see ${ANCHOR}`],
+        ['an indented anchor', 'CONSTITUTION.md', ANCHOR, `    ${ANCHOR}`],
+        ['an inline card anchor', 'docs/awm/context/releases.md', CARD_ANCHOR, `## Releases ${CARD_ANCHOR}`],
+        ['an inline anchor beside inline code', 'docs/awm/context/releases.md', CARD_ANCHOR, `## \`npm\` releases ${CARD_ANCHOR}`],
+        ['an indented start marker', 'AGENTS.md', START, `  ${START}`],
+        ['an end marker after other text', 'CONSTITUTION.md', END, `end of the kernel ${END}`],
+        ['an indented anchor beside a fenced example of it', 'CONSTITUTION.md', ANCHOR, `  ${ANCHOR}\n\`\`\`\n${ANCHOR}\n\`\`\``],
+    ])('accepts %s', (_name, file, marker, replacement) => {
+        writeValidKernel();
+        replaceIn(file, marker, replacement);
+        expect(inspect()(root)).toEqual(expect.objectContaining({ state: 'valid' }));
+    });
+
+    it('a quotation is never the anchor: a code fence or inline code leaves it missing', () => {
+        for (const quoted of [`\`\`\`\n${ANCHOR}\n\`\`\``, `Write \`${ANCHOR}\` above the rule.`, `\`\` ${ANCHOR} \`\``]) {
+            writeValidKernel();
+            replaceIn('CONSTITUTION.md', ANCHOR, quoted);
+            expect(inspect()(root)).toMatchObject({ state: 'invalid', detail: expect.stringContaining('must appear exactly once') });
+        }
+    });
+
+    it('with two candidates and none on its own line, the refusal says which to put alone', () => {
+        writeValidKernel();
+        replaceIn('CONSTITUTION.md', ANCHOR, `see ${ANCHOR}\n  ${ANCHOR}`);
+        expect(inspect()(root)).toMatchObject({
+            state: 'invalid',
+            detail: expect.stringMatching(/^CONSTITUTION\.md: .*on its own line, with no indentation or other text$/),
+        });
+    });
+
+    it('an inline anchor keeps the protected-region rule', () => {
+        writeValidKernel();
+        replaceIn('CONSTITUTION.md', `${ANCHOR}\n`, '');
+        replaceIn('CONSTITUTION.md', END, `${END}\nsee ${ANCHOR}`);
+        expect(inspect()(root)).toMatchObject({ state: 'invalid', detail: expect.stringContaining('inside the protected region') });
     });
 
     function mutateFixture(mutation: string): void {
@@ -207,8 +242,6 @@ describe('Context Kernel v1 inspection', () => {
 
     const partial = () => expect.objectContaining({ state: 'invalid', detail: expect.stringContaining('partial index') });
     const cards = () => path.join(root, 'docs', 'awm', 'context');
-    const START = '<!-- AWM:CONTEXT-KERNEL:START v1 -->';
-    const END = '<!-- AWM:CONTEXT-KERNEL:END v1 -->';
 
     it('partial index: a symlinked card or card directory fails closed', () => {
         writeValidKernel();

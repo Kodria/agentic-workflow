@@ -29,8 +29,8 @@ function within(root: string, candidate: string): boolean {
 type Line = { text: string; offset: number };
 
 /**
- * The lines a marker can occupy: whole lines outside closed code fences, so a documented example
- * or a mention in prose is never a marker. An unclosed fence hides nothing.
+ * The lines outside closed code fences, where a marker can be: a documented example inside a fence
+ * is never one. An unclosed fence hides nothing.
  */
 function markerLines(contents: string): Line[] {
     const lines: Line[] = [];
@@ -53,9 +53,29 @@ function markerLines(contents: string): Line[] {
     return found;
 }
 
-/** A marker that shares its line, or is indented, is read as prose: say so instead of only counting. */
+/** An inline code span on one line. */
+const CODE_SPAN = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g;
+
+/**
+ * Where a marker is. With a line of its own, those lines and nothing else: a mention beside them is
+ * prose. Without one, every occurrence outside inline code, so an indented or inline marker counts.
+ */
+function markerOffsets(lines: Line[], marker: string): number[] {
+    const own = lines.filter((line) => line.text === marker);
+    if (own.length > 0) return own.map((line) => line.offset);
+    return lines.flatMap(({ text, offset }) => {
+        if (!text.includes(marker)) return [];
+        const unquoted = text.replace(CODE_SPAN, (span) => ' '.repeat(span.length));
+        const found: number[] = [];
+        for (let at = unquoted.indexOf(marker); at !== -1; at = unquoted.indexOf(marker, at + marker.length)) found.push(offset + at);
+        return found;
+    });
+}
+
+/** Nothing tells which mention is the marker: say how to single it out instead of only counting. */
 function ownLineHint(lines: Line[], ...markers: string[]): string {
-    const misplaced = markers.filter((marker) => lines.some((line) => line.text !== marker && line.text.includes(marker))
+    const misplaced = markers.filter((marker) => markerOffsets(lines, marker).length !== 1
+        && lines.some((line) => line.text !== marker && line.text.includes(marker))
         && !lines.some((line) => line.text === marker));
     return misplaced.length === 0 ? '' : `; put ${misplaced.join(' and ')} on its own line, with no indentation or other text`;
 }
@@ -146,11 +166,11 @@ function parseIndex(contents: string): { index?: ContextIndexV1; detail?: string
 }
 
 function markerBounds(lines: Line[]): { start: number; end: number } | null {
-    const starts = lines.filter((line) => line.text === START_MARKER);
-    const ends = lines.filter((line) => line.text === END_MARKER);
+    const starts = markerOffsets(lines, START_MARKER);
+    const ends = markerOffsets(lines, END_MARKER);
     if (starts.length !== 1 || ends.length !== 1) return null;
-    const start = starts[0].offset + START_MARKER.length;
-    const end = ends[0].offset;
+    const start = starts[0] + START_MARKER.length;
+    const end = ends[0];
     return start < end ? { start, end } : null;
 }
 
@@ -299,9 +319,9 @@ export function inspectContextKernel(cwd: string): ContextKernelInspection {
             lines = markerLines(read.contents);
         }
         const marker = `<!-- ${entry.anchor} -->`;
-        const anchored = lines.filter((line) => line.text === marker);
+        const anchored = markerOffsets(lines, marker);
         if (anchored.length !== 1) return invalid(`${entry.path}: anchor ${entry.anchor} must appear exactly once${ownLineHint(lines, marker)}`);
-        const anchor = anchored[0].offset;
+        const anchor = anchored[0];
         const bounds = files.has(entry.path) ? markerBounds(lines) : null;
         if (entry.tier === 'kernel') {
             if (!files.has(entry.path)) return invalid(`${entry.path}: kernel entry must point to a kernel file`);

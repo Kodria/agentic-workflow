@@ -124,8 +124,9 @@ This applies when you upgrade from a CLI without `awm cycle`.
   cycle, any change outside `docs/changes/` after the verified commit makes a
   Change Record stale: run `awm sensors run`, then `awm change new <slug>
   --refresh`.
-- **Context Kernel markers and anchors are stricter.** Each one must be on its
-  own line, or the context is reported invalid.
+- **A Context Kernel marker quoted in code no longer counts.** One whose only
+  mention is inside a code fence or inline code is reported missing. Indented and
+  inline markers count as before.
 - **A run that is never sealed cannot be abandoned yet.** No command does it.
 
 ## Synchronize project extensions

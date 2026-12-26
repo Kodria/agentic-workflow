@@ -622,8 +622,12 @@ reports the project-owned Context Kernel state:
 | Absent | advisory / `ready` | legacy full context |
 | Partial or invalid | failure / `degraded` | repair before unattended handoff |
 
-A marker or rule anchor counts only as a whole line outside code fences, with
-no indentation or other text. One that shares its line is reported as invalid.
+A kernel marker or rule anchor on a line of its own is the marker, and any other
+mention of it is prose. Without such a line, one that is indented or shares its
+line counts too, as long as there is exactly one. A mention inside a code fence
+or inline code never counts. To be found by the partial-index check (an anchor
+the index does not list, or markers in a root file outside `kernelFiles`), a
+marker has to be on its own line.
 
 `awm update` and `awm preflight` never rewrite project-owned `AGENTS.md`,
 `CONSTITUTION.md`, `CLAUDE.md`, `.awm/context/index.json`, or context cards.
