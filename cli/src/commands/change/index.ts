@@ -8,7 +8,7 @@ import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
-import { recordRefusal, recordStandings, type DeliveryRange, type RecordStanding } from '../../core/evidence/delivery';
+import { recordRefusal, recordStandings, type DeliveryRange, type Standings } from '../../core/evidence/delivery';
 import { detailsFor } from '../../core/evidence/reasons';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
 import { protocolRequired, unreadableRegistry } from '../../core/evidence/protocol';
@@ -99,19 +99,31 @@ function utcDate(deps: ChangeDeps): string | null {
 
 const UNDER_ITS_OWN_NAME = 'record this change under its own name with `awm change new <slug>`';
 
-/** El remedio de un registro entregado que la rama lleva distinto: volver a la versión de la base. */
-const restoreDelivered = (tip: string | null, paths: string): string =>
-    `restore the delivered version with \`git checkout ${esc(tip ?? '<base>')} -- ${paths}\` and commit it`;
+/**
+ * Qué se dice de un registro entregado que la rama no lleva igual. El que la rama tuvo vuelve a la versión de la
+ * base; el propio que solo comparte nombre se renombra, porque traer el de la base lo pisaría.
+ */
+function deliveredChanged(held: boolean, tip: string | null, paths: readonly string[]): { message: string; remedy: string } {
+    const named = paths.map(esc).join(', ');
+    return held
+        ? { message: `${named} is on the delivery base and this branch does not keep it as delivered`,
+            remedy: `restore the delivered version with \`git checkout ${esc(tip ?? '<base>')} -- ${named}\` and commit it` }
+        : { message: `${named} only shares its name with a record the delivery base delivered`,
+            remedy: `keep both: rename yours with \`git mv ${esc(paths[0])} ${RECORD_DIR}/<date>-<new-slug>.md\`, set its \`id\` to that name and `
+                + 'commit it; checking the version of the base out over it would lose yours' };
+}
 
 /** Antes de escribir `file`: lo que la entrega rechazaría después se rechaza ahora, sin tocar el disco. */
 function refusedRecord(root: string, runId: string, file: string, range: DeliveryRange): CommandResult | null {
     const refusal = recordRefusal(root, runId, file, range);
     if (refusal === null) return null;
     const paths = refusal.paths.map(esc).join(', ');
+    if (refusal.reason === 'delivered-record-changed') {
+        const changed = deliveredChanged(refusal.held === true, range.tip, refusal.paths);
+        return failWithStep('cycle-not-deliverable', `${changed.message} (delivered-record-changed)`, changed.remedy);
+    }
     const [message, remedy] = refusal.reason === 'technical-change'
         ? [`${paths} is already in the delivery base: writing it would be a change after the seal (technical-change)`, UNDER_ITS_OWN_NAME]
-        : refusal.reason === 'delivered-record-changed'
-            ? [`${paths} is on the delivery base with other content (delivered-record-changed)`, restoreDelivered(range.tip, paths)]
         : refusal.reason === 'second-change-record'
             ? [`the branch already carries ${paths}: writing ${esc(file)} would leave two Change Records (second-change-record)`,
                 `keep a single Change Record: update ${paths} with \`awm change new <slug> --refresh\`, `
@@ -163,8 +175,12 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const admits = (file: string): CommandResult | null => {
         if (cycle !== null) return refusedRecord(root, cycle.runId, file, delivery);
         // Sin ciclo rigen las reglas históricas, pero la historia de la base de entrega tampoco se reescribe.
-        return recordStandings(root, null, delivery)(file) === 'own' ? null
-            : fail('record-delivered', `${esc(file)} is already in the delivery base`, UNDER_ITS_OWN_NAME);
+        const standingOf = recordStandings(root, null, delivery);
+        const standing = standingOf(file);
+        if (standing === 'own') return null;
+        if (standing !== 'divergent') return fail('record-delivered', `${esc(file)} is already in the delivery base`, UNDER_ITS_OWN_NAME);
+        const changed = deliveredChanged(standingOf.held(file), delivery.tip, [file]);
+        return fail('delivered-record-changed', changed.message, changed.remedy);
     };
     if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices, admits });
 
@@ -299,7 +315,7 @@ interface ValidateRun {
     /** The local cycle state that applies to this branch; null when there is none (then the historic rules apply). */
     closure: Closure | null;
     /** Which delivery each record belongs to, and the base ref that says so. */
-    standingOf: (rel: string) => RecordStanding;
+    standingOf: Standings;
     tip: string | null;
 }
 
@@ -405,7 +421,7 @@ function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): 
     }
     if (!isRegularFileInside(run.root, rel)) return single('record-missing', `${esc(rel)} is not a regular file in the working tree`);
     if (run.standingOf(rel) === 'divergent') {
-        return finish(rel, [{ code: 'delivered-record-changed', message: `${esc(rel)} is on the delivery base with other content`, remedy: restoreDelivered(run.tip, esc(rel)) }]);
+        return finish(rel, [{ code: 'delivered-record-changed', ...deliveredChanged(run.standingOf.held(rel), run.tip, [rel]) }]);
     }
     const read = readRecord(path.join(dir.dir, name), name);
     if (!read.ok) return single(read.tooLarge === true ? 'record-too-large' : read.code, read.message);
@@ -472,17 +488,25 @@ function branchVerdict(run: ValidateRun): { state: RunState; records: RecordRepo
     const added = addedFilesUnder(run.root, run.mergeBaseSha, run.head, RECORD_DIR);
     if (added === null) return null;
     // A record the delivery base took since (squash, cherry-pick), identical here, is not one this branch adds.
-    const names = added.filter((rel) => isRecordPath(rel) && run.standingOf(rel) !== 'delivered');
-    if (names.length === 0) {
+    const removed = run.standingOf.removed();
+    const recordsAdded = added.filter((rel) => isRecordPath(rel) && !removed.includes(rel));
+    const names = recordsAdded.filter((rel) => run.standingOf(rel) !== 'delivered');
+    // Quitar lo entregado no aparece entre lo añadido: se juzga aparte, y ninguna exención lo cubre.
+    const gone = removed.map((rel) => finish(rel, [{
+        code: 'delivered-record-changed',
+        ...deliveredChanged(true, run.tip, [rel]), message: `${esc(rel)} is on the delivery base and this branch removed it`,
+    }]));
+    if (names.length === 0 && gone.length === 0) {
         if (exempted(run)) return { state: 'exempt', records: [] };
         // What holds the cycle is not a forgotten record: an undeliverable or limited one has none to add.
         const { closure } = run;
         if (closure !== null && !closure.ok) return verdict([finish(RECORD_DIR, [{ code: closure.code, message: closure.message, remedy: closure.remedy }])]);
         const unreadable = unreadableRegistry();
-        const message = 'this branch adds no Change Record and Change-Record: none does not exempt it (under the protocol, every non-merge commit has to carry it)';
+        const delivered = recordsAdded.map((rel) => `; ${esc(rel)} is already delivered on the delivery base`).slice(0, 1).join('');
+        const message = `this branch adds no Change Record and Change-Record: none does not exempt it (under the protocol, every non-merge commit has to carry it)${delivered}`;
         return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: unreadable === null ? message : `${message}; ${unreadable}` }])]);
     }
-    const records = names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true));
+    const records = [...gone, ...names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true))];
     if (names.length > MAX_RECORDS) records.push(finish(RECORD_DIR, [{ code: 'too-many-records', message: `${names.length} records were added; only the first ${MAX_RECORDS} were validated` }]));
     return verdict(records);
 }

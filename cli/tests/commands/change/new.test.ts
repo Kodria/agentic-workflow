@@ -4,7 +4,7 @@ import path from 'path';
 import { Command } from 'commander';
 import childProcess from 'child_process';
 import { cloneRepo, importCommits, makeRepo, nonRepoDir, posixOnly, type TestRepo } from '../../core/changes/helpers';
-import { registerChangeCommand, runChangeNew, type NewOpts } from '../../../src/commands/change';
+import { registerChangeCommand, runChangeNew, runChangeValidate, type NewOpts } from '../../../src/commands/change';
 import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import * as ledgerStore from '../../../src/core/ledger/store';
 import { buildReceipt, writeReceipt, type SensorReceipt } from '../../../src/core/changes/receipt';
@@ -838,6 +838,76 @@ describe('awm change new: base and derivation diagnostics (R3.1, R3.2, R3.5)', (
     });
     test('a non-string cwd fails without throwing', () => {
         expectFailure(runChangeNew(undefined as never, 'ok', {}, { now }), 'invalid-input');
+    });
+});
+
+describe('a Change Record the delivery base delivered', () => {
+    freshRepo();
+    const own = 'docs/changes/2026-10-17-change-record.md';
+    const read = (rel = own): string => fs.readFileSync(path.join(repo.root, rel), 'utf8');
+    const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
+    const validate = (): CommandResult => runChangeValidate(repo.root, undefined, {});
+    /** The record of the branch, filled and committed. */
+    const recorded = (): void => {
+        created();
+        fs.writeFileSync(path.join(repo.root, own), read().split(PENDING_MARKER).join('written'));
+        commit('docs(changes): record');
+    };
+    const squash = (): void => { repo.git('branch', '-f', 'main', repo.git('commit-tree', 'HEAD^{tree}', '-p', 'main', '-m', 'feat: squashed')); };
+    /** A commit of the base alone, with these files. */
+    const onBase = (files: Record<string, string>): void => {
+        repo.git('checkout', '-q', 'main');
+        repo.commit(files, 'docs: on the base');
+        repo.git('checkout', '-q', 'feat/x');
+    };
+    const restore = `git checkout refs/heads/main -- ${own}`;
+
+    test('cannot be removed by the branch that had it, and names why it is not the record of new work', () => {
+        recorded();
+        squash();
+        for (const remove of [() => fs.rmSync(path.join(repo.root, own)), () => commit('docs: drop the record')]) {
+            remove();
+            const checked = validate();
+            expect(checked).toMatchObject({ code: 2 });
+            expect(checked.stdout).toContain('delivered-record-changed');
+            expect(checked.stdout).toContain('removed');
+            expect(checked.stdout).toContain(restore);
+        }
+        repo.git('checkout', '-q', 'main', '--', own);
+        commit('docs: restore the record');
+        expect(validate().stdout).toContain(`record-missing: ${'this branch adds no Change Record'}`);
+        expect(validate().stdout).toContain(`${own} is already delivered on the delivery base`);
+    });
+    test('that only shares its name with the branch\'s own is kept by renaming the own one, and one never held is no removal', () => {
+        recorded();
+        onBase({ [own]: read().split('written').join('another branch'), 'docs/changes/2026-10-01-elsewhere.md': 'delivered by others' });
+        receiptForHead();
+        for (const refused of [validate(), run('change-record', { refresh: true })]) {
+            expect(refused).toMatchObject({ code: 2 });
+            const said = refused.stdout + refused.stderr;
+            expect(said).toContain('delivered-record-changed');
+            expect(said).toContain(`git mv ${own} docs/changes/`);
+            expect(said).not.toContain('git checkout');
+            expect(said).not.toContain('elsewhere');
+        }
+        // The way out it names keeps both.
+        const renamed = 'docs/changes/2026-10-17-mine.md';
+        repo.git('mv', own, renamed);
+        fs.writeFileSync(path.join(repo.root, renamed), read(renamed).replace('2026-10-17-change-record', '2026-10-17-mine'));
+        commit('docs: rename the record');
+        const checked = validate();
+        expect(checked).toMatchObject({ code: 0 });
+        expect(checked.stdout).toContain(renamed);
+        expect(checked.stdout).not.toContain('elsewhere');
+    });
+    test('edited on the base after its delivery is still restored, not renamed', () => {
+        recorded();
+        squash();
+        onBase({ [own]: read().split('written').join('corrected on the base') });
+        const checked = validate();
+        expect(checked).toMatchObject({ code: 2 });
+        expect(checked.stdout).toContain(restore);
+        expect(checked.stdout).not.toContain('git mv');
     });
 });
 

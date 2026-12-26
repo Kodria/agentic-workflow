@@ -1474,9 +1474,10 @@ Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and
 | In neither | the branch's own | It is the one this branch writes, refreshes and validates. |
 | In the merge base | history the branch started from | It is never rewritten by `change new` or `apply`. |
 | Only in the base tip (a squash or a cherry-pick delivered it), and the branch holds that same content | delivered | It is not written, not counted, and `validate` does not list it among the records the branch adds. |
-| Only in the base tip, and `HEAD` or the file holds other content | history the branch changed | `change new` and `validate` refuse it (`delivered-record-changed`); `git checkout <base> -- <path>` and a commit restore it. |
+| Only in the base tip, and the branch changed or removed a version of it that the base also had | history the branch changed | `change new` and `validate` refuse it (`delivered-record-changed`); `git checkout <base> -- <path>` and a commit restore it. |
+| Only in the base tip, and the branch holds a record of that name that the base never had | the branch's own, sharing a name with a delivered one | Also `delivered-record-changed`, with another way out: `git mv` yours to another name, set its `id` to that name and commit it. Checking the base's version out over it would lose yours. |
 
-A base tip that already contains `HEAD` (the trunk) has no history of its own to compare. A base that has not been fetched says nothing about what it delivered.
+A record of the base tip that this branch never had is not missing from it. A base tip that already contains `HEAD` (the trunk) has no history of its own to compare. A base that has not been fetched says nothing about what it delivered.
 
 On a branch with a [quality cycle](#quality-cycle-awm-cycle) the receipt is the one of the **sealed** commit, which is what `verification` records; the fields are derived on HEAD, after the run record is committed, and nothing is run again. When the run record was missing, empty or unavailable, `risks` carries one notice naming it.
 
@@ -1594,7 +1595,7 @@ What is checked, in this order (the checks that read record fields run only once
 |---|---|
 | `record-missing` | No record added and no exemption; or the named file is not a regular file in the working tree. When the branch adds none and an applicable quality cycle refuses it, that refusal is reported instead. |
 | `record-uncommitted` | Without `[path]`: the record has uncommitted changes, so the verdict would not describe the committed file. |
-| `delivered-record-changed` | The delivery base delivered this record since the branch left it, and the branch holds it with other content ([which delivery](#which-delivery-a-record-belongs-to)). |
+| `delivered-record-changed` | The delivery base delivered a record at this path since the branch left it, and the branch changed it, removed it or holds its own under that name ([which delivery](#which-delivery-a-record-belongs-to)). No exemption covers it. |
 | `name-invalid`, `frontmatter-missing`, `yaml-invalid`, `yaml-alias`, `unknown-field`, `field-invalid`, `body-section-missing`, `record-too-large`, `input-invalid` | The record does not follow the format `awm.change-record/v1` (allowed keys, field rules, the four body sections in order, at most 64 KiB, YAML without anchors or aliases). |
 | `pending-content` | A `<!-- awm:pending -->` marker is left. |
 | `derived-mismatch` | `type`, `scope`, `semver`, `breaking` or `modules` differ from what git derives now; one diagnostic per field, showing both values. |

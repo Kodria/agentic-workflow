@@ -160,38 +160,85 @@ function recordsAt(root: string, revision: string): Map<string, string> {
     }));
 }
 
+/** Las versiones que los commits de `range` dieron a cada registro. */
+function recordsWritten(root: string, range: string): Map<string, Set<string>> {
+    const out = runGit(root, plainGit(['log', '--full-history', '--format=', ...RAW, range, '--', `${RECORD_DIR}/`]));
+    if (out === null) throw new AuditError('io', 'git could not list the Change Records');
+    const written = new Map<string, Set<string>>();
+    const fields = out.split('\0');
+    // `:modoViejo modoNuevo objetoViejo objetoNuevo estado` y la ruta; entre commits puede quedar un salto de línea.
+    for (let i = 0; i + 1 < fields.length; i += 1) {
+        const change = /^\n*:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]$/.exec(fields[i]);
+        if (change === null || change[1] === '000000') continue;
+        written.set(fields[i + 1], (written.get(fields[i + 1]) ?? new Set()).add(change[2]));
+    }
+    return written;
+}
+
+/** Si hay algo en el disco con ese nombre, sea lo que sea. */
+function onDisk(root: string, file: string): boolean {
+    try { fs.lstatSync(path.join(root, ...file.split('/'))); return true; } catch { return false; }
+}
+
 /** El objeto que Git haría de `file` tal como está en el disco; `null` si no está. */
 function diskObject(root: string, file: string): string | null {
-    try { fs.lstatSync(path.join(root, ...file.split('/'))); } catch { return null; }
+    if (!onDisk(root, file)) return null;
     // Un enlace o lo que no sea un archivo no es el registro entregado.
     return (isRegularFileInside(root, file) ? runGit(root, ['hash-object', '--', file])?.trim() : undefined) ?? 'not-a-file';
+}
+
+/** El criterio de pertenencia, con lo que hace falta para explicarlo. */
+export interface Standings {
+    (file: string): RecordStanding;
+    /**
+     * Si la rama tuvo en esa ruta una versión que la base también tuvo: es el mismo registro. Si no, a lo sumo
+     * comparten el nombre.
+     */
+    held(file: string): boolean;
+    /** Los registros entregados que la rama tuvo y ya no están. */
+    removed(): string[];
 }
 
 /**
  * El único criterio de pertenencia de un registro a la entrega (diseño §6.3): con él se crea, se refresca, se escribe
  * la narrativa y se valida. Se juzga por ruta y contenido, contra el merge-base y la punta de la base de entrega.
  */
-export function recordStandings(root: string, sealed: string | null, range: DeliveryRange): (file: string) => RecordStanding {
-    const listings = new Map<string, Map<string, string>>();
-    const at = (revision: string): Map<string, string> => {
-        let found = listings.get(revision);
-        if (found === undefined) listings.set(revision, found = recordsAt(root, revision));
-        return found;
+export function recordStandings(root: string, sealed: string | null, range: DeliveryRange): Standings {
+    const cached = <T>(read: (revision: string) => T): ((revision: string) => T) => {
+        const found = new Map<string, T>();
+        return (revision) => {
+            if (!found.has(revision)) found.set(revision, read(revision));
+            return found.get(revision)!;
+        };
     };
+    const at = cached((revision) => recordsAt(root, revision));
+    const written = cached((revisions) => recordsWritten(root, revisions));
+    const since = (revision: string): string => (range.mergeBase === null ? revision : `${range.mergeBase}..${revision}`);
     // Una punta que ya contiene HEAD (el tronco) no tiene historia aparte con la que comparar. Se pregunta si decide algo.
     let separate: boolean | undefined;
     const ahead = (): boolean => (separate ??= range.tip !== null && !isAncestor(root, 'HEAD', range.tip));
     const atSeal = (file: string): boolean => sealed !== null && at(sealed).has(file);
-    return (file) => {
+    const held = (file: string): boolean => {
+        const mine = range.tip === null ? undefined : written(since('HEAD')).get(file);
+        return mine !== undefined && [...written(since(range.tip!)).get(file) ?? []].some((object) => mine.has(object));
+    };
+    const standing = (file: string): RecordStanding => {
         // En el tronco el merge-base es HEAD: ahí es historia solo lo que además ya estaba al sellar.
         if (range.mergeBase !== null && at(range.mergeBase).has(file)) return sealed === null || atSeal(file) || ahead() ? 'inherited' : 'own';
         const delivered = range.tip === null ? undefined : at(range.tip).get(file);
         if (delivered !== undefined && ahead()) {
-            return [at('HEAD').get(file) ?? null, diskObject(root, file)].every((held) => held === null || held === delivered)
-                ? 'delivered' : 'divergent';
+            const disk = diskObject(root, file);
+            // Quitarlo tampoco es llevarlo igual; uno que la rama nunca tuvo no está quitado.
+            if (disk === null) return held(file) ? 'divergent' : 'delivered';
+            const head = at('HEAD').get(file);
+            return disk === delivered && (head === undefined || head === delivered) ? 'delivered' : 'divergent';
         }
         return range.mergeBase === null && atSeal(file) ? 'inherited' : 'own';
     };
+    // Solo los que faltan en el disco se juzgan: los demás ya los ve quien mira lo que hay.
+    const removed = (): string[] => (range.tip === null ? [] : [...at(range.tip).keys()]
+        .filter((file) => isRecordPath(file) && !onDisk(root, file) && standing(file) === 'divergent').sort());
+    return Object.assign(standing, { held, removed });
 }
 
 function authorized(
@@ -290,6 +337,8 @@ export function keepsCandidate(root: string, approval: Approval, base: string | 
 export interface RecordRefusal {
     reason: 'seal-lost' | 'git-unavailable' | 'technical-change' | 'second-change-record' | 'delivered-record-changed';
     paths: string[];
+    /** Con `delivered-record-changed`: si son registros que la rama tuvo, y no propios que solo comparten nombre. */
+    held?: boolean;
 }
 
 /** Los registros que hay en el disco, vengan del sello que vengan. */
@@ -312,12 +361,17 @@ export function recordRefusal(cwd: string, runId: string, file: string, range: D
     if (approval === null || manifest === null) return { reason: 'seal-lost', paths: [] };
     const standingOf = recordStandings(root, approval.commit, range);
     const own = (other: string): boolean => RECORD.test(other) && standingOf(other) === 'own';
+    const changedRecords = (files: readonly string[]): RecordRefusal => {
+        const unheld = files.filter((other) => !standingOf.held(other));
+        return { reason: 'delivered-record-changed', paths: (unheld.length > 0 ? unheld : [...files]).sort(), held: unheld.length === 0 };
+    };
+    if (standingOf(file) === 'divergent') return changedRecords([file]);
     if (!own(file)) return { reason: 'technical-change', paths: [file] };
     const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${runId}.jsonl`);
     if (since === null) return { reason: 'git-unavailable', paths: [] };
     const present = recordsOnDisk(root);
-    const divergent = present.filter((other) => standingOf(other) === 'divergent');
-    if (divergent.length > 0) return { reason: 'delivered-record-changed', paths: divergent.sort() };
+    const divergent = [...new Set([...present.filter((other) => standingOf(other) === 'divergent'), ...standingOf.removed()])];
+    if (divergent.length > 0) return changedRecords(divergent);
     const carried = fs.existsSync(path.join(root, ...file.split('/'))) ? [] : present.filter(own);
     const changed = since.changes.map((change) => change.file).filter(own);
     const others = [...new Set([...changed, ...carried])].filter((other) => other !== file);

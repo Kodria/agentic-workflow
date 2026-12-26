@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import { applyRecord } from '../../../src/core/evidence/finish';
+import { recordRefusal } from '../../../src/core/evidence/delivery';
 import { bytesDigest } from '../../../src/core/evidence/write-policy';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
@@ -111,9 +112,33 @@ it('keeps the history the base took by squash before the rework, on every path t
     expect(read()).toBe(delivered);
     // Nothing of its own yet: the delivered record is not the record of this branch.
     expect(validate().stdout).toContain('record-missing');
+    expect(validate().stdout).toContain('is already delivered on the delivery base');
     expect(create('other')).toMatchObject({ code: 0, stderr: '' });
     narrate(other);
     expect(validate()).toMatchObject({ code: 0 });
+
+    // Changed on the base after its delivery, while the seal of the branch still holds: the history itself refuses.
+    repo.git('checkout', '-q', 'main');
+    repo.put(record, delivered.replace('filled', 'corrected'));
+    repo.git('commit', '-q', '-m', 'docs: correct history', '--', record);
+    repo.git('checkout', '-q', 'feat/a');
+    // A derived field out of date, so that the refresh of the branch's own record has something to write.
+    const narrated = read(other);
+    repo.put(other, narrated.replace(/^type: .*$/m, 'type: chore'));
+    const before = records();
+    for (const refused of [create('third'), create('other', { refresh: true })]) {
+        expect(refused).toMatchObject({ code: 2, stdout: '' });
+        expect(refused.stderr).toContain('delivered-record-changed');
+    }
+    expect(records()).toEqual(before);
+    // The way out the refusal names, and then the record of the branch is refreshed as usual.
+    const restore = (): void => {
+        repo.git('checkout', '-q', 'main', '--', record);
+        repo.git('commit', '-q', '-m', 'docs: take the history of the base', '--', record);
+    };
+    restore();
+    expect(create('other', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
+    expect(read(other)).toBe(narrated);
 
     // A history the branch holds with other content is not hidden by its name.
     repo.put(record, rewritten);
@@ -122,21 +147,12 @@ it('keeps the history the base took by squash before the rework, on every path t
         expect(checked).toMatchObject({ code: 2 });
         expect(checked.stdout).toContain('delivered-record-changed');
     }
-    // Once a new run has sealed it, the seal has nothing to say: the history itself refuses the next write.
-    repo = sealRework(repo, () => { repo.put('src/app.ts', 'export const app = 3;\n'); });
-    closeCycle(repo);
-    const before = records();
-    for (const refused of [create('third'), create('other', { refresh: true })]) {
-        expect(refused).toMatchObject({ code: 2, stdout: '' });
-        expect(refused.stderr).toContain('delivered-record-changed');
-    }
-    expect(records()).toEqual(before);
-    // The way out the refusal names, and then the record of the branch is refreshed as usual.
-    repo.git('checkout', '-q', 'main', '--', record);
-    repo.git('commit', '-q', '-m', 'docs: restore history', '--', record);
-    expect(create('other', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
-    narrate(other);
+    restore();
     expect(validate()).toMatchObject({ code: 0 });
+    // Removing it is refused before the next write too.
+    const range = { mergeBase: repo.git('merge-base', 'main', 'HEAD'), tip: repo.git('rev-parse', 'main') };
+    fs.rmSync(path.join(repo.root, record));
+    expect(recordRefusal(repo.root, repo.runId, other, range)).toEqual({ reason: 'delivered-record-changed', paths: [record], held: true });
 });
 
 it('refuses to refresh a record the delivery base already carries, leaving its bytes, and takes a new one', () => {
