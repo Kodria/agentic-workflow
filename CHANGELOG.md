@@ -1,3 +1,8 @@
+## v9.25.0 - 2026-12-26
+
+### Features
+- **cli:** quality evidence protocol (S1–S11) (#258)
+
 ## v9.24.3 - 2026-11-27
 
 ### Fixes
