@@ -6,7 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
-import { readOwner, samePlace, type Checkout } from '../audit/owner';
+import { neverBound, readOwner, samePlace, type Checkout } from '../audit/owner';
 import { readRun } from '../audit/read';
 import { AuditError, isRunId } from '../audit/schema';
 import { safeDirectory } from '../audit/store';
@@ -216,7 +216,8 @@ function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned:
     const others = new Set<string>();
     const abandoned = new Set<string>();
     const elsewhere: Elsewhere[] = [];
-    // Una ejecución abierta en esta rama es trabajo nuevo: gobierna ella y ningún sello de otra continúa.
+    // Una ejecución vinculada en esta rama es trabajo nuevo: gobierna ella y ningún sello de otra continúa. La que
+    // solo se abrió (`pending`) no tiene aún checkout en el que trabajar y no releva a nadie.
     let started = false;
     try {
         const branch = currentBranch(root);
@@ -229,7 +230,7 @@ function inactiveRuns(root: string, git: Git): { others: Set<string>; abandoned:
                 if (owner === null) continue;
                 if (owner.abandoned !== undefined) { abandoned.add(runId); continue; }
                 if (branch === null || owner.branch === null || !samePlace(owner.root, checkout.root)) continue;
-                if (owner.branch === branch) started ||= owner.state !== 'closed';
+                if (owner.branch === branch) started ||= owner.state !== 'closed' && !neverBound(owner);
                 else if (!renamedSeal(root, runId, owner.branch, git)) elsewhere.push({ runId, branch: owner.branch });
             } catch { /* una reserva ilegible no descarta nada */ }
         }

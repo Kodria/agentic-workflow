@@ -3,6 +3,7 @@
 import fs from 'fs';
 import path from 'path';
 import { launchBlock, readPhaseState } from '../../../src/core/evidence/phase-state';
+import { bindRun } from '../../../src/core/audit/binding';
 import { sealCycle } from '../../../src/core/evidence/approval';
 import {
     accreditReviews, cycleCli, makeNativeRepo, makeSealedRepo, openCycle, runCli, SEALED_PLAN, type SealedRepo,
@@ -51,7 +52,10 @@ it('launches nothing on a branch cut from a seal without a plan, through docs, r
 
     expect(cycleCli(repo, 'finish', '--phase', 'docs').status).toBe(0);
     branch('feat/between');
+    // A run only opened here has no checkout to work in yet: it does not relieve the seal.
+    const next = openCycle(repo.root).runId;
     expect(launch({ AWM_RUN_ID: repo.runId })).toBe(once);
+    expect(frozen()).toEqual({ frozen: true, state: 'sealed' });
     expect(cycleCli(repo, 'finish', '--phase', 'retro').status).toBe(0);
     expect(launch({ AWM_RUN_ID: repo.runId })).toBe(once);
     expect(cycleCli(repo, 'finish', '--phase', 'close').body).toMatchObject({ status: 'applied', level: 'certified' });
@@ -60,6 +64,10 @@ it('launches nothing on a branch cut from a seal without a plan, through docs, r
     expect(frozen()).toEqual({ frozen: true, state: 'closed' });
     runCli(['sensors', 'hook-fast'], repo.root);
     expect(repo.spawned()).toBe(once);
+    // Bound, it is new work: its first sensors run before anything changes.
+    bindRun(repo.root, next, repo.root);
+    expect(frozen()).toEqual({ frozen: false });
+    expect(launch({ AWM_RUN_ID: next })).toBeGreaterThan(once);
 });
 
 it('launches nothing on a branch cut from a seal with a plan, and launches again for new work there', () => {
@@ -78,12 +86,13 @@ it('launches nothing on a branch cut from a seal with a plan, and launches again
     expect(launch()).toBe(once + 1);
     repo.put('src/app.ts', 'export const app = 1;\n');
     expect(frozen()).toEqual({ frozen: true, state: 'sealed' });
-    // So is a run opened here, even before it changes anything.
+    // A run opened here and not bound is not, and a sealed run keeps the checkout from binding it.
     repo.git('add', '-A');
     repo.git('commit', '-q', '-m', 'chore: evidence');
     expect(launchBlock(repo.root)).toBe('sealed');
-    openCycle(repo.root);
-    expect(launchBlock(repo.root)).toBeNull();
+    const pending = openCycle(repo.root).runId;
+    expect(launchBlock(repo.root)).toBe('sealed');
+    expect(() => bindRun(repo.root, pending, repo.root)).toThrow('destination is owned by another run');
 });
 
 it('keeps the seal of a trunk on a branch cut from it, and drops it once the delivery base took the sealed branch', () => {
