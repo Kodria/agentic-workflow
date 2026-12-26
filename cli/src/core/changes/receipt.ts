@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { writeFileAtomic } from '../atomic-file';
 import { ownAuditDelta } from '../audit/read';
 import { cliVersion } from '../cli-version';
+import { protocolRequired } from '../evidence/protocol';
 import { sameExistingPath } from '../paths';
 import type { RunOutput } from '../../commands/sensors/types';
 import { MAX_SENSOR_NAME, isCommitId, isOverall, isSensorName, isSensorStatus, type Overall, type SensorStatus } from './types';
@@ -316,7 +317,8 @@ export function readReceipt(root: string, commit: string): ReadReceipt {
     return { ok: true, receipt };
 }
 
-export type Precondition = { eligible: true; root: string; commit: string } | { eligible: false; reason: string };
+/** `printable`: the reason is already escaped, path by path, so it is shown whole instead of being clipped. */
+export type Precondition = { eligible: true; root: string; commit: string } | { eligible: false; reason: string; printable?: true };
 
 /** The tree measure of a receipt: the record the current run appends to is not a change of the candidate. */
 function treeState(cwd: string, untracked: boolean): GitState {
@@ -325,13 +327,33 @@ function treeState(cwd: string, untracked: boolean): GitState {
     return gitState(cwd, untracked, own === null ? [] : [own]);
 }
 
-const HIDDEN_REASON = 'files Git was told not to check differ from HEAD or are missing (assume-unchanged, skip-worktree or a sparse checkout)';
+const MAX_NAMED = 5;
 
-/** Why the disk cannot be taken for the commit, or `null`. A clean tree says nothing about the files its index flags hide. */
+function named(files: readonly string[]): string {
+    const rest = files.length - MAX_NAMED;
+    return `${files.slice(0, MAX_NAMED).map(esc).join(', ')}${rest > 0 ? ` and ${rest} more` : ''}`;
+}
+
+/** Whether a receipt has to prove the whole disk. Not being able to tell counts as yes. */
+function certifiesTheDisk(root: string): boolean {
+    try { return protocolRequired(root); } catch { return true; }
+}
+
+/**
+ * Why the disk cannot be taken for the commit, or `null`. A clean tree says nothing about the files its
+ * index flags hide. Only the quality protocol asks: without it a receipt follows what Git reports as clean.
+ */
 function hiddenChanges(root: string, commit: string): string | null {
+    if (!certifiesTheDisk(root)) return null;
     try {
-        const found = diskDivergence(root, commit, { flaggedOnly: true });
-        return found.changed.length > 0 || found.absent.length > 0 ? HIDDEN_REASON : null;
+        const { changed, absent } = diskDivergence(root, commit, { flaggedOnly: true });
+        if (changed.length === 0 && absent.length === 0) return null;
+        const differ = changed.length === 0 ? '' : ` They differ from HEAD: ${named(changed)} (clear the flag with `
+            + '`git update-index --no-skip-worktree <file>` or `--no-assume-unchanged <file>`, then restore or commit it).';
+        const missing = absent.length === 0 ? '' : ` They are not on disk: ${named(absent)} (\`git sparse-checkout disable\` if a `
+            + 'sparse checkout left them out; otherwise clear the flag and `git checkout -- <file>`).';
+        return 'files Git was told not to check are not what HEAD holds (assume-unchanged, skip-worktree or a sparse checkout), '
+            + `and the quality protocol certifies only what the sensors saw.${differ}${missing} Then run the sensors again.`;
     } catch (error) {
         return `could not compare the disk with HEAD: ${esc(error instanceof Error ? error.message : String(error))}`;
     }
@@ -346,7 +368,7 @@ export function captureReceiptPrecondition(cwd: string): Precondition {
     if (state.dirty) return { eligible: false, reason: 'working tree has uncommitted changes (commit them first)' };
     if (!isCommitId(state.commit)) return { eligible: false, reason: 'HEAD is not a full commit id' };
     const hidden = hiddenChanges(state.root, state.commit);
-    if (hidden !== null) return { eligible: false, reason: hidden };
+    if (hidden !== null) return { eligible: false, reason: hidden, printable: true };
     return { eligible: true, root: state.root, commit: state.commit };
 }
 
@@ -354,7 +376,7 @@ export function captureReceiptPrecondition(cwd: string): Precondition {
 export function finalizeReceipt(pre: Precondition, output: Pick<RunOutput, 'overall' | 'sensors'>, deps: { now?: () => Date; version?: () => string } = {}): string {
     try {
         if (pre === null || typeof pre !== 'object') return 'no sensor receipt written: precondition was not captured\n';
-        if (!pre.eligible) return `no sensor receipt written: ${esc(pre.reason)}\n`;
+        if (!pre.eligible) return `no sensor receipt written: ${pre.printable ? pre.reason : esc(pre.reason)}\n`;
         const after = treeState(pre.root, false);
         if (after.kind === 'failed') return `no sensor receipt written: ${REASON_GIT_FAILED}\n`;
         if (after.kind === 'not-repo') return `no sensor receipt written: ${REASON_NOT_REPO}\n`;

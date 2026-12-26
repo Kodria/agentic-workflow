@@ -17,7 +17,7 @@ import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
 import { PENDING_MARKER } from '../../../src/core/changes/types';
 import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
 import { sealCycle } from '../../../src/core/evidence/approval';
-import { accreditReviews, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
+import { accreditReviews, installRegistry, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
 import { check, openOptions } from '../../helpers/audit-fixture';
 import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
@@ -133,42 +133,113 @@ describe('receipt', () => {
         writeValid();
         expect(fs.statSync(path.join(root, '.awm', 'sensors', 'runs')).mode & 0o777).toBe(0o700);
     });
-    test.each([
-        ['a file a sparse checkout left out', () => { g('update-index', '--skip-worktree', 'a.txt'); fs.rmSync(path.join(root, 'a.txt')); }],
-        ['an edit behind assume-unchanged', () => { g('update-index', '--assume-unchanged', 'a.txt'); fs.writeFileSync(path.join(root, 'a.txt'), 'b'); }],
-    ])('a clean tree that hides %s gets no receipt, before the run or during it', (_name, hide) => {
-        const before = captureReceiptPrecondition(root);
-        hide();
+    const hidden = {
+        'a real sparse checkout': () => {
+            repo.commit({ 'kept/k.txt': 'k', 'left-out/out.txt': 'o' }, 'feat: tree');
+            g('sparse-checkout', 'init', '--cone');
+            g('sparse-checkout', 'set', 'kept');
+            expect(fs.existsSync(path.join(root, 'left-out', 'out.txt'))).toBe(false);
+        },
+        'a file removed behind skip-worktree': () => { g('update-index', '--skip-worktree', 'a.txt'); fs.rmSync(path.join(root, 'a.txt')); },
+        'an edit behind skip-worktree': () => { g('update-index', '--skip-worktree', 'a.txt'); fs.writeFileSync(path.join(root, 'a.txt'), 'b'); },
+        'an edit behind assume-unchanged': () => { g('update-index', '--assume-unchanged', 'a.txt'); fs.writeFileSync(path.join(root, 'a.txt'), 'b'); },
+    };
+    // Parity with the released CLI: with no protocol, the receipt follows what Git reports as clean.
+    test.each(Object.keys(hidden) as Array<keyof typeof hidden>)('without the quality protocol, %s still gets its receipt', (name) => {
+        hidden[name]();
+        const pre = captureReceiptPrecondition(root);
 
-        expect(g('status', '--porcelain', '--untracked-files=no')).toBe('');
-        expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
-        expect(finalizeReceipt(before, output as never)).toContain('told not to check');
+        expect(finalizeReceipt(pre, output as never)).toBe('');
+        expect(readReceipt(root, g('rev-parse', 'HEAD')).ok).toBe(true);
     });
-    test.each(['sha1', 'sha256'])('a flagged file that holds its blob with CRLF line ends is faithful (%s objects)', (format) => {
-        const other = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-fmt-'));
-        try {
-            const git = (...args: string[]) => execFileSync('git', args, { cwd: other, env: gitEnv(), encoding: 'utf8' });
-            git('init', '-q', `--object-format=${format}`);
-            fs.writeFileSync(path.join(other, 'a.txt'), 'one\ntwo\n');
-            git('add', 'a.txt');
-            git('commit', '-q', '-m', 'a');
-            git('update-index', '--skip-worktree', 'a.txt');
-            fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\ntwo\r\n');
-            expect(captureReceiptPrecondition(other).eligible).toBe(true);
+    test('without the quality protocol, change new works on a sparse checkout', () => {
+        g('checkout', '-q', '-b', 'feat/x');
+        hidden['a real sparse checkout']();
 
-            fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\nthree\r\n');
-
-            expect(captureReceiptPrecondition(other)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
-        } finally {
-            fs.rmSync(other, { recursive: true, force: true });
-        }
+        expect(finalizeReceipt(captureReceiptPrecondition(root), output as never)).toBe('');
+        expect(runChangeNew(root, 'rec', {}, { now: () => new Date('2026-10-17T12:00:00.000Z') })).toMatchObject({ code: 0 });
     });
-    test('a checkout with no index flag is not listed tree by tree', () => {
-        const spy = spyOnGit();
-        try {
+    describe('where the quality protocol applies', () => {
+        beforeEach(() => { installRegistry(repo); });
+        // The home is shared by every copy of the template repository.
+        afterEach(() => {
+            for (const name of ['registries.json', 'registries']) fs.rmSync(path.join(process.env.AWM_HOME!, name), { recursive: true, force: true });
+        });
+
+        test.each(Object.keys(hidden) as Array<keyof typeof hidden>)('%s gets no receipt, before the run or during it', (name) => {
+            if (name === 'a real sparse checkout') repo.commit({ 'left-out/out.txt': 'o' }, 'feat: tree');
+            const before = captureReceiptPrecondition(root);
+            expect(before.eligible).toBe(true);
+            hidden[name]();
+
+            expect(g('status', '--porcelain', '--untracked-files=no')).toBe('');
+            expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
+            expect(finalizeReceipt({ ...before, commit: g('rev-parse', 'HEAD') } as typeof before, output as never)).toContain('told not to check');
+            expect(readReceipt(root, g('rev-parse', 'HEAD')).ok).toBe(false);
+        });
+        test('the refusal tells files that differ from files that are not there, and what to do with each', () => {
+            repo.commit({ 'kept/k.txt': 'k', 'left-out/out.txt': 'o' }, 'feat: tree');
+            g('sparse-checkout', 'init', '--cone');
+            g('sparse-checkout', 'set', 'kept');
+            // Git drops skip-worktree from a present file in a sparse checkout: the other flag hides the edit here.
+            g('update-index', '--assume-unchanged', 'a.txt');
+            fs.writeFileSync(path.join(root, 'a.txt'), 'b');
+
+            const note = finalizeReceipt(captureReceiptPrecondition(root), output as never);
+
+            expect(note).toMatch(/differ from HEAD: a\.txt \(.*--no-skip-worktree.*\)\..*not on disk: left-out\/out\.txt \(.*git sparse-checkout disable.*\)\./);
+            expect(note.slice(0, -1)).not.toContain('\n');
+            g('sparse-checkout', 'disable');
+            g('update-index', '--no-assume-unchanged', 'a.txt');
+            g('checkout', '--', 'a.txt');
             expect(captureReceiptPrecondition(root).eligible).toBe(true);
-            expect(spy.calls.filter((args) => args.includes('ls-tree'))).toEqual([]);
-        } finally { spy.restore(); }
+        });
+        test('a long list of hidden files is named in part and counted', () => {
+            const files = Object.fromEntries(Array.from({ length: 8 }, (_unused, index) => [`many/f${index}.txt`, 'x']));
+            repo.commit(files, 'feat: many');
+            for (const file of Object.keys(files)) { g('update-index', '--skip-worktree', file); fs.rmSync(path.join(root, file)); }
+
+            expect(captureReceiptPrecondition(root)).toMatchObject({ reason: expect.stringContaining('many/f4.txt and 3 more (') });
+        });
+        test.each(['sha1', 'sha256'])('a flagged file that holds its blob with CRLF line ends is faithful (%s objects)', (format) => {
+            const other = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-fmt-'));
+            try {
+                const git = (...args: string[]) => execFileSync('git', args, { cwd: other, env: gitEnv(), encoding: 'utf8' });
+                git('init', '-q', `--object-format=${format}`);
+                fs.writeFileSync(path.join(other, 'a.txt'), 'one\ntwo\n');
+                git('add', 'a.txt');
+                git('commit', '-q', '-m', 'a');
+                git('update-index', '--skip-worktree', 'a.txt');
+                fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\ntwo\r\n');
+                expect(captureReceiptPrecondition(other).eligible).toBe(true);
+
+                fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\nthree\r\n');
+
+                expect(captureReceiptPrecondition(other)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
+            } finally {
+                fs.rmSync(other, { recursive: true, force: true });
+            }
+        });
+        test('a checkout with no index flag is not listed tree by tree', () => {
+            const spy = spyOnGit();
+            try {
+                expect(captureReceiptPrecondition(root).eligible).toBe(true);
+                expect(spy.calls.filter((args) => args.includes('ls-tree'))).toEqual([]);
+            } finally { spy.restore(); }
+        });
+        test('a listing Git cannot give is named as such, not as a hidden change', () => {
+            g('update-index', '--skip-worktree', 'a.txt');
+            const spy = spyOnGit((args) => { if (args.includes('ls-tree')) throw Object.assign(new Error('spawn'), { code: 'ENOBUFS' }); });
+            try {
+                const pre = captureReceiptPrecondition(root);
+                expect(pre).toMatchObject({ eligible: false, reason: expect.stringContaining('could not compare the disk with HEAD') });
+                expect(pre).toMatchObject({ reason: expect.stringContaining('ENOBUFS') });
+            } finally { spy.restore(); }
+        });
+        test('an index flag over a file that still holds the commit does not withhold the receipt', () => {
+            g('update-index', '--skip-worktree', 'a.txt');
+            expect(captureReceiptPrecondition(root).eligible).toBe(true);
+        });
     });
     test('a tree whose listing exceeds 16 MiB is still compared', () => {
         const blob = g('rev-parse', 'HEAD:a.txt');
@@ -178,19 +249,6 @@ describe('receipt', () => {
         g('update-index', '--skip-worktree', 'a.txt');
 
         expect(diskDivergence(root, g('rev-parse', 'HEAD'), { flaggedOnly: true })).toEqual({ changed: [], absent: [] });
-    });
-    test('a listing Git cannot give is named as such, not as a hidden change', () => {
-        g('update-index', '--skip-worktree', 'a.txt');
-        const spy = spyOnGit((args) => { if (args.includes('ls-tree')) throw Object.assign(new Error('spawn'), { code: 'ENOBUFS' }); });
-        try {
-            const pre = captureReceiptPrecondition(root);
-            expect(pre).toMatchObject({ eligible: false, reason: expect.stringContaining('could not compare the disk with HEAD') });
-            expect(pre).toMatchObject({ reason: expect.stringContaining('ENOBUFS') });
-        } finally { spy.restore(); }
-    });
-    test('an index flag over a file that still holds the commit does not withhold the receipt', () => {
-        g('update-index', '--skip-worktree', 'a.txt');
-        expect(captureReceiptPrecondition(root).eligible).toBe(true);
     });
     describe('R2.2b receipt hygiene: a receipt can never be committed by git add -A', () => {
         const ignoreFile = () => path.join(root, '.awm', 'sensors', 'runs', '.gitignore');
@@ -1277,6 +1335,17 @@ describe('bound approval: the certified seal consumes the receipt of its own run
     test('no receipt for this commit, no seal', () => {
         accreditReviews(native.root, native.runId);
         expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-missing'], details: expect.any(Array) });
+    });
+
+    test('a run that negotiated the protocol keeps refusing hidden files once the registry is gone', () => {
+        native.cleanup();
+        const negotiated = makeNativeRepo({ negotiated: true });
+        native = negotiated;
+        negotiated.registry!.remove();
+        native.git('update-index', '--skip-worktree', 'README.md');
+        fs.writeFileSync(path.join(native.root, 'README.md'), 'hidden');
+
+        expect(captureReceiptPrecondition(native.root)).toMatchObject({ eligible: false, reason: expect.stringContaining('README.md') });
     });
 
     test('a passing receipt produced by this run certifies it', () => {

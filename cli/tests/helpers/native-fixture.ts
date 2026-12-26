@@ -33,7 +33,7 @@ export interface InstalledRegistry {
 }
 
 /** A content registry of the isolated AWM_HOME: a real git checkout with its manifest, listed in registries.json. */
-export function installRegistry(repo: AuditRepo, manifest: Record<string, unknown> = { protocols: [PROTOCOL] }): InstalledRegistry {
+export function installRegistry(repo: Pick<AuditRepo, 'git'>, manifest: Record<string, unknown> = { protocols: [PROTOCOL] }): InstalledRegistry {
     const awm = process.env.AWM_HOME!;
     const dir = path.join(awm, 'registries', 'baseline');
     fs.mkdirSync(dir, { recursive: true });

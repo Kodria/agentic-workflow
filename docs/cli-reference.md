@@ -1169,7 +1169,8 @@ No receipt is written, and stdout and the exit code stay exactly as above, when:
 - the selection is partial (`--fast` or `--slow` alone, `--changed`, or `--slice`; `--all` and no flag are full). This case is silent for speed/changed filters; `--slice` never certifies a Change Record receipt.
 - the working tree has any uncommitted or untracked change before the run, apart from the local state under `.awm/sensors/runs`, `.awm/journal`, `.awm/ledger`, `.awm/evidence` and `.awm/track.json`. A modified tracked `.awm/sensors.json` does count.
 - HEAD moved or a tracked file changed during the run. Untracked files that sensors create (build or coverage output) do not prevent it.
-- a file that Git was told not to check (`assume-unchanged`, `skip-worktree`, sparse checkout) differs from HEAD or is missing, or a sensor did not finish (for example, a timeout or a signal cut it off).
+- a sensor did not finish (for example, a timeout or a signal cut it off).
+- **under the [quality protocol](#quality-cycle-awm-cycle) only**, a file that Git was told not to check (`assume-unchanged`, `skip-worktree`, sparse checkout) differs from HEAD or is missing. The protocol applies when a configured registry declares `quality-evidence/v1` (or cannot be read), or while this repository keeps a run of it that was not closed. The line on stderr names the files that differ and those that are not on disk, and what to do with each; a sparse checkout therefore gets no receipt there. Without the protocol, the receipt follows what Git reports as clean.
 - no sensor ran, every sensor was skipped, the manifest had schema-invalid entries, the manifest is on the `generic` fallback over a real stack (`packDrift`), or the verdict is `not_certified`: a receipt certifies the whole declared sensor set or nothing.
 - the manifest that ran is not the repository root's `.awm/sensors.json`, for example when run from a package directory of a monorepo.
 
