@@ -173,9 +173,12 @@ export function accreditReviews(root: string, runId: string, round = 1): void {
 /** One review of the current candidate, accredited through the real reservation and settlement path. */
 export function accreditReview(root: string, runId: string, review: {
     role: string; phase?: string; scope?: string; round?: number; implementers?: string[]; result?: 'clean' | 'changes-requested'; planRef?: string;
+    /** What the controller does between the reservation and the return, such as asking for the capsule. */
+    before?: (dispatchId: string) => void;
 }): void {
     const { role, phase = 'qa', scope = 'branch', round = 1, implementers = ['parent'], result = 'clean', planRef } = review;
     const dispatchId = reserveDispatch(root, runId, { kind: 'review', provider: 'codex', sessionId: 'controller', scope, phase, role, implementers, round, planRef }).dispatchId;
+    review.before?.(dispatchId);
     const returned = block(dispatchId, result, result === 'clean' ? [] : ['F-1']);
     settleReturn(root, runId, {
         provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,

@@ -1285,13 +1285,30 @@ report instead, where each detail names the next step.
 | [`abandon --run <id> --reason <text>`](#abandon) | Drop a run for good: an unsealed one from its checkout, or with `--checkout-lost` one whose checkout is gone. It certifies nothing. |
 | `observe --run <id>` | Record one typed fact, a JSON object read from stdin, as an agent declaration. |
 | `reserve --run <id> --scope <id> ...` | Reserve one delegated dispatch (see below). |
-| `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. With `--slice`, `--base <commit>` narrows the diff to the slice; with `--branch` it may only be the QA base of the run: the seal certifies from there, and a two-point diff from an earlier commit would hide what the branch reverts or deletes. |
+| `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. With `--slice`, `--base <commit>` narrows the diff to the slice; with `--branch` it may only be the QA base of the run: the seal certifies from there, and a two-point diff from an earlier commit would hide what the branch reverts or deletes. With `--dispatch`, the plan it delivers is [bound to that reservation](#capsule-plan). |
 | `verdict --run <id> --dispatch <id>` | Read what was accredited for a dispatch. Codex adds `--parent-thread <id>`. |
 | `policy propose --file <path>` | Show the change of a proposed write policy and its approval digest; writes nothing. |
 | `policy accept --file <path> --approve <digest>` | Write and commit `docs/awm/workflow.json`. Run only with the owner's explicit approval, before the seal. |
 | [`seal --run <id>`](#awm-cycle-seal) | Approve one commit after QA. |
 | `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
 | `apply`, `finish` | The steps after the seal (below). |
+
+### Capsule plan
+
+`capsule --dispatch <id>` says which review the capsule is for, and the CLI then
+holds that review to the plan it delivered:
+
+- A reservation made with `reserve --plan` only takes a capsule of that plan, in
+  the same effective version (checkboxes and phase marks do not change it). Any
+  other is refused before it is delivered, and nothing is recorded.
+- A reservation without a plan keeps the plan of the first capsule delivered to
+  it; a capsule of another plan or version is refused.
+- At the [seal](#awm-cycle-seal), the plan delivered to each review that counts
+  has to be the sealed one (`plan-mismatch`), also without `--plan`.
+
+This holds per reservation: a new round starts clean, and only the latest
+reservation of each obligation counts. A capsule asked for without `--dispatch`
+cannot be attributed to a review, so it binds nothing. Capsules are not required.
 
 ### The run base
 
@@ -1406,7 +1423,8 @@ a worktree`). In order:
    by a later review of that same obligation. If the
    branch has a journal in progress, `awm job gate` governs instead.
 4. `awm cycle seal --run <id>`, with `--plan` if the run does not name one yet.
-   The plan of the run is what `--plan`, an earlier seal, the journal and the
+   The plan of the run is what `--plan`, an earlier seal, the journal, the
+   [capsules delivered](#capsule-plan) to the reviews that count and the
    `reserve --plan` of its reviews name: those of the `qa` phase or, when none of them
    names a plan, those of the other phases (of each review, its latest reservation
    that names one). Leaving `--plan` out does not drop it. Two

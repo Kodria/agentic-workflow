@@ -12,6 +12,7 @@ import { AuditError, REVIEW_LENSES, REVIEW_ROLES, SESSION_PROVIDERS, isPhaseRef,
 import { bindSession } from '../audit/sessions';
 import { readBounded, sanitized, toLf } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
+import { executionPlanDigest } from '../plan/identity';
 import { reviewCandidateDigest } from './candidate';
 import {
     DISPATCH_SCHEMA, MAX_DISPATCHES, MAX_RECORD_BYTES, assertRunId, boundRun, listRecords, parentIdentity, readDispatch, readRecord, recordDir,
@@ -39,12 +40,16 @@ const ENUM = <T extends string>(values: readonly T[], value: unknown, flag: stri
     return value as T;
 };
 
-function planDigestAt(root: string, planRef: string | undefined): string | null {
+function reservedPlan(root: string, planRef: string | undefined): { digest: string; version: string | null } | null {
     if (planRef === undefined) return null;
     if (!/^docs\/plans\/[A-Za-z0-9._/-]{1,200}\.md$/.test(planRef) || !isRegularFileInside(root, planRef)) {
         throw new AuditError('invalid-event', '--plan must name a plan file of the bound checkout');
     }
-    return `sha256:${sha256(readBounded(path.join(root, planRef), 4 * 1024 * 1024)!)}`;
+    const content = readBounded(path.join(root, planRef), 4 * 1024 * 1024)!;
+    let version: string | null = null;
+    // Un plan sin identidad de ejecución (demasiado grande, con NUL) tampoco puede entregarse en una cápsula.
+    try { version = executionPlanDigest(content.toString('utf8')); } catch { /* sin versión que comparar */ }
+    return { digest: `sha256:${sha256(content)}`, version };
 }
 
 /** Reserva exactamente una obligación (o un encargo de implementación) y genera su encabezado. */
@@ -68,7 +73,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
 
         const bound = boundRun(cwd, runId);
         const candidateDigest = review ? reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) : null;
-        const planDigest = planDigestAt(bound.root, input.planRef);
+        const plan = reservedPlan(bound.root, input.planRef);
         const session = sessionRef(provider, input.sessionId);
         bindSession(cwd, runId, provider, input.sessionId);
 
@@ -89,7 +94,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
             });
             const created: DispatchRecord = {
                 schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
-                candidateDigest, planDigest, planRef: input.planRef ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
+                candidateDigest, planDigest: plan?.digest ?? null, planRef: input.planRef ?? null, planVersion: plan?.version ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
                 fingerprint: null, receiptDigest: null, result: null, findingIds: [], pending: null,
                 hostVersion: null, ends: 0, delivered: false, contextRequests: 0, reuseRefused: false,

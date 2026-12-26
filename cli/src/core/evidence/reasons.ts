@@ -57,7 +57,7 @@ function nextStep(reason: string, runId: string, closed: boolean): string | unde
         'journal-gate': 'run `awm job gate` to see what the journal still requires',
         'journal-corrupt': 'repair the journal of this branch before sealing',
         'plan-invalid': 'name a committed plan under docs/plans that can take the marker, with --plan; a new round of a review replaces the plan it named',
-        'plan-mismatch': 'seal with the one plan this run is bound to and its reviews name; a new round of a review replaces the plan it named',
+        'plan-mismatch': 'seal with the one plan this run is bound to, its reviews name and their capsules showed; a new round of a review, with the capsule of that plan, replaces the other',
         'plan-marker-unsealed': 'remove the QA marker from the plan and commit: only the seal writes it',
         'policy-invalid': 'fix the write policy and approve it with `awm cycle policy accept`',
         'not-sealed': `seal the run first with ${seal}`,

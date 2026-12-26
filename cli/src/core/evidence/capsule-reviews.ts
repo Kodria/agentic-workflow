@@ -2,13 +2,15 @@
 //
 // Lo que una cápsula sabe de las reservas y dictámenes del run: a cuál acompaña, qué
 // corrección responde y cuántas veces se le pidió contexto.
+import path from 'path';
 import { checkoutAt, lockedRun } from '../audit/custody';
 import { AuditError } from '../audit/schema';
 import { currentBranch } from '../changes/git';
 import { reviewArgv, treeFingerprinter } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
+import type { VerifiedPlan } from './capsule-plan';
 import { usage, type CapsuleRequest, type CapsuleRole } from './capsule-request';
-import { listRecords, readDispatch, recordDir, type Bound, type DispatchRecord } from './dispatch-record';
+import { listRecords, readDispatch, readRecord, recordDir, saveRecord, type Bound, type DispatchRecord } from './dispatch-record';
 
 const lensOf = (record: DispatchRecord): string | null => record.lens ?? (record.role === 'security' ? 'security' : null);
 const sameRole = (record: DispatchRecord, role: CapsuleRole): boolean => record.role === role || (role === 'quality-lens' && record.role === 'security');
@@ -28,6 +30,25 @@ export function dispatchFor(run: Bound, runId: string, request: CapsuleRequest, 
     if (request.slice === undefined ? slices.includes(record.scope) : record.scope !== request.slice) throw usage('--dispatch was reserved for another scope');
     if (record.kind === 'review' && record.candidateDigest !== candidate) throw new AuditError('invalid-state', 'stale candidate: reserve the review again for the current candidate');
     return record;
+}
+
+/**
+ * El plan que se entrega a una reserva: el que ella nombra y el que ya recibió tienen que ser ese mismo, en la misma
+ * versión efectiva. Se llama bajo el lock del run, antes de preparar nada; devuelve cómo anotarlo al entregar.
+ */
+export function planDelivery(run: Bound, runId: string, dispatchId: string, plan: VerifiedPlan): () => void {
+    const directory = recordDir(checkoutAt(run.root), runId, false);
+    const record = readRecord(directory, runId, dispatchId);
+    if (directory === null || record === null) throw usage('--dispatch is not a reservation of this run');
+    const another = (ref: string, version: string | null): boolean => path.posix.normalize(ref) !== plan.path || (version !== null && version !== plan.executionDigest);
+    if (typeof record.planRef === 'string' && another(record.planRef, record.planVersion ?? null)) {
+        throw new AuditError('invalid-state', 'this dispatch was reserved for another plan or another version of it: ask for that one, or reserve a new round');
+    }
+    const given = record.capsulePlan ?? null;
+    if (given !== null && another(given.ref, given.version)) {
+        throw new AuditError('invalid-state', 'a capsule of another plan was already delivered for this dispatch: reserve a new round to review this one');
+    }
+    return () => { if (given === null) saveRecord(directory, { ...record, capsulePlan: { ref: plan.path, version: plan.executionDigest } }); };
 }
 
 /** La revisión nativa cuyos hallazgos se corrigieron, y que este rol puede conocer. */

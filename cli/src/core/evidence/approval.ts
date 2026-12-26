@@ -31,7 +31,7 @@ import {
 import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
 import { consumeVerdict } from './dispatch-store';
-import { boundRun, listRecords, readDispatch, recordDir, type DispatchRecord } from './dispatch-record';
+import { boundRun, listRecords, readDispatch, recordDir, type DeliveredPlan, type DispatchRecord } from './dispatch-record';
 import { markerLine, markerPhases, markersIn, withoutMarkers } from './plan-markers';
 import { captureWorktree } from './worktree-manifest';
 import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
@@ -129,9 +129,10 @@ function reservedPlans(records: readonly DispatchRecord[]): string[] {
 /**
  * Sin journal rigen los recibos nativos (diseño §3.2): sobre el candidato actual, las dos pistas de QA
  * (`qaTracks`) o al menos un dictamen; ninguna obligación de QA vencida, identidades distintas y ningún bloqueo.
- * Una pista la cubre una revisión de la fase `qa` reservada con el alcance de la rama.
+ * Una pista la cubre una revisión de la fase `qa` reservada con el alcance de la rama. `handed` son los planes de las
+ * cápsulas que recibieron las revisiones que cuentan.
  */
-function nativeVerdicts(root: string, runId: string, records: readonly DispatchRecord[], qaTracks: boolean): { reasons: string[]; verdicts: SealedVerdict[] } {
+function nativeVerdicts(root: string, runId: string, records: readonly DispatchRecord[], qaTracks: boolean): { reasons: string[]; verdicts: SealedVerdict[]; handed: DeliveredPlan[] } {
     const reasons = new Set<string>();
     const current: DispatchRecord[] = [];
     for (const reserved of latestByObligation(records)) {
@@ -165,7 +166,7 @@ function nativeVerdicts(root: string, runId: string, records: readonly DispatchR
         dispatchId: record.dispatchId, role: record.role, lens: record.lens, scope: record.scope, round: record.round,
         identity: record.identity!, receiptDigest: record.receiptDigest!, candidateDigest: record.candidateDigest!,
     }));
-    return { reasons: [...reasons], verdicts };
+    return { reasons: [...reasons], verdicts, handed: current.flatMap((record) => (record.capsulePlan ? [record.capsulePlan] : [])) };
 }
 
 /** Con un journal en curso en la rama conserva su autoridad: manda su gate. */
@@ -220,8 +221,8 @@ function sensorsFor(root: string, runId: string, commit: string): { sensors: Sea
 }
 
 /**
- * El plan que la ejecución nombra: el pedido, el ya vinculado, el del journal y los de sus reservas, que tienen
- * que ser uno solo; nunca uno inferido. Omitir `--plan` no lo quita: un intento y el siguiente juzgan lo mismo.
+ * El plan que la ejecución nombra: el pedido, el ya vinculado, el del journal, los de sus reservas y los entregados
+ * en cápsulas a sus revisiones, que tienen que ser uno solo; nunca uno inferido. Omitir `--plan` no lo quita.
  */
 function planFor(root: string, openedAt: string, named: readonly string[], commit: string): { plan: SealedPlan | null; reasons: string[] } {
     const refused = (reason: string) => ({ plan: null, reasons: [reason] });
@@ -289,16 +290,19 @@ function assess(root: string, runId: string, { base, openedAt, withoutQa }: Star
     const bound = [...events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
     const journal = journalAuthority(root);
     const records = reviewsOf(root, runId);
-    const named = [options.plan, bound, journal.planRef, ...reservedPlans(records)].filter((ref): ref is string => typeof ref === 'string');
-    const planned = planFor(root, openedAt, named, commit);
-    const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] }
+    const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [], handed: [] }
         // El registro versionado solo puede añadir: lo que relaja lo fijó la custodia al abrir.
         : nativeVerdicts(root, runId, records, !withoutQa || asksForQa(flow));
+    const named = [options.plan, bound, journal.planRef, ...reservedPlans(records), ...authority.handed.map((plan) => plan.ref)]
+        .filter((ref): ref is string => typeof ref === 'string');
+    const planned = planFor(root, openedAt, named, commit);
     const sensors = sensorsFor(root, runId, commit);
     const policy = policyAt(root, commit);
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
     if (policy.state === 'invalid') reasons.push('policy-invalid');
-    if (journal.executionDigest !== null && planned.plan !== null && planned.plan.executionDigest !== journal.executionDigest) reasons.push('plan-mismatch');
+    // La versión efectiva que se sella es la del journal y la que se entregó a revisar.
+    const versions = [journal.executionDigest, ...authority.handed.map((plan) => plan.version)].filter((version) => version !== null);
+    if (planned.plan !== null && versions.some((version) => version !== planned.plan!.executionDigest)) reasons.push('plan-mismatch');
     const apart = apartFromCommit(root, runId, commit, sensors.sensors?.level ?? 'certified');
     if (apart.length > 0) reasons.push('disk-differs-from-commit');
     if (reasons.length > 0 || sensors.sensors === null) {

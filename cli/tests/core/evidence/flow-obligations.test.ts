@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { runChangeNew } from '../../../src/commands/change';
 import { sealCycle } from '../../../src/core/evidence/approval';
+import { buildCapsule } from '../../../src/core/evidence/capsule';
 import { flowFromEvents } from '../../../src/core/audit/flow-events';
 import { readRun } from '../../../src/core/audit/read';
 import { buildEvent, serializeEvent } from '../../../src/core/audit/schema';
@@ -13,7 +14,7 @@ import { FLOW_SNAPSHOT_SCHEMA, flowStepStatus, projectFlow } from '../../../src/
 import {
     accreditReview, accreditReviews, closeCycle, makeNativeRepo, makeSealedRepo, runCli, type NativeRepo, type TestFlow,
 } from '../../helpers/native-fixture';
-import { PLAN, PLAN_FILES } from '../../helpers/capsule-fixture';
+import { planText, PLAN, PLAN_FILES } from '../../helpers/capsule-fixture';
 
 let repo: NativeRepo;
 afterEach(() => { repo.cleanup(); });
@@ -198,9 +199,11 @@ describe('the phase and scope of a QA obligation', () => {
     });
 
     const OTHER = 'docs/plans/other.md';
-    /** A compact plan with slices S1 and S2 and a second plan without them, both committed. */
+    const SECOND = 'docs/plans/second-plan.md';
+    /** A compact plan with slices S1 and S2, another one like it and a plan without slices, all committed. */
     const commitPlans = (): void => {
-        for (const [file, content] of Object.entries({ ...PLAN_FILES, [OTHER]: '# Other\n\n- [x] work\n' })) {
+        const second = planText().replaceAll('capsule-fixture', 'second-fixture');
+        for (const [file, content] of Object.entries({ ...PLAN_FILES, [OTHER]: '# Other\n\n- [x] work\n', [SECOND]: second })) {
             fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
             fs.writeFileSync(path.join(repo.root, file), content);
         }
@@ -270,6 +273,64 @@ describe('the phase and scope of a QA obligation', () => {
         expect(sealWith()).toContain('plan-invalid');
         both({ round: 5, planRef: 'docs/plans/renamed.md' });
         expect(sealWith()).toBe('docs/plans/renamed.md');
+    });
+
+    /** The capsule of `plan` for one reservation of the branch. */
+    const capsule = (role: string, plan: string) => (dispatch: string): void => {
+        buildCapsule(repo.root, repo.runId, { role, branch: true, plan, dispatch });
+    };
+    const handed = (plan: string, over: Partial<Parameters<typeof accreditReview>[2]> = {}): void => {
+        for (const role of ['fidelity', 'quality-lens']) track(role, { ...over, before: capsule(role, plan) });
+    };
+    const delivered = (): number => readRun(repo.root, repo.runId).events.filter((event) => event.type === 'context').length;
+
+    it('seals the plan whose capsule its reviews were handed', () => {
+        candidate(full);
+        commitPlans();
+        handed(PLAN, { planRef: PLAN });
+
+        expect(sealWith(PLAN)).toBe(PLAN);
+    });
+
+    it('refuses, before delivering it, a capsule of a plan other than the one the review was reserved with', () => {
+        candidate(full);
+        commitPlans();
+        track('fidelity', { planRef: PLAN, before: (dispatch) => {
+            expect(() => capsule('fidelity', SECOND)(dispatch)).toThrow(/reserved for another plan/);
+            // Nothing was delivered, so nothing was noted: the right one is still taken.
+            expect(delivered()).toBe(0);
+            capsule('fidelity', PLAN)(dispatch);
+        } });
+        track('quality-lens', { planRef: PLAN });
+
+        expect(delivered()).toBe(1);
+        expect(sealWith(PLAN)).toBe(PLAN);
+    });
+
+    it('holds a review reserved without a plan to the one it was handed, until a new round', () => {
+        candidate(full);
+        commitPlans();
+        for (const role of ['fidelity', 'quality-lens']) {
+            track(role, { before: (dispatch) => {
+                capsule(role, SECOND)(dispatch);
+                expect(() => capsule(role, PLAN)(dispatch)).toThrow(/another plan was already delivered/);
+            } });
+        }
+
+        expect(sealWith(PLAN)).toEqual(['plan-mismatch']);
+        expect(sealWith(PLAN)).toEqual(['plan-mismatch']);
+        expect(runChangeNew(repo.root, 'fix', { base: 'main' }).stderr).toContain('cycle-not-sealed');
+        handed(PLAN, { round: 2 });
+        expect(sealWith(PLAN)).toBe(PLAN);
+    });
+
+    it('takes the plan a single independent review was handed when nothing else names one', () => {
+        candidate(debugging);
+        commitPlans();
+        accreditReview(repo.root, repo.runId, { role: 'quality-lens', phase: 'debugging', scope: 'fix', before: capsule('quality-lens', SECOND) });
+
+        expect(sealWith(PLAN)).toEqual(['plan-mismatch']);
+        expect(sealWith()).toBe(SECOND);
     });
 
     it('keeps a rejection until a review of the same obligation resolves it', () => {

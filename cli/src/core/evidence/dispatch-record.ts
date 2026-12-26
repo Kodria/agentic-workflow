@@ -31,6 +31,9 @@ export interface PendingTranscript {
     file: string; dev: string; ino: string; prefixBytes: number; prefixDigest: string; summary: string | null; sessionId: string; durationMs: number | null;
 }
 
+/** Un plan y su versión efectiva: `executionPlanDigest`, a la que las marcas de avance no cambian. */
+export interface DeliveredPlan { ref: string; version: string; }
+
 export interface DispatchRecord {
     schema: typeof DISPATCH_SCHEMA;
     dispatchId: string; runId: string; kind: DispatchKind; provider: SessionProvider; session: string;
@@ -38,6 +41,10 @@ export interface DispatchRecord {
     candidateDigest: string | null; planDigest: string | null; requestedModel: string | null;
     /** El plan que nombra la reserva (`reserve --plan`): el sello lo toma sin que haya que repetirlo. */
     planRef?: string | null;
+    /** La versión efectiva de ese plan al reservar. */
+    planVersion?: string | null;
+    /** El plan de la cápsula que el CLI entregó a esta reserva (`capsule --dispatch`): el sello exige que sea el suyo. */
+    capsulePlan?: DeliveredPlan | null;
     implementers: string[];
     createdAt: string;
     identity: string | null; physical: string | null;

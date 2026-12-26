@@ -22,7 +22,7 @@ import { declaredSurfaces, requirementSection, verifiedPlan } from './capsule-pl
 import { repairDelta } from './capsule-repair';
 import { ALLOW, checkRequest, usage, type CapsuleRequest, type CapsuleRole } from './capsule-request';
 import { recall } from './capsule-retrieval';
-import { dispatchFor, journalTrees, repairedReview, reservationsOf, reviewerHistory } from './capsule-reviews';
+import { dispatchFor, journalTrees, planDelivery, repairedReview, reservationsOf, reviewerHistory } from './capsule-reviews';
 import { withCapsuleStore } from './capsule-state';
 import { capsuleText, UNNAMEABLE } from './capsule-text';
 import { boundRun, type Bound } from './dispatch-record';
@@ -94,6 +94,9 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
         const head = execGit(run.root, ['rev-parse', 'HEAD'], { stderr: 'ignore' }).trim();
 
         const built = withCapsuleStore(run.root, runId, ({ state, manifest, save }): { delivered: Capsule; fact: CapsuleFact } => {
+            // Bajo este lock: otra petición no puede entregar a la misma reserva un plan distinto, y uno que se
+            // rechaza no deja ni estado ni hecho.
+            const noteDelivery = dispatch === null ? null : planDelivery(run, runId, dispatch.dispatchId, plan);
             // Un slice solo empieza más tarde que el run si el controlador lo declaró: un `HEAD` visto después
             // del trabajo no se distingue del anterior. La declaración al implementador, antes de revisar, se recuerda.
             if (request.slice !== undefined && request.base !== undefined && role === 'implementer' && request.repairs === undefined && request.journal === undefined
@@ -174,6 +177,7 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             delete state.obligations[obligation];
             state.obligations[obligation] = { candidate, verdicts: reviewer.verdicts, batches, requests };
             save(candidate, { base, changes });
+            noteDelivery?.();
 
             const fact: CapsuleFact = {
                 slice: request.slice ?? null, dispatchId: dispatch?.dispatchId ?? null, candidateDigest: candidate,
