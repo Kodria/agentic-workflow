@@ -58,3 +58,17 @@ export function hasOptOut(root: string, revArgs: string[]): boolean {
     const out = runGit(root, ['log', ...LOG_SAFETY_ARGS, '-z', FORMAT, ...counts, '--end-of-options', ...revs, '--']);
     return out !== null && out.split('\0').some(optsOut);
 }
+
+/**
+ * True when `range` has commits other than merges and every one of them carries `Change-Record: none`.
+ * An unsafe range or any git failure is `false`. Content resolved inside a merge commit is not covered.
+ */
+export function allOptOut(root: string, range: string): boolean {
+    if (!isSafeRevision(range)) return false;
+    const out = runGit(root, ['log', ...LOG_SAFETY_ARGS, '-z', FORMAT, '--no-merges', '--end-of-options', range, '--']);
+    if (out === null || out === '') return false;
+    // -z ends every record: what follows the last NUL is not a commit.
+    const messages = out.split('\0');
+    if (messages.at(-1) === '') messages.pop();
+    return messages.every(optsOut);
+}

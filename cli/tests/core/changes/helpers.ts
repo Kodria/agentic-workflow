@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
+import { programName } from '../../helpers/program-name';
 
 // Git's identity and config isolation travel in an explicit environment object for the helper's own git calls.
 // HOME, AWM_HOME and the git config variables are also overridden on `process.env` (and restored), so that code under
@@ -158,7 +159,7 @@ export function spyOnGit(intercept?: (args: string[]) => void): { calls: string[
     const calls: string[][] = [];
     const real = childProcess.execFileSync as (...a: unknown[]) => unknown;
     const spy = jest.spyOn(childProcess, 'execFileSync').mockImplementation(((cmd: string, args: string[], opts: unknown) => {
-        if (cmd === 'git') calls.push(args);
+        if (programName(cmd) === 'git') calls.push(args);
         intercept?.(args);
         return real(cmd, args, opts);
     }) as never);

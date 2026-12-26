@@ -52,8 +52,10 @@ describe('runSensors readOnly tool-cache strip (issue #240)', () => {
 
     afterEach(() => {
         delete process.env.AWM_HOME;
-        fs.rmSync(project, { recursive: true, force: true });
-        fs.rmSync(home, { recursive: true, force: true });
+        // Windows can keep the just-run eslint.exe locked for a moment after it exits (EBUSY).
+        const retry = { recursive: true, force: true, maxRetries: 20, retryDelay: 100 };
+        fs.rmSync(project, retry);
+        fs.rmSync(home, retry);
     });
 
     const load = () => require('../../../src/commands/sensors/run');
@@ -167,14 +169,13 @@ describe('runSensors readOnly tool-cache strip (issue #240)', () => {
         expect(structuredArgs()).toContain('--cache');
     });
 
-    it('R3: readOnly + useCache creates no cache-*.json under .awm/sensors/runs', async () => {
+    it('R3: a readOnly run creates no file under .awm/sensors/runs', async () => {
         writePackBoundEslintCache();
 
-        await load().runSensors({ cwd: project, useCache: true, readOnly: true });
+        await load().runSensors({ cwd: project, readOnly: true });
 
         const runs = path.join(project, '.awm', 'sensors', 'runs');
-        const cacheFiles = fs.existsSync(runs) ? fs.readdirSync(runs).filter((n) => n.startsWith('cache-')) : [];
-        expect(cacheFiles).toEqual([]);
+        expect(fs.existsSync(runs) ? fs.readdirSync(runs) : []).toEqual([]);
         expect(mockRunStructuredCommand).toHaveBeenCalled();
     });
 

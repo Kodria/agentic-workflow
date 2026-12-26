@@ -16,7 +16,15 @@ it('el tarball empaquetado corre awm update sin el monorepo', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-pack-'));
     const cliDir = path.resolve(__dirname, '../..');
     try {
-        execSync(`npm pack --pack-destination "${tmp}"`, { cwd: cliDir, stdio: 'pipe' });
+        // `npm pack` corre `prepack` (tsc). Se empaqueta una copia: en el checkout reescribiria
+        // `cli/dist` mientras otros workers de Jest lo estan ejecutando.
+        const staging = path.join(tmp, 'staging');
+        for (const entry of ['package.json', 'tsconfig.json', 'src', 'prebuilds']) {
+            const source = path.join(cliDir, entry);
+            if (fs.existsSync(source)) fs.cpSync(source, path.join(staging, entry), { recursive: true });
+        }
+        fs.symlinkSync(path.join(cliDir, 'node_modules'), path.join(staging, 'node_modules'), 'junction');
+        execSync(`npm pack --pack-destination "${tmp}"`, { cwd: staging, stdio: 'pipe' });
         const tarball = fs.readdirSync(tmp).find((f) => f.endsWith('.tgz'))!;
         execSync(`tar -xzf "${tarball}"`, { cwd: tmp });
         const pkgDir = path.join(tmp, 'package');

@@ -21,10 +21,24 @@ import { awmHome } from '../../core/paths';
 import { verifyNativeRoutingProof, type NativeRoutingProof } from '../../core/model-policy/native-routing-proof';
 import { selectionPolicyDigest } from '../../core/model-policy/selection-policy-digest';
 import { groupIsGone, refIsAlive } from '../../core/journal/process';
+import { operationOf, recordLocalFacts } from '../../core/audit/events';
+import { isSafeId } from '../../core/audit/schema';
 
 export interface ApplySummary { applied: number; rejectedStale: number; rejectedDigest: number; rejectedInvalid: number; corrupt: number; }
 
 function now(): string { return new Date().toISOString(); }
+
+/**
+ * A journal verdict is what the controller declared, not a provider observation: it is
+ * recorded as such, best effort, and never changes how the request is applied (OBS-02).
+ */
+function recordVerdictDeclaration(repoRoot: string, verdictId: string, obligationId: string, result: 'pass' | 'fail' | 'inconclusive'): void {
+    const reviewId = isSafeId(obligationId) ? obligationId : operationOf('obligation', obligationId);
+    const outcome = result === 'pass' ? 'clean' : result === 'fail' ? 'changes-requested' : 'unknown';
+    recordLocalFacts(repoRoot, (captureMs) => [{
+        type: 'review.end', operationId: operationOf('journal verdict', verdictId), data: { reviewId, outcome, captureMs: captureMs() },
+    }], { origin: 'agent' });
+}
 
 function currentNativeAttempt(repoRoot: string, envelope: { runtime: { target: string; kind: string; version: string; accountScopeDigest: string }; policyDigest: string; resolved: RoutingSelection }, eventScope: EventScope | undefined, at: Date): boolean {
     if (!eventScope || JSON.stringify(eventScope.runtime) !== JSON.stringify(envelope.runtime)) return false;
@@ -643,6 +657,7 @@ export function applyRequestToState(s: JournalState, env: RequestEnvelope & { re
                 }
             }
         }
+        recordVerdictDeclaration(repoRoot, verdictId, obligationId, p.result);
         applyOutcome(s, { ...base, outcome: 'applied', resultRef: verdictId });
         return;
     }

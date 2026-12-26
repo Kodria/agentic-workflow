@@ -1,4 +1,5 @@
 import { simpleGit, type SimpleGit } from 'simple-git';
+import { programPath, type ProgramHost } from './program-path';
 
 export type RegistryGit = SimpleGit;
 
@@ -85,11 +86,21 @@ export function warnIgnoredGitEnvOnce(
     log(formatIgnoredGitEnvNotice(names));
 }
 
+/**
+ * simple-git spawns `git` itself, with the registry clone as cwd, so on Windows it gets the resolved path. A full
+ * path has characters (the space in `Program Files`) that simple-git only takes from a caller that opts in.
+ */
+export function registryGitBinary(host: ProgramHost = {}): { binary?: string; unsafe?: { allowUnsafeCustomBinary: true } } {
+    const binary = programPath('git', host);
+    return binary === 'git' ? {} : { binary, unsafe: { allowUnsafeCustomBinary: true } };
+}
+
 export function createRegistryGit(baseDir?: string): RegistryGit {
     const git = simpleGit({
         ...(baseDir !== undefined ? { baseDir } : {}),
         allowEnvironment: ['GIT_TERMINAL_PROMPT'],
         timeout: { block: REGISTRY_GIT_TIMEOUT_MS },
+        ...registryGitBinary(),
     });
     return git.env(buildRegistryGitEnv());
 }

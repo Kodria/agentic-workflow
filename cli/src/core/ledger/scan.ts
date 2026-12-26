@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { parseLedgerEntry } from './types';
+import { parseLedgerEntry, parseLedgerReviewRecord } from './types';
 import type { LedgerEntry, LedgerParseReason } from './types';
 
 export interface LedgerScanLimits {
@@ -199,6 +199,8 @@ export function scanProjectLedgers(projectRoot: string, overrides: Partial<Ledge
             if (!isJsonDepthWithinLimit(raw, limits.maxJsonDepth)) { skip('json-too-deep'); continue; }
             let value: unknown;
             try { value = JSON.parse(raw); } catch { skip('invalid-json'); continue; }
+            // A well-formed review line records a review, not a finding the scan failed to read.
+            if (parseLedgerReviewRecord(value)) continue;
             const source = relativeSource(root, target, index + 1);
             const parsed = parseLedgerEntry(value, source);
             if (!parsed.ok) { skip(parsed.reason); continue; }

@@ -29,8 +29,9 @@ Formato: qué se decidió, por qué, qué implica. Sin historia larga — eso vi
 | [D-022](#d-022) | 2026-08-19 | Un cambio de metadata publicada se titula `fix:`, y CI puede forzar el bump | Vigente |
 | [D-023](#d-023) | 2026-09-29 | Custodia durable (`awm watch`) suspendida para todos los providers | Vigente |
 | [D-024](#d-024) | 2026-10-20 | Qué se versiona bajo `.awm/` (bloque gestionado en `.gitignore`) | Vigente |
-| [D-025](#d-025) | 2026-10-27 | Ciclo `--slice` + `closureOnly`; selección parcial nunca es evidencia de cierre | Vigente |
-| [D-026](#d-026) | 2026-11-07 | `sliceCommand` + cache scoped⟂full + evidencia mecánica + ledger deferred (extiende D-025) | Vigente |
+| [D-025](#d-025) | 2026-10-27 | Ciclo `--slice` + `closureOnly`; selección parcial nunca es evidencia de cierre | Vigente, salvo el reuse de cache (D-027) |
+| [D-026](#d-026) | 2026-11-07 | `sliceCommand` + cache scoped⟂full + evidencia mecánica + ledger deferred (extiende D-025) | Vigente, salvo la cache (D-027) |
+| [D-027](#d-027) | 2026-12-24 | Ningún resultado ya medido se reutiliza: cada solicitud ejecuta | Vigente |
 
 ---
 
@@ -89,13 +90,15 @@ El repo es público: los runners no cuestan minutos.
 
 `release.yml` corría sus tests solo en `ubuntu-latest` y no dependía de la matriz `ci` — un workflow aparte, disparado por PR. Un fallo exclusivo de Windows o macOS publicaba a npm igual. **Pasó con la v3.13.7**, que salió con la matriz en rojo. `CLAUDE.md` afirmaba *"CI gates the release on the tests passing"*; era cierto para una plataforma.
 
-`release.yml` tiene su propio job `test` con la matriz de plataformas. El job `release` declara `needs: [test, windows-shards]`: los dos jobs de test son gate, y rojo en cualquier plataforma o en cualquier shard de Windows no publica. En los dos runners de Windows (x64 y ARM), donde lanzar procesos es unas 3 veces más lento que en Linux, las suites con más git se parten en el job `windows-shards` (una matriz de 2 runners × 3 shards en paralelo): `watch` (`cli/tests/commands/watch/`), `changes-core` (`cli/tests/core/changes/`) y `changes-commands` (`cli/tests/commands/change/` y `cli/tests/commands/changes/`). El remainder, el miembro Windows de la matriz `test`, ejecuta el resto y sigue siendo el único productor del artefacto nativo. Cada archivo de test corre exactamente una vez por plataforma; `cli/tests/structural/native-release-artifacts.test.ts` lo verifica contra los archivos reales.
+`release.yml` tiene su propio job `test` con la matriz de plataformas. El job `release` declara `needs: [test]`: rojo en cualquier plataforma o en cualquier shard no publica. La suite de cada plataforma se reparte en shards (`jest --shard=i/N`); `cli/jest.sequencer.js` asigna cada archivo a exactamente un shard, balanceando por las duraciones de `cli/jest.weights.json` (un archivo sin peso también se asigna). Dentro de cada job Jest corre con `--maxWorkers=2`. Los pasos de una vez por plataforma (artefacto nativo, typecheck, support matrix, consumidor publicado) corren en el shard 1. `cli/tests/structural/native-release-artifacts.test.ts` verifica la matriz y el gate, y `jest-shard-partition.test.ts`, el reparto sobre los archivos reales.
+
+**Por qué 20 jobs y dos workers (2026-12-25):** la suite pasó a sumar unos 400 min de test entre las seis plataformas y la CI, a más de 75 min de pared. Con `--runInBand` no alcanzaba: un repo público tiene 20 jobs concurrentes (5 de macOS), y repartir ese total en 20 jobs deja cada uno por encima de 20 min.
 
 **Descartadas:**
 - *Corregir la doc a "sobre Linux"* — honesto y sin riesgo, pero aceptaba que un bug solo-Windows pudiera publicarse. Este ciclo produjo cinco bugs específicos de plataforma; no es hipotético.
 - *`workflow_run`* — más limpio conceptualmente, pero es el que más riesgo tiene de dejar de publicar en silencio si queda mal configurado. La duplicación de la matriz entre `ci.yml` y `release.yml` es el precio, y es visible.
 
-**Costo:** el release espera a toda la matriz y al job `windows-shards`. En la [primera CI del shard](https://github.com/Kodria/agentic-workflow/actions/runs/35808870550), los siete jobs pasaron y el más lento tardó 16m27s, frente a 20m53s antes de separar las dos suites. **Medición 2026-10-18 (retro de #217):** con las suites del Change Record el job ARM de la matriz volvió a ser el camino crítico, con 36m44s y 36m19s en los releases [155](https://github.com/Kodria/agentic-workflow/actions/runs/39064678501) y [156](https://github.com/Kodria/agentic-workflow/actions/runs/39082751788) (remainder ~32 min, frente a 14m12s en el [153](https://github.com/Kodria/agentic-workflow/actions/runs/38297319379)); el release completo tarda ~37–42 min. Esas suites quedaron particionadas por #223; desde #239 corren en `windows-shards` sobre los dos runners de Windows.
+**Costo:** el release espera a toda la matriz (antes de 2026-12-25, también al job `windows-shards`). En la [primera CI del shard](https://github.com/Kodria/agentic-workflow/actions/runs/35808870550), los siete jobs pasaron y el más lento tardó 16m27s, frente a 20m53s antes de separar las dos suites. **Medición 2026-10-18 (retro de #217):** con las suites del Change Record el job ARM de la matriz volvió a ser el camino crítico, con 36m44s y 36m19s en los releases [155](https://github.com/Kodria/agentic-workflow/actions/runs/39064678501) y [156](https://github.com/Kodria/agentic-workflow/actions/runs/39082751788) (remainder ~32 min, frente a 14m12s en el [153](https://github.com/Kodria/agentic-workflow/actions/runs/38297319379)); el release completo tarda ~37–42 min. Esas suites quedaron particionadas por #223; desde #239 corren en `windows-shards` sobre los dos runners de Windows.
 
 ---
 
@@ -630,6 +633,8 @@ fingerprints) o un `.awm/` bare ignora la config que el equipo necesita.
 
 ## D-025
 
+*El reuse de cache que esta decisión permitía quedó derogado por [D-027](#d-027).*
+
 **Ciclo `--slice` + `closureOnly`: DONE de slice usa `--slice`; QA / docs / finish / Change Record exigen full gate.**
 
 `awm sensors run --slice` corre todo sensor seleccionado habilitado y aplicable cuyo `closureOnly` efectivo no sea true, y omite los `closureOnly` (típicamente `mutation`). Eso acorta el loop de implementación sin cobrar el trabajo de cierre en cada slice. El full gate (sin `--slice`) sigue siendo el único camino que escribe un receipt de Change Record y el que cierran QA, docs y finishing.
@@ -645,6 +650,8 @@ fingerprints) o un `.awm/` bare ignora la config que el equipo necesita.
 
 ## D-026
 
+*La cache de resultados (scoped y full) quedó derogada por [D-027](#d-027); el resto sigue vigente.*
+
 **`sliceCommand` estructurado extiende D-025; cache scoped ⟂ full; full gate sigue siendo la única evidencia de Change Record / finish; findings deferred exigen consumo QA vía ledger.**
 
 D-025 definió el ciclo `--slice` + `closureOnly` (omitir sensores caros en el loop de slice). Esta decisión añade el opt-in estructurado `sliceCommand` (misma forma que `changedCommand` / `fileInput`) para correr un comando con alcance de archivos del slice en vez de omitir el sensor; aísla la cache scoped de la full; introduce receipts `MechanicalRunEvidence` vía `awm evidence run` / `verify` (distintos de `CycleEvidenceV1`); y da al ledger estado deferred/resolved con `id` estable para que QA consuma findings aplazados sin inventar un segundo store. El contrato es agnóstico de herramienta: fixtures pueden usar un stub; no se fija un mutator ni un lenguaje concreto.
@@ -657,3 +664,18 @@ D-025 definió el ciclo `--slice` + `closureOnly` (omitir sensores caros en el l
 - Findings de review deferred van al ledger (`--deferred`, `resolve --id`, `list --deferred-open`); QA debe consumir deferred-open vía ese estado (política registry); el CLI no escribe `awm-qa-complete`.
 
 **Si esto se revierte:** o se vuelve a omitir siempre el sensor caro en cada slice (sin opt-in scoped), o un pass scoped / evidencia parcial se aceptaría como cierre — ambos rompen #246 / RF-6.4 y el aislamiento RF-2.2.
+
+## D-027
+
+**Ningún resultado ya medido satisface una solicitud nueva: se quita la cache de resultados de sensores.**
+
+El CLI no puede enumerar todo lo que lee una herramienta (configuración que importa o extiende, archivos ignorados, instalaciones, entorno, servicios). Un digest sobre los `inputs` declarados podía dar por válido un resultado que ya no lo era. Enmienda del 24-12-2026 al diseño [`quality-evidence`](plans/2026-12-23-quality-evidence-design.md).
+
+**Implica:**
+- Cada `awm sensors run` y cada `awm evidence run` ejecuta; la salida de cada sensor dice en `reuse` por qué (`unknown-inputs`, o `deferred` si no corrió). `--no-cache` se acepta sin efecto. `evidence verify` → `match` dice que el recibo corresponde, no que sirva como corrida nueva.
+- `inputs` se sigue aceptando en packs y manifiestos, pero no habilita reuse.
+- Los receipts nuevos son schema `1`; los schema `2` se leen y sus mediciones no dan nada. Todo cambio posterior al commit verificado fuera de `docs/changes/` es tardío, documentación incluida (fuera de un ciclo de calidad).
+- Costo aceptado: `mutation` y demás sensores caros ya no salen gratis en una segunda corrida del full gate. `--slice` (D-025, D-026) sigue siendo la forma de acortar el loop.
+
+**Si esto se revierte:** vuelve la posibilidad de certificar un commit con un resultado medido sobre otro contenido.
+

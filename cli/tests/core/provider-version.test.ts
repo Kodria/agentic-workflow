@@ -3,7 +3,7 @@ import { assertProviderSupported } from '../../src/core/provider-version';
 describe('assertProviderSupported', () => {
     it('accepts the current stable Codex line', () => {
         const exec = jest.fn(() => Buffer.from('codex-cli 0.145.0\n'));
-        expect(assertProviderSupported('codex', exec)).toEqual({
+        expect(assertProviderSupported('codex', exec, { platform: 'linux' })).toEqual({
             provider: 'codex',
             version: '0.145.0',
         });
@@ -13,21 +13,26 @@ describe('assertProviderSupported', () => {
     // Regression: npm installs `codex` as `codex.cmd` on Windows, and
     // execFileSync can't CreateProcess a `.cmd` shim without a shell — it threw
     // ENOENT here even on a machine where `codex --version` worked fine typed
-    // directly. `provider.versionCommand` is hardcoded first-party config
-    // (providers/index.ts), never attacker-controlled, so `shell: true` here
-    // carries none of the injection risk core/paths.ts's resolveOnPath was
-    // built to avoid for sensors.json's user/registry-supplied `cmd`.
+    // directly. The shim is named by its full path, so the checkout this runs in
+    // cannot supply a `codex.cmd` of its own (core/program-path.ts).
     describe('on native Windows', () => {
         const realPlatform = process.platform;
         afterEach(() => {
             Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
         });
+        const installed = (file: string) => ({
+            env: { PATH: 'C:\\npm', SystemRoot: 'C:\\Windows' },
+            isFile: (candidate: string) => candidate.toLowerCase() === `c:\\npm\\${file}`,
+        });
 
-        it('runs the version probe through a shell so the .cmd shim resolves', () => {
+        it('runs the version probe through the System32 shell, naming the .cmd shim by its full path', () => {
             Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
             const exec = jest.fn(() => Buffer.from('codex-cli 0.145.0\n'));
-            assertProviderSupported('codex', exec);
-            expect(exec).toHaveBeenCalledWith('codex', ['--version'], expect.objectContaining({ shell: true }));
+            assertProviderSupported('codex', exec, installed('codex.cmd'));
+            expect(exec).toHaveBeenCalledWith('"C:\\npm\\codex.cmd" --version', [], expect.objectContaining({
+                shell: 'C:\\Windows\\System32\\cmd.exe',
+                env: expect.objectContaining({ NoDefaultCurrentDirectoryInExePath: '1' }),
+            }));
         });
 
         it('does not use a shell on non-Windows platforms', () => {
@@ -44,13 +49,13 @@ describe('assertProviderSupported', () => {
         // ENOENT anywhere. windows-latest CI (no codex installed) caught this:
         // it started reporting "version probe failed" instead of "not
         // installed" the first time shell:true shipped without this branch.
-        it('still reports "not installed" when the shell itself says the command is unknown', () => {
+        it('still reports "not installed" when the shell itself says what the shim needs is unknown', () => {
             Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
             const shellNotFound = Object.assign(new Error('Command failed: codex --version'), {
                 status: 1,
-                stderr: Buffer.from("'codex' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n"),
+                stderr: Buffer.from("'node' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n"),
             });
-            expect(() => assertProviderSupported('codex', () => { throw shellNotFound; }))
+            expect(() => assertProviderSupported('codex', () => { throw shellNotFound; }, installed('codex.cmd')))
                 .toThrow('Codex is not installed or not available on PATH');
         });
     });
@@ -107,7 +112,7 @@ describe('assertProviderSupported', () => {
 
     it('accepts the Cursor date-based agent line (Plan C)', () => {
         const exec = jest.fn(() => Buffer.from('2026.09.26-dd393fe\n'));
-        expect(assertProviderSupported('cursor', exec)).toEqual({
+        expect(assertProviderSupported('cursor', exec, { platform: 'linux' })).toEqual({
             provider: 'cursor',
             version: '2026.09.26',
         });

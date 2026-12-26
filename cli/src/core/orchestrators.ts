@@ -8,8 +8,12 @@
 // entre al framework (R1.3, R5.3).
 import fs from 'fs';
 import path from 'path';
-import { REGISTRY_MANIFEST_NAME, assertRegularRegistryFile, contentRoots, listRegistries } from './registries';
-import { discoverSkills } from './discovery';
+import {
+    REGISTRY_MANIFEST_NAME, assertRegularRegistryFile, contentRoots, isSafeRegistryRoot, listRegistries,
+    readRegistryDocument, registryNameForPath,
+} from './registries';
+import { discoverSkills, type SkillArtifact } from './discovery';
+import { composeFlowIndex, type FlowIndex, type FlowSource } from './process/flow-index';
 import { sanitizeDeclaredField, sanitizeDiagnosticText, stripControlChars } from './text';
 
 export interface DeclaredOrchestrator {
@@ -31,24 +35,61 @@ const ALLOWED_FIELDS = ['name', 'appliesWhen', 'terminatesTo'] as const;
 // unbounded string here would let a crafted registry bloat/DoS that context.
 const MAX_FIELD_LENGTH = 500;
 
-function discoverDeclaredSkillNames(): { names: Set<string>; diagnostics: string[] } {
-    let names = new Set<string>();
+/** Skills efectivas (con overrides aplicados) de las raíces que no colisionan. */
+function discoverInstalledSkills(purpose: string): { skills: SkillArtifact[]; diagnostics: string[] } {
+    let skills: SkillArtifact[] = [];
     const diagnostics: string[] = [];
     const acceptedRoots: string[] = [];
 
     for (const root of contentRoots()) {
         try {
             // Admit the entire root only after global collision/override resolution succeeds.
-            const skills = discoverSkills([...acceptedRoots, root]);
-            names = new Set(skills.map((skill) => skill.name));
+            skills = discoverSkills([...acceptedRoots, root]);
             acceptedRoots.push(root);
         } catch (e) {
             const message = e instanceof Error ? e.message : String(e);
-            diagnostics.push(`${sanitizeDiagnosticText(root)}: orchestrator skill discovery unavailable (${sanitizeDiagnosticText(message)})`);
+            diagnostics.push(`${sanitizeDiagnosticText(root)}: ${purpose} skill discovery unavailable (${sanitizeDiagnosticText(message)})`);
         }
     }
 
-    return { names, diagnostics };
+    return { skills, diagnostics };
+}
+
+/**
+ * Índice de flujos `AWM:FLOW v1` de las skills instaladas. Nunca lanza: una fuente
+ * no disponible o rota se diagnostica y sus flujos quedan fuera (`unknown` al
+ * seleccionarlos). Las etiquetas de origen son `<registry>/skills/<skill>`.
+ */
+export function collectFlowIndex(): FlowIndex {
+    const sources: FlowSource[] = [];
+    const diagnostics: string[] = [];
+    // Una fuente presente que no se puede leer o admitir podría declarar otra
+    // revisión de cualquier flujo; un registry no clonado no instaló nada.
+    let unavailable = false;
+    try {
+        for (const registry of listRegistries()) {
+            if (!isSafeRegistryRoot(registry.contentRoot)) {
+                diagnostics.push(`flow source unavailable: registry "${registry.name}" is missing or unsafe`);
+                unavailable ||= fs.existsSync(registry.contentRoot);
+            }
+        }
+        const installed = discoverInstalledSkills('flow');
+        diagnostics.push(...installed.diagnostics);
+        unavailable ||= installed.diagnostics.length > 0;
+        for (const skill of installed.skills) {
+            const label = `${registryNameForPath(skill.path) ?? 'unknown'}/skills/${skill.name}`;
+            try {
+                sources.push({ source: sanitizeDiagnosticText(label).slice(0, 256), text: readRegistryDocument(path.join(skill.path, 'SKILL.md')) });
+            } catch (e) {
+                diagnostics.push(`${label}: flow source unavailable (${e instanceof Error ? e.message : String(e)})`);
+                unavailable = true;
+            }
+        }
+    } catch (e) {
+        diagnostics.push(`flow sources unavailable (${e instanceof Error ? e.message : String(e)})`);
+        unavailable = true;
+    }
+    return composeFlowIndex(sources, diagnostics, unavailable);
 }
 
 export function readDeclaredOrchestrators(root: string): DeclaredOrchestratorsResult {
@@ -157,7 +198,8 @@ export function readDeclaredOrchestrators(root: string): DeclaredOrchestratorsRe
 export function collectDeclaredOrchestrators(): { declared: DeclaredOrchestrator[]; diagnostics: string[]; droppedNames: string[] } {
     const declared: DeclaredOrchestrator[] = [];
     const droppedNames: string[] = [];
-    const { names: availableSkillNames, diagnostics } = discoverDeclaredSkillNames();
+    const { skills, diagnostics } = discoverInstalledSkills('orchestrator');
+    const availableSkillNames = new Set(skills.map((skill) => skill.name));
     const seenNames = new Set<string>();
     const seenSanitizedNames = new Set<string>();
     for (const reg of listRegistries()) {

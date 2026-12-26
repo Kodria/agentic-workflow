@@ -10,12 +10,20 @@ import os from 'os';
 import path from 'path';
 import childProcess, { execFileSync } from 'child_process';
 import { Command } from 'commander';
-import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, type TestRepo } from './helpers';
-import { allowsUnmeasuredRelaxation, buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
+import { cloneRepo, makeHiddenSubmodule, makeRepo, posixOnly, spyOnGit, type TestRepo } from './helpers';
+import { diskDivergence } from '../../../src/core/changes/disk';
+import { buildReceipt, captureReceiptPrecondition, computeReceiptDigest, finalizeReceipt, finalizeRunReceipt, isFullSelection, isRootManifest, readReceipt, sensorPairs, writeReceipt, type SensorReceipt, type SensorReceiptV2 } from '../../../src/core/changes/receipt';
+import { runChangeNew, runChangeValidate } from '../../../src/commands/change';
+import { PENDING_MARKER } from '../../../src/core/changes/types';
+import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
+import { sealCycle } from '../../../src/core/evidence/approval';
+import { accreditReviews, installRegistry, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
+import { check, openOptions } from '../../helpers/audit-fixture';
 import { registerSensorsCommand } from '../../../src/commands/sensors/index';
 import { runSensors, findManifestDir, shouldRun } from '../../../src/commands/sensors/run';
 import { resolveSensorProject } from '../../../src/commands/sensors/project';
 import { exitCodeForVerdict } from '../../../src/commands/sensors/verdict';
+import { programName } from '../../helpers/program-name';
 
 const ENV_KEYS = ['HOME', 'AWM_HOME', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'];
 const ORIGINAL = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -103,7 +111,7 @@ describe('receipt', () => {
     test('R2.3 the receipt carries schema, commit, ranAt, cliVersion and overall from the run', () => {
         const head = g('rev-parse', 'HEAD');
         const r = buildReceipt({ commit: head, ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0', output: { overall: 'fail', sensors: [{ name: 'lint', status: 'fail', errors: [] }] } as never });
-        expect(r).toMatchObject({ schema: 2, commit: head, ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0', overall: 'fail', sensors: { lint: 'fail' } });
+        expect(r).toMatchObject({ schema: 1, commit: head, ranAt: '2026-10-17T10:00:00.000Z', cliVersion: '9.20.0', overall: 'fail', sensors: { lint: 'fail' } });
     });
     posixOnly('R2.1 a receipt replacing an existing 0666 file ends with mode 0600', () => {
         const head = g('rev-parse', 'HEAD');
@@ -124,6 +132,123 @@ describe('receipt', () => {
     posixOnly('R2.1 the receipt directory is 0700', () => {
         writeValid();
         expect(fs.statSync(path.join(root, '.awm', 'sensors', 'runs')).mode & 0o777).toBe(0o700);
+    });
+    const hidden = {
+        'a real sparse checkout': () => {
+            repo.commit({ 'kept/k.txt': 'k', 'left-out/out.txt': 'o' }, 'feat: tree');
+            g('sparse-checkout', 'init', '--cone');
+            g('sparse-checkout', 'set', 'kept');
+            expect(fs.existsSync(path.join(root, 'left-out', 'out.txt'))).toBe(false);
+        },
+        'a file removed behind skip-worktree': () => { g('update-index', '--skip-worktree', 'a.txt'); fs.rmSync(path.join(root, 'a.txt')); },
+        'an edit behind skip-worktree': () => { g('update-index', '--skip-worktree', 'a.txt'); fs.writeFileSync(path.join(root, 'a.txt'), 'b'); },
+        'an edit behind assume-unchanged': () => { g('update-index', '--assume-unchanged', 'a.txt'); fs.writeFileSync(path.join(root, 'a.txt'), 'b'); },
+    };
+    // Parity with the released CLI: with no protocol, the receipt follows what Git reports as clean.
+    test.each(Object.keys(hidden) as Array<keyof typeof hidden>)('without the quality protocol, %s still gets its receipt', (name) => {
+        hidden[name]();
+        const pre = captureReceiptPrecondition(root);
+
+        expect(finalizeReceipt(pre, output as never)).toBe('');
+        expect(readReceipt(root, g('rev-parse', 'HEAD')).ok).toBe(true);
+    });
+    test('without the quality protocol, change new works on a sparse checkout', () => {
+        g('checkout', '-q', '-b', 'feat/x');
+        hidden['a real sparse checkout']();
+
+        expect(finalizeReceipt(captureReceiptPrecondition(root), output as never)).toBe('');
+        expect(runChangeNew(root, 'rec', {}, { now: () => new Date('2026-10-17T12:00:00.000Z') })).toMatchObject({ code: 0 });
+    });
+    describe('where the quality protocol applies', () => {
+        beforeEach(() => { installRegistry(repo); });
+        // The home is shared by every copy of the template repository.
+        afterEach(() => {
+            for (const name of ['registries.json', 'registries']) fs.rmSync(path.join(process.env.AWM_HOME!, name), { recursive: true, force: true });
+        });
+
+        test.each(Object.keys(hidden) as Array<keyof typeof hidden>)('%s gets no receipt, before the run or during it', (name) => {
+            if (name === 'a real sparse checkout') repo.commit({ 'left-out/out.txt': 'o' }, 'feat: tree');
+            const before = captureReceiptPrecondition(root);
+            expect(before.eligible).toBe(true);
+            hidden[name]();
+
+            expect(g('status', '--porcelain', '--untracked-files=no')).toBe('');
+            expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
+            expect(finalizeReceipt({ ...before, commit: g('rev-parse', 'HEAD') } as typeof before, output as never)).toContain('told not to check');
+            expect(readReceipt(root, g('rev-parse', 'HEAD')).ok).toBe(false);
+        });
+        test('the refusal tells files that differ from files that are not there, and what to do with each', () => {
+            repo.commit({ 'kept/k.txt': 'k', 'left-out/out.txt': 'o' }, 'feat: tree');
+            g('sparse-checkout', 'init', '--cone');
+            g('sparse-checkout', 'set', 'kept');
+            // Git drops skip-worktree from a present file in a sparse checkout: the other flag hides the edit here.
+            g('update-index', '--assume-unchanged', 'a.txt');
+            fs.writeFileSync(path.join(root, 'a.txt'), 'b');
+
+            const note = finalizeReceipt(captureReceiptPrecondition(root), output as never);
+
+            expect(note).toMatch(/differ from HEAD: a\.txt \(.*--no-skip-worktree.*\)\..*not on disk: left-out\/out\.txt \(.*git sparse-checkout disable.*\)\./);
+            expect(note.slice(0, -1)).not.toContain('\n');
+            g('sparse-checkout', 'disable');
+            g('update-index', '--no-assume-unchanged', 'a.txt');
+            g('checkout', '--', 'a.txt');
+            expect(captureReceiptPrecondition(root).eligible).toBe(true);
+        });
+        test('a long list of hidden files is named in part and counted', () => {
+            const files = Object.fromEntries(Array.from({ length: 8 }, (_unused, index) => [`many/f${index}.txt`, 'x']));
+            repo.commit(files, 'feat: many');
+            for (const file of Object.keys(files)) { g('update-index', '--skip-worktree', file); fs.rmSync(path.join(root, file)); }
+
+            expect(captureReceiptPrecondition(root)).toMatchObject({ reason: expect.stringContaining('many/f4.txt and 3 more (') });
+        });
+        test.each(['sha1', 'sha256'])('a flagged file that holds its blob with CRLF line ends is faithful (%s objects)', (format) => {
+            const other = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-fmt-'));
+            try {
+                const git = (...args: string[]) => execFileSync('git', args, { cwd: other, env: gitEnv(), encoding: 'utf8' });
+                git('init', '-q', `--object-format=${format}`);
+                fs.writeFileSync(path.join(other, 'a.txt'), 'one\ntwo\n');
+                git('add', 'a.txt');
+                git('commit', '-q', '-m', 'a');
+                git('update-index', '--skip-worktree', 'a.txt');
+                fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\ntwo\r\n');
+                expect(captureReceiptPrecondition(other).eligible).toBe(true);
+
+                fs.writeFileSync(path.join(other, 'a.txt'), 'one\r\nthree\r\n');
+
+                expect(captureReceiptPrecondition(other)).toMatchObject({ eligible: false, reason: expect.stringContaining('told not to check') });
+            } finally {
+                fs.rmSync(other, { recursive: true, force: true });
+            }
+        });
+        test('a checkout with no index flag is not listed tree by tree', () => {
+            const spy = spyOnGit();
+            try {
+                expect(captureReceiptPrecondition(root).eligible).toBe(true);
+                expect(spy.calls.filter((args) => args.includes('ls-tree'))).toEqual([]);
+            } finally { spy.restore(); }
+        });
+        test('a listing Git cannot give is named as such, not as a hidden change', () => {
+            g('update-index', '--skip-worktree', 'a.txt');
+            const spy = spyOnGit((args) => { if (args.includes('ls-tree')) throw Object.assign(new Error('spawn'), { code: 'ENOBUFS' }); });
+            try {
+                const pre = captureReceiptPrecondition(root);
+                expect(pre).toMatchObject({ eligible: false, reason: expect.stringContaining('could not compare the disk with HEAD') });
+                expect(pre).toMatchObject({ reason: expect.stringContaining('ENOBUFS') });
+            } finally { spy.restore(); }
+        });
+        test('an index flag over a file that still holds the commit does not withhold the receipt', () => {
+            g('update-index', '--skip-worktree', 'a.txt');
+            expect(captureReceiptPrecondition(root).eligible).toBe(true);
+        });
+    });
+    test('a tree whose listing exceeds 16 MiB is still compared', () => {
+        const blob = g('rev-parse', 'HEAD:a.txt');
+        const entries = Array.from({ length: 80_000 }, (_unused, index) => `100644 ${blob}\td/${'x'.repeat(200)}${index}\n`).join('');
+        repo.gitInput(entries, 'update-index', '--add', '--index-info');
+        g('commit', '-q', '-m', 'chore: many');
+        g('update-index', '--skip-worktree', 'a.txt');
+
+        expect(diskDivergence(root, g('rev-parse', 'HEAD'), { flaggedOnly: true })).toEqual({ changed: [], absent: [] });
     });
     describe('R2.2b receipt hygiene: a receipt can never be committed by git add -A', () => {
         const ignoreFile = () => path.join(root, '.awm', 'sensors', 'runs', '.gitignore');
@@ -346,7 +471,7 @@ describe('receipt', () => {
         const failStatusWith = (code: string) => {
             const real = childProcess.execFileSync;
             spy = jest.spyOn(childProcess, 'execFileSync').mockImplementation(((cmd: string, args: string[], opts: Record<string, unknown>) => {
-                if (cmd === 'git' && args[0] === 'status') { throw Object.assign(new Error(`spawnSync git ${code}`), { code }); }
+                if (programName(cmd) === 'git' && args[0] === 'status') { throw Object.assign(new Error(`spawnSync git ${code}`), { code }); }
                 return (real as (...a: unknown[]) => unknown)(cmd, args, opts);
             }) as never);
         };
@@ -867,47 +992,11 @@ describe('sensors run wiring (R2.2, R2.4)', () => {
         });
     });
 
-    test('RF-4.2/4.4: all-cached clean full gate still writes a HEAD receipt (digest is authority)', async () => {
+    test('RF-4.2: a clean full gate writes a strict HEAD receipt for results that reuse nothing', async () => {
+        const reuse = { reusable: false, reason: 'unknown-inputs', detail: 'inputs-not-enumerable' };
         (runSensors as jest.Mock).mockResolvedValue({
             overall: 'pass',
-            sensors: [
-                {
-                    name: 'lint',
-                    status: 'pass',
-                    errors: [],
-                    cached: true,
-                    cacheProvenance: {
-                        originCommit: 'c'.repeat(40),
-                        originDirty: false,
-                        inputDigest: `sha256:${'d'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                    },
-                    measurement: {
-                        inputs: ['src/**/*.ts'],
-                        packageRootRel: '',
-                        inputDigest: `sha256:${'d'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                        measuredPaths: ['a.txt', '.awm/sensors.json'],
-                    },
-                },
-                {
-                    name: 'a-typecheck',
-                    status: 'pass',
-                    errors: [],
-                    cached: true,
-                    cacheProvenance: {
-                        inputDigest: `sha256:${'f'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                    },
-                    measurement: {
-                        inputs: ['src/**/*.ts'],
-                        packageRootRel: '',
-                        inputDigest: `sha256:${'f'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'e'.repeat(64)}`,
-                        measuredPaths: ['a.txt', '.awm/sensors.json'],
-                    },
-                },
-            ],
+            sensors: [{ name: 'lint', status: 'pass', errors: [], reuse }, { name: 'a-typecheck', status: 'pass', errors: [], reuse }],
             manifestPath: rootManifest(),
         });
         await runCli();
@@ -917,50 +1006,51 @@ describe('sensors run wiring (R2.2, R2.4)', () => {
         const read = readReceipt(root, head);
         expect(read.ok).toBe(true);
         if (!read.ok) return;
-        expect(read.receipt.schema).toBe(2);
+        expect(read.receipt.schema).toBe(1);
         expect(read.receipt.sensors).toEqual({ 'a-typecheck': 'pass', lint: 'pass' });
     });
 });
 
-describe('RF-4.3 receipt schema 2', () => {
-    test('buildReceipt writes schema 2 with measurements and alwaysMeasuredPaths including baseline', () => {
+describe('receipt schemas: new receipts are strict, older ones stay readable', () => {
+    test('buildReceipt writes schema 1, the form every CLI version judges strictly, and records nothing a run claims to have measured', () => {
         const head = g('rev-parse', 'HEAD');
+        const measurement = {
+            inputs: ['src/**/*.ts'], packageRootRel: '', inputDigest: `sha256:${'1'.repeat(64)}`,
+            sensorFingerprint: `sha256:${'2'.repeat(64)}`, measuredPaths: ['src/a.ts'],
+        };
         const r = buildReceipt({
             commit: head,
             ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '9.21.0',
-            output: {
-                overall: 'pass',
-                sensors: [{
-                    name: 'lint',
-                    status: 'pass',
-                    errors: [],
-                    measurement: {
-                        inputs: ['src/**/*.ts'],
-                        packageRootRel: '',
-                        inputDigest: `sha256:${'1'.repeat(64)}`,
-                        sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                        measuredPaths: ['src/a.ts', '.awm/sensors.json', 'package-lock.json'],
-                    },
-                }],
-            } as never,
-            alwaysMeasuredPaths: ['.awm/sensors.json', '.awm/sensors.baseline.json', 'package-lock.json'],
+            cliVersion: '9.25.0',
+            output: { overall: 'pass', sensors: [{ name: 'lint', status: 'pass', errors: [], measurement }] } as never,
         });
-        expect(r.schema).toBe(2);
+        expect(Object.keys(r).sort()).toEqual(['cliVersion', 'commit', 'digest', 'overall', 'ranAt', 'schema', 'sensors']);
+        expect(r.schema).toBe(1);
         expect(r.sensors).toEqual({ lint: 'pass' });
-        const v2 = r as SensorReceiptV2;
-        expect(v2.measurements).toEqual({
-            lint: {
-                inputs: ['src/**/*.ts'],
-                packageRootRel: '',
-                inputDigest: `sha256:${'1'.repeat(64)}`,
-                sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                measuredPaths: ['.awm/sensors.json', 'package-lock.json', 'src/a.ts'],
+        writeReceipt(root, r);
+        expect(readReceipt(root, head)).toEqual({ ok: true, receipt: r });
+    });
+
+    test('a schema-2 receipt written by an earlier CLI is still read back intact', () => {
+        const head = g('rev-parse', 'HEAD');
+        const body = {
+            schema: 2 as const,
+            commit: head,
+            ranAt: '2026-10-17T10:00:00.000Z',
+            cliVersion: '9.24.3',
+            overall: 'pass' as const,
+            sensors: { lint: 'pass' as const },
+            measurements: {
+                lint: {
+                    inputs: ['src/**/*.ts'], packageRootRel: '', inputDigest: `sha256:${'1'.repeat(64)}`,
+                    sensorFingerprint: `sha256:${'2'.repeat(64)}`, measuredPaths: ['src/a.ts'],
+                },
             },
-        });
-        expect(v2.alwaysMeasuredPaths).toEqual(['.awm/sensors.baseline.json', '.awm/sensors.json', 'package-lock.json']);
-        expect(v2.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-        expect(readReceipt(root, (() => { writeReceipt(root, r); return head; })()).ok).toBe(true);
+            alwaysMeasuredPaths: ['.awm/sensors.baseline.json'],
+        };
+        const receipt = { ...body, digest: computeReceiptDigest(body) };
+        writeReceipt(root, receipt);
+        expect(readReceipt(root, head)).toEqual({ ok: true, receipt });
     });
 
     test('schema 1 receipts remain readable', () => {
@@ -1011,56 +1101,6 @@ describe('RF-4.3 receipt schema 2', () => {
         };
         expect(computeReceiptDigest(measuredChanged)).not.toBe(d);
         expect(computeReceiptDigest(alwaysChanged)).not.toBe(d);
-    });
-
-    test('RF-4.6 helper: relaxation only when every recorded sensor has authored inputs', () => {
-        expect(allowsUnmeasuredRelaxation({
-            schema: 2,
-            commit: 'a'.repeat(40),
-            ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '1',
-            overall: 'pass',
-            sensors: { lint: 'pass', test: 'pass' },
-            measurements: {
-                lint: {
-                    inputs: ['src/**'],
-                    packageRootRel: '',
-                    inputDigest: `sha256:${'1'.repeat(64)}`,
-                    sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                    measuredPaths: ['src/a.ts'],
-                },
-            },
-            alwaysMeasuredPaths: [],
-            digest: 'sha256:' + '0'.repeat(64),
-        })).toBe(false);
-        expect(allowsUnmeasuredRelaxation({
-            schema: 2,
-            commit: 'a'.repeat(40),
-            ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '1',
-            overall: 'pass',
-            sensors: { lint: 'pass' },
-            measurements: {
-                lint: {
-                    inputs: ['src/**'],
-                    packageRootRel: '',
-                    inputDigest: `sha256:${'1'.repeat(64)}`,
-                    sensorFingerprint: `sha256:${'2'.repeat(64)}`,
-                    measuredPaths: ['src/a.ts'],
-                },
-            },
-            alwaysMeasuredPaths: ['.awm/sensors.baseline.json'],
-            digest: 'sha256:' + '0'.repeat(64),
-        })).toBe(true);
-        expect(allowsUnmeasuredRelaxation({
-            schema: 1,
-            commit: 'a'.repeat(40),
-            ranAt: '2026-10-17T10:00:00.000Z',
-            cliVersion: '1',
-            overall: 'pass',
-            sensors: { lint: 'pass' },
-            digest: 'sha256:' + '0'.repeat(64),
-        })).toBe(false);
     });
 
     test('readReceipt rejects schema-2 measurements with unsorted measuredPaths or malformed measurement shapes', () => {
@@ -1170,5 +1210,175 @@ describe('isRootManifest high-bit inode identity (RF-1.7)', () => {
         } finally {
             fs.rmSync(tmp, { recursive: true, force: true });
         }
+    });
+});
+
+describe('strict late commit (VAL-05): a receipt certifies the verified commit and nothing after it', () => {
+    const now = () => new Date('2026-10-17T12:00:00.000Z');
+    const REL = 'docs/changes/2026-10-17-rec.md';
+    /** A feature branch with a record created over `receipt` for its verified commit, filled and committed. */
+    const recordOver = (receipt: (head: string) => SensorReceipt): void => {
+        g('checkout', '-q', '-b', 'feat/x');
+        repo.commit({ 'src/a.ts': 'export const a = 1;\n' }, 'feat(changes): a');
+        writeReceipt(root, receipt(g('rev-parse', 'HEAD')));
+        expect(runChangeNew(root, 'rec', {}, { now }).code).toBe(0);
+        const file = path.join(root, ...REL.split('/'));
+        repo.commit({ [REL]: fs.readFileSync(file, 'utf8').split(PENDING_MARKER).join('filled') }, 'docs(changes): rec');
+    };
+    const current = (head: string): SensorReceipt => buildReceipt({
+        commit: head, ranAt: '2026-10-17T11:00:00.000Z', cliVersion: '9.25.0',
+        output: { overall: 'pass', sensors: [{ name: 'lint', status: 'pass', errors: [] }] } as never,
+    });
+    /** What an earlier CLI wrote when every sensor declared inputs: the form that used to relax late paths. */
+    const measured = (head: string): SensorReceipt => {
+        const body = {
+            schema: 2 as const, commit: head, ranAt: '2026-10-17T11:00:00.000Z', cliVersion: '9.24.3',
+            overall: 'pass' as const, sensors: { lint: 'pass' as const },
+            measurements: {
+                lint: {
+                    inputs: ['src/**/*.ts'], packageRootRel: '', inputDigest: `sha256:${'1'.repeat(64)}`,
+                    sensorFingerprint: `sha256:${'2'.repeat(64)}`, measuredPaths: ['src/a.ts'],
+                },
+            },
+            alwaysMeasuredPaths: ['.awm/sensors.baseline.json'],
+        };
+        return { ...body, digest: computeReceiptDigest(body) };
+    };
+    const validate = () => {
+        const result = runChangeValidate(root, undefined, { json: true });
+        const report = JSON.parse(result.stdout) as { state: string; records: Array<{ diagnostics: Array<{ code: string; message: string }> }> };
+        const late = report.records[0].diagnostics.filter((d) => d.code === 'code-changed-after-verification');
+        return { state: report.state, lateAfterVerified: late.map((d) => d.message).join('\n') };
+    };
+
+    describe.each([['a current receipt', current], ['a receipt carrying measurements', measured]])('%s', (_name, receipt) => {
+        test('the record itself, committed after the run, is not late', () => {
+            recordOver(receipt);
+            expect(validate()).toEqual({ state: 'valid', lateAfterVerified: '' });
+        });
+
+        test.each([
+            ['a file outside every declared pattern', 'banned.json'],
+            ['documentation', 'README.md'],
+            ['the audit log', 'docs/awm/audit/run.jsonl'],
+            ['a file next to the records', 'docs/changes-notes.md'],
+        ])('%s voids it', (_what, late) => {
+            recordOver(receipt);
+            repo.commit({ [late]: '{}\n' }, 'chore: late');
+            const { state, lateAfterVerified } = validate();
+            expect(state).toBe('invalid');
+            expect(lateAfterVerified).toContain(late);
+        });
+    });
+});
+
+describe('an unfinished run certifies nothing (CAC-03)', () => {
+    test('a pass left by suppressing the findings of a cut-short run gets no receipt', () => {
+        const pre = captureReceiptPrecondition(root);
+        const cutShort = {
+            overall: 'pass' as const,
+            manifestPath: output.manifestPath,
+            sensors: [{ name: 'lint', status: 'pass' as const, errors: [], incomplete: 'timeout after 1ms', baselineCount: 1 }],
+        };
+        expect(finalizeRunReceipt(pre, cutShort)).toMatch(/did not finish/);
+        expect(readReceipt(root, g('rev-parse', 'HEAD'))).toEqual({ ok: false, code: 'receipt-missing' });
+    });
+});
+
+
+// S9: the run record grows while the cycle runs; it must not withhold the receipt of its own commit.
+describe('the appends of the current run do not withhold a receipt', () => {
+    const append = (runId: string) => appendRunEvents(root, runId, 'cli', [check(crypto.randomUUID())]);
+    const run = (): string => {
+        const { runId } = openRun(root, openOptions());
+        bindRun(root, runId, '.');
+        g('add', '-A');
+        g('commit', '-q', '-m', 'docs: audit');
+        return runId;
+    };
+
+    test('before the run, during it, and after it', () => {
+        const runId = run();
+        append(runId);
+        const pre = captureReceiptPrecondition(root);
+        expect(pre).toMatchObject({ eligible: true });
+        append(runId);
+        expect(finalizeReceipt(pre, output)).toBe('');
+    });
+
+    test('a hand edit of that file still withholds it', () => {
+        const runId = run();
+        fs.appendFileSync(path.join(root, 'docs', 'awm', 'audit', `${runId}.jsonl`), '{"foreign":true}\n');
+        expect(captureReceiptPrecondition(root)).toMatchObject({ eligible: false });
+    });
+});
+
+// S9 (design 6.1): a certified seal consumes the complete receipt of this commit, produced under this run.
+describe('bound approval: the certified seal consumes the receipt of its own run', () => {
+    let native: NativeRepo;
+    const manifest = (args: string[]) => JSON.stringify({
+        schemaVersion: 3, mode: 'project-sensors',
+        sensors: { check: { source: 'project', enabled: true, command: { executable: 'node', resolution: 'path', args }, fast: true } },
+    });
+    const commitManifest = (command: string[]): void => {
+        fs.mkdirSync(path.join(native.root, '.awm'), { recursive: true });
+        fs.writeFileSync(path.join(native.root, '.awm', 'sensors.json'), manifest(command));
+        native.git('add', '-f', '.awm/sensors.json');
+        native.git('add', '-A');
+        native.git('commit', '-q', '--allow-empty', '-m', 'chore: sensors');
+    };
+    const sensors = () => runCli(['sensors', 'run'], native.root);
+    const seal = () => sealCycle(native.root, native.runId);
+    beforeEach(() => { native = makeNativeRepo(); commitManifest(['--version']); });
+    afterEach(() => { native.cleanup(); });
+
+    test('no receipt for this commit, no seal', () => {
+        accreditReviews(native.root, native.runId);
+        expect(seal()).toEqual({ status: 'rejected', reasons: ['sensors-receipt-missing'], details: expect.any(Array) });
+    });
+
+    test('a run that negotiated the protocol keeps refusing hidden files once the registry is gone', () => {
+        native.cleanup();
+        const negotiated = makeNativeRepo({ negotiated: true });
+        native = negotiated;
+        negotiated.registry!.remove();
+        native.git('update-index', '--skip-worktree', 'README.md');
+        fs.writeFileSync(path.join(native.root, 'README.md'), 'hidden');
+
+        expect(captureReceiptPrecondition(native.root)).toMatchObject({ eligible: false, reason: expect.stringContaining('README.md') });
+    });
+
+    test('a passing receipt produced by this run certifies it', () => {
+        expect(sensors().status).toBe(0);
+        accreditReviews(native.root, native.runId);
+        const head = native.git('rev-parse', 'HEAD');
+        const receipt = readReceipt(native.root, head);
+        if (!receipt.ok) throw new Error(receipt.code);
+        expect(seal()).toMatchObject({
+            status: 'sealed', approval: { level: 'certified', commit: head, sensors: { overall: 'pass', receiptDigest: receipt.receipt.digest } },
+        });
+    });
+
+    test('a receipt that another run produced, or that was never bound, cannot seal', () => {
+        expect(sensors().status).toBe(0);
+        closeRun(native.root, native.runId);
+        const second = openRun(native.root, openOptions()).runId;
+        bindRun(native.root, second, '.');
+        native.git('add', '-A');
+        native.git('commit', '-q', '-m', 'docs: audit');
+        // The first run's receipt answers for the earlier commit only; rewrite one for this commit without this run.
+        const head = native.git('rev-parse', 'HEAD');
+        writeReceipt(native.root, buildReceipt({ commit: head, ranAt: '2026-12-24T00:00:00.000Z', cliVersion: '1.0.0', output: { overall: 'pass', sensors: [{ name: 'check', status: 'pass', errors: [] }] } }));
+        accreditReviews(native.root, second);
+        expect(sealCycle(native.root, second)).toEqual({ status: 'rejected', reasons: ['sensors-receipt-unbound'], details: expect.any(Array) });
+    });
+
+    test('a failing verdict denies the seal instead of degrading it to limited', () => {
+        commitManifest(['-e', 'process.exit(1)']);
+        expect(sensors().status).not.toBe(0);
+        accreditReviews(native.root, native.runId);
+        const outcome = seal();
+        expect(outcome.status).toBe('rejected');
+        expect((outcome as { reasons: string[] }).reasons[0]).toMatch(/^sensors-receipt-(failed|missing)$/);
     });
 });

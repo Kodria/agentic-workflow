@@ -55,6 +55,7 @@ import { registerChangesCommand } from './commands/changes';
 import { registerProcessCommand } from './commands/process';
 import { registerContextCommand } from './commands/context';
 import { registerModelPolicyCommand } from './commands/model-policy';
+import { registerCycleCommand } from './commands/cycle';
 import { runAddBundleCore } from './commands/add';
 import { runSyncCore } from './commands/sync';
 import { runUpdateCore, updateOutro } from './commands/update';
@@ -69,6 +70,8 @@ registerModelPolicyCommand(program);
 
 program.hook('postAction', (_command, actionCommand) => {
     if (actionCommand.name() === 'preflight') return;
+    // A host hook: nothing may be added to its output.
+    if (actionCommand.name() === 'entry-receipt') return;
     if (actionCommand.parent?.name() === 'plan' && actionCommand.name() === 'validate' && actionCommand.opts().json === true) return;
     try { maybeNotifyUpdate(); } catch { /* el aviso nunca rompe un comando */ }
 });
@@ -820,6 +823,7 @@ registerChangeCommand(program);
 registerChangesCommand(program);
 registerProcessCommand(program);
 registerContextCommand(program);
+registerCycleCommand(program);
 
 // Commander only waits for async action handlers through parseAsync().  The CLI has
 // async commands (including `sensors coverage`), so returning its promise keeps the

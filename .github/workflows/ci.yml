@@ -24,6 +24,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Each platform's suite is dealt to `shards` jobs by cli/jest.sequencer.js: every test file runs in exactly one shard of
+  # each platform, new files included. Steps that must happen once per platform run in shard 1. The counts keep the run
+  # within 20 concurrent jobs, 5 of them macOS; a new shard past that queues instead of saving time.
   test:
     strategy:
       fail-fast: false
@@ -36,21 +39,89 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x64
+            shard: 1
+            shards: 1
           - os: ubuntu-24.04-arm
             target: linux-arm64
+            shard: 1
+            shards: 2
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            shard: 2
+            shards: 2
           - os: macos-15-intel
             target: darwin-x64
+            shard: 1
+            shards: 3
+          - os: macos-15-intel
+            target: darwin-x64
+            shard: 2
+            shards: 3
+          - os: macos-15-intel
+            target: darwin-x64
+            shard: 3
+            shards: 3
           # macos-14 is in GitHub brownout through 2026-11-02 retirement
           # (actions/runner-images#13518); macos-15 is the arm64 Sequoia image.
           - os: macos-15
             target: darwin-arm64
+            shard: 1
+            shards: 2
+          - os: macos-15
+            target: darwin-arm64
+            shard: 2
+            shards: 2
           # x64 stays pinned to the VS2022 image so its compiler does not move
           # under us. `windows-11-arm` only ships VS2026, which node-gyp
           # discovers from 12.1 on (cli/package.json pins ^12.4).
           - os: windows-2022
             target: win32-x64
+            shard: 1
+            shards: 5
+          - os: windows-2022
+            target: win32-x64
+            shard: 2
+            shards: 5
+          - os: windows-2022
+            target: win32-x64
+            shard: 3
+            shards: 5
+          - os: windows-2022
+            target: win32-x64
+            shard: 4
+            shards: 5
+          - os: windows-2022
+            target: win32-x64
+            shard: 5
+            shards: 5
           - os: windows-11-arm
             target: win32-arm64
+            shard: 1
+            shards: 7
+          - os: windows-11-arm
+            target: win32-arm64
+            shard: 2
+            shards: 7
+          - os: windows-11-arm
+            target: win32-arm64
+            shard: 3
+            shards: 7
+          - os: windows-11-arm
+            target: win32-arm64
+            shard: 4
+            shards: 7
+          - os: windows-11-arm
+            target: win32-arm64
+            shard: 5
+            shards: 7
+          - os: windows-11-arm
+            target: win32-arm64
+            shard: 6
+            shards: 7
+          - os: windows-11-arm
+            target: win32-arm64
+            shard: 7
+            shards: 7
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +162,7 @@ jobs:
           node -e "const fs=require('fs'); const path=require('path'); const file=path.join('native/build/Release', 'secure_fs_test.node'); if (!fs.existsSync(file)) throw new Error('test-only native addon is missing: ' + file);"
 
       - name: Upload native secure-fs artifact
+        if: matrix.shard == 1
         uses: actions/upload-artifact@v4
         with:
           name: secure-fs-${{ matrix.target }}
@@ -98,6 +170,7 @@ jobs:
           if-no-files-found: error
 
       - name: Typecheck
+        if: matrix.shard == 1
         working-directory: cli
         run: npx tsc --noEmit
 
@@ -113,28 +186,25 @@ jobs:
           path: awm-baseline-registry
 
       - name: Regenerate published sensor support matrix
+        if: matrix.shard == 1
         working-directory: cli
         run: npx ts-node scripts/sensor-support-matrix.ts --registry-root ../awm-baseline-registry --registry-tag v2.0.1 --registry-commit 6f40632006fc65300ac633c5a54f2635cf0eb8e9
 
       - name: Verify published sensor support matrix
+        if: matrix.shard == 1
         run: git diff --exit-code -- docs/support-matrix.md
 
+      # The registry checkout above stays in every shard: the suite sees the same files whichever shard runs it.
       - name: Test
-        if: ${{ !startsWith(matrix.target, 'win32-') }}
         working-directory: cli
-        run: npx jest --runInBand --bail
-
-      # On both Windows runners the git-heavy suites run in the windows-shards job (watch, core Change Record, Change Record commands). Keep runInBand within each job; no test file may run twice or be dropped.
-      - name: Test (Windows remainder)
-        if: startsWith(matrix.target, 'win32-')
-        working-directory: cli
-        run: npx jest --runInBand --bail --testPathIgnorePatterns='node_modules|[/\\]cli[/\\]tests[/\\]commands[/\\]watch[/\\]|[/\\]cli[/\\]tests[/\\]core[/\\]changes[/\\]|[/\\]cli[/\\]tests[/\\]commands[/\\]changes?[/\\]'
+        run: npx jest --bail --maxWorkers=2 --shard=${{ matrix.shard }}/${{ matrix.shards }}
 
       # This is intentionally a second consumer boundary: the regular suite
       # executes this checkout, while this gate invokes the npm tarball that a
       # developer actually installs. The registry remains the immutable release
       # checked out above, never the mutable repository under test.
       - name: Install published R3 consumer
+        if: matrix.shard == 1
         # This is the only CI boundary that fetches a package after the initial
         # `npm ci`. Give transient registry reads a bounded retry budget; do
         # not retry the acceptance test itself, whose failures are product
@@ -147,6 +217,7 @@ jobs:
         run: npm install --prefix published-consumer --no-audit --no-fund agentic-workflow-manager@8.1.2
 
       - name: Accept published R3 consumer
+        if: matrix.shard == 1
         working-directory: cli
         env:
           AWM_PUBLISHED_CLI_ROOT: ${{ github.workspace }}/published-consumer/node_modules/agentic-workflow-manager
@@ -158,44 +229,6 @@ jobs:
       # consumer is deliberately post-publish in release.yml below: a PR cannot
       # truthfully claim to exercise an artifact that has not been published.
       - name: Verify immutable published doctor provenance guard
+        if: matrix.shard == 1
         working-directory: cli
         run: npx jest tests/integration/published-doctor-evidence.e2e.test.ts --runInBand
-
-  # Windows spawns processes about 3x slower than Linux, so its git-heavy suites run as parallel shards on
-  # BOTH Windows runners while the matrix `test` job runs the Windows remainder. The matrix job stays the
-  # sole producer of each native artifact.
-  windows-shards:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, windows-11-arm]
-        shard:
-          - name: watch
-            pattern: '[/\\]cli[/\\]tests[/\\]commands[/\\]watch[/\\]'
-          - name: changes-core
-            pattern: '[/\\]cli[/\\]tests[/\\]core[/\\]changes[/\\]'
-          - name: changes-commands
-            pattern: '[/\\]cli[/\\]tests[/\\]commands[/\\]changes?[/\\]'
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install
-        working-directory: cli
-        run: npm ci
-
-      - name: Build
-        working-directory: cli
-        run: npm run native:build && npm run build
-
-      - name: Build test-only native addon
-        working-directory: cli
-        run: npm run native:test-build
-
-      - name: Test Windows shard
-        working-directory: cli
-        run: npx jest --runInBand --bail --testPathPatterns='${{ matrix.shard.pattern }}'

@@ -2,23 +2,24 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { writeFileAtomic } from '../atomic-file';
+import { ownAuditDelta } from '../audit/read';
 import { cliVersion } from '../cli-version';
+import { protocolRequired } from '../evidence/protocol';
 import { sameExistingPath } from '../paths';
-import type { RunOutput, SensorResult } from '../../commands/sensors/types';
+import type { RunOutput } from '../../commands/sensors/types';
 import { MAX_SENSOR_NAME, isCommitId, isOverall, isSensorName, isSensorStatus, type Overall, type SensorStatus } from './types';
 import { esc, isCanonicalIso, isSingleLine } from './text-safety';
-import { REASON_GIT_FAILED, REASON_NOT_REPO, RUNTIME_STATE_EXCLUDES, gitState } from './worktree';
-import { CACHE_DIGEST_BASELINE_REL, isSafeRepoRel, repoPathMatchesInputGlobs } from '../../commands/sensors/inputs-digest';
+import { repoRoot } from './git';
+import { diskDivergence } from './disk';
+import { REASON_GIT_FAILED, REASON_NOT_REPO, gitState, type GitState } from './worktree';
+import { isSafeRepoRel } from '../../commands/sensors/inputs-digest';
 import { parseSensorInputs } from '../../commands/sensors/compatibility/contract';
 
-/** Per-sensor measurement recorded on a schema-2 receipt (RF-4.3). */
+/** Per-sensor measurement on a schema-2 receipt. Written by earlier CLI versions; read, never relied on. */
 export interface SensorReceiptMeasurement {
-    /** Effective authored input globs at certification (nonempty), relative to `packageRootRel`. */
+    /** Authored input globs at certification (nonempty), relative to `packageRootRel`. */
     inputs: string[];
-    /**
-     * Repo-root-relative package root at certification (`''` for repository root).
-     * Lets validate rematch `inputs` against late paths that were not yet on disk (RF-4.5).
-     */
+    /** Repo-root-relative package root at certification (`''` for repository root). */
     packageRootRel: string;
     inputDigest: string;
     sensorFingerprint: string;
@@ -39,17 +40,13 @@ export interface SensorReceiptV1 extends SensorReceiptCommon {
     schema: 1;
 }
 
+/**
+ * The form earlier CLI versions wrote. It stays readable so a record that names its digest still
+ * validates; its measurements earn nothing (VAL-05).
+ */
 export interface SensorReceiptV2 extends SensorReceiptCommon {
     schema: 2;
-    /**
-     * Per sensor that had authored inputs at certification.
-     * A sensor listed in `sensors` but missing here had no authored inputs (RF-4.6).
-     */
     measurements: Record<string, SensorReceiptMeasurement>;
-    /**
-     * Validate always-measured paths (RF-2.12 validate set), repo-root POSIX,
-     * including `.awm/sensors.baseline.json`.
-     */
     alwaysMeasuredPaths: string[];
 }
 
@@ -127,64 +124,6 @@ function measurementProblem(name: string, value: unknown): string | null {
         return `measurement measuredPaths for ${name} must be sorted`;
     }
     return null;
-}
-
-/**
- * RF-4.6: schema-2 unmeasured-path relaxation applies only when every sensor on the
- * receipt had effective authored inputs (a nonempty measurement.inputs entry).
- */
-export function allowsUnmeasuredRelaxation(receipt: SensorReceipt): boolean {
-    if (receipt === null || typeof receipt !== 'object') return false;
-    if (receipt.schema !== 2) return false;
-    const names = Object.keys(receipt.sensors);
-    if (names.length === 0) return false;
-    for (const name of names) {
-        const m = receipt.measurements[name];
-        if (!m || !Array.isArray(m.inputs) || m.inputs.length === 0) return false;
-    }
-    return true;
-}
-
-/** Repo-root POSIX paths that count as measured for RF-4.5 late-path checks. */
-export function measuredPathSet(receipt: SensorReceiptV2): Set<string> {
-    const out = new Set<string>();
-    for (const p of receipt.alwaysMeasuredPaths) out.add(p);
-    for (const m of Object.values(receipt.measurements)) {
-        for (const p of m.measuredPaths) out.add(p);
-    }
-    return out;
-}
-
-function isRuntimeStatePath(rel: string): boolean {
-    return RUNTIME_STATE_EXCLUDES.some((ex) => rel === ex || rel.startsWith(`${ex}/`));
-}
-
-/** True when a late path is measured: frozen set OR rematch against any measurement's inputs (RF-4.5). */
-function latePathIsMeasured(repoRel: string, receipt: SensorReceiptV2, frozen: Set<string>): boolean {
-    if (frozen.has(repoRel)) return true;
-    for (const m of Object.values(receipt.measurements)) {
-        if (repoPathMatchesInputGlobs(repoRel, m.packageRootRel, m.inputs)) return true;
-    }
-    return false;
-}
-
-/**
- * Filter late files for Change Record validate (RF-4.5/4.6). Schema 1 and incomplete
- * schema 2 keep today's strict rule (only `docs/changes/` carved out). Complete schema 2
- * keeps paths in the frozen measured ∪ always-measured union OR matching authored inputs
- * globs (so new matching sources after verify are not a false green). Runtime-state never counts.
- */
-export function filterLateFilesForReceipt(
-    files: string[],
-    receipt: SensorReceipt | null,
-    recordDirPrefix: string,
-): string[] {
-    const outsideRecords = files.filter((f) => !f.startsWith(`${recordDirPrefix}/`));
-    if (receipt === null || receipt.schema !== 2 || !allowsUnmeasuredRelaxation(receipt)) {
-        return outsideRecords;
-    }
-    const measured = measuredPathSet(receipt);
-    return outsideRecords.filter((f) => !isRuntimeStatePath(f) && latePathIsMeasured(f, receipt, measured));
 }
 
 /**
@@ -272,66 +211,29 @@ function receiptProblem(x: unknown): string | null {
     return null;
 }
 
-function extractMeasurements(sensors: SensorResult[]): Record<string, SensorReceiptMeasurement> {
-    const out: Record<string, SensorReceiptMeasurement> = {};
-    for (const sensor of sensors) {
-        const m = sensor.measurement;
-        if (!m || typeof m !== 'object') continue;
-        if (!Array.isArray(m.inputs) || m.inputs.length === 0) continue;
-        if (!isPackageRootRel(m.packageRootRel)) continue;
-        if (!isSha256Digest(m.inputDigest) || !isSha256Digest(m.sensorFingerprint)) continue;
-        if (!Array.isArray(m.measuredPaths) || m.measuredPaths.some((p) => typeof p !== 'string' || !isSafeRepoRel(p))) continue;
-        out[sensor.name] = {
-            inputs: [...m.inputs],
-            packageRootRel: m.packageRootRel,
-            inputDigest: m.inputDigest,
-            sensorFingerprint: m.sensorFingerprint,
-            measuredPaths: sortedStrings(m.measuredPaths),
-        };
-    }
-    return Object.fromEntries(Object.entries(out).sort(([a], [b]) => byName(a, b)));
-}
-
-/** Builds a schema-2 receipt (RF-4.3). Schema 1 remains readable via `readReceipt` / `writeReceipt`. */
+/**
+ * Builds a schema-1 receipt: the verdict of the whole sensor set for one commit and nothing that could
+ * excuse a later one. Every CLI version judges schema 1 strictly (VAL-05).
+ */
 export function buildReceipt(input: {
     commit: string;
     ranAt: string;
     cliVersion: string;
     output: Pick<RunOutput, 'overall' | 'sensors'>;
-    alwaysMeasuredPaths?: string[];
-}): SensorReceipt {
+}): SensorReceiptV1 {
     const out = input === null || typeof input !== 'object' ? undefined : input.output;
     if (out === null || typeof out !== 'object' || !Array.isArray(out.sensors) || out.sensors.some((s) => s === null || typeof s !== 'object')) {
         throw new Error('invalid receipt: run output must carry a sensors array');
     }
-    const sensors = sortedSensors(Object.fromEntries(out.sensors.map((s) => [s.name, s.status])) as Record<string, SensorStatus>);
-    const measurements = extractMeasurements(out.sensors);
-    const alwaysFromSensors = new Set<string>();
-    for (const sensor of out.sensors) {
-        const extras = sensor.measurement?.alwaysMeasuredPaths;
-        if (!Array.isArray(extras)) continue;
-        for (const p of extras) {
-            if (typeof p === 'string' && isSafeRepoRel(p)) alwaysFromSensors.add(p);
-        }
-    }
-    const provided = Array.isArray(input.alwaysMeasuredPaths) ? input.alwaysMeasuredPaths : [];
-    for (const p of provided) {
-        if (typeof p === 'string' && isSafeRepoRel(p)) alwaysFromSensors.add(p);
-    }
-    // Validate always-measured always includes baseline (RF-2.12 / RF-4.5), even when empty.
-    alwaysFromSensors.add(CACHE_DIGEST_BASELINE_REL);
-    const alwaysMeasuredPaths = sortedStrings([...alwaysFromSensors]);
-    const body: Omit<SensorReceiptV2, 'digest'> = {
-        schema: 2,
+    const body: Omit<SensorReceiptV1, 'digest'> = {
+        schema: 1,
         commit: input.commit,
         ranAt: input.ranAt,
         cliVersion: input.cliVersion,
         overall: out.overall as Overall,
-        sensors,
-        measurements,
-        alwaysMeasuredPaths,
+        sensors: sortedSensors(Object.fromEntries(out.sensors.map((s) => [s.name, s.status])) as Record<string, SensorStatus>),
     };
-    const receipt: SensorReceiptV2 = { ...body, digest: computeReceiptDigest(body) };
+    const receipt: SensorReceiptV1 = { ...body, digest: computeReceiptDigest(body) };
     const problem = receiptProblem(receipt);
     if (problem !== null) throw new Error(`invalid receipt: ${problem}`);
     return receipt;
@@ -415,16 +317,58 @@ export function readReceipt(root: string, commit: string): ReadReceipt {
     return { ok: true, receipt };
 }
 
-export type Precondition = { eligible: true; root: string; commit: string } | { eligible: false; reason: string };
+/** `printable`: the reason is already escaped, path by path, so it is shown whole instead of being clipped. */
+export type Precondition = { eligible: true; root: string; commit: string } | { eligible: false; reason: string; printable?: true };
+
+/** The tree measure of a receipt: the record the current run appends to is not a change of the candidate. */
+function treeState(cwd: string, untracked: boolean): GitState {
+    const root = repoRoot(cwd);
+    const own = root === null ? null : ownAuditDelta(root);
+    return gitState(cwd, untracked, own === null ? [] : [own]);
+}
+
+const MAX_NAMED = 5;
+
+function named(files: readonly string[]): string {
+    const rest = files.length - MAX_NAMED;
+    return `${files.slice(0, MAX_NAMED).map(esc).join(', ')}${rest > 0 ? ` and ${rest} more` : ''}`;
+}
+
+/** Whether a receipt has to prove the whole disk. Not being able to tell counts as yes. */
+function certifiesTheDisk(root: string): boolean {
+    try { return protocolRequired(root); } catch { return true; }
+}
+
+/**
+ * Why the disk cannot be taken for the commit, or `null`. A clean tree says nothing about the files its
+ * index flags hide. Only the quality protocol asks: without it a receipt follows what Git reports as clean.
+ */
+function hiddenChanges(root: string, commit: string): string | null {
+    if (!certifiesTheDisk(root)) return null;
+    try {
+        const { changed, absent } = diskDivergence(root, commit, { flaggedOnly: true });
+        if (changed.length === 0 && absent.length === 0) return null;
+        const differ = changed.length === 0 ? '' : ` They differ from HEAD: ${named(changed)} (clear the flag with `
+            + '`git update-index --no-skip-worktree <file>` or `--no-assume-unchanged <file>`, then restore or commit it).';
+        const missing = absent.length === 0 ? '' : ` They are not on disk: ${named(absent)} (\`git sparse-checkout disable\` if a `
+            + 'sparse checkout left them out; otherwise clear the flag and `git checkout -- <file>`).';
+        return 'files Git was told not to check are not what HEAD holds (assume-unchanged, skip-worktree or a sparse checkout), '
+            + `and the quality protocol certifies only what the sensors saw.${differ}${missing} Then run the sensors again.`;
+    } catch (error) {
+        return `could not compare the disk with HEAD: ${esc(error instanceof Error ? error.message : String(error))}`;
+    }
+}
 
 /** Measured BEFORE the run: a receipt certifies a commit only when the tree equals it. */
 export function captureReceiptPrecondition(cwd: string): Precondition {
     if (typeof cwd !== 'string' || cwd.length === 0) return { eligible: false, reason: 'cwd must be a non-empty string' };
-    const state = gitState(cwd, true);
+    const state = treeState(cwd, true);
     if (state.kind === 'not-repo') return { eligible: false, reason: REASON_NOT_REPO };
     if (state.kind === 'failed') return { eligible: false, reason: REASON_GIT_FAILED };
     if (state.dirty) return { eligible: false, reason: 'working tree has uncommitted changes (commit them first)' };
     if (!isCommitId(state.commit)) return { eligible: false, reason: 'HEAD is not a full commit id' };
+    const hidden = hiddenChanges(state.root, state.commit);
+    if (hidden !== null) return { eligible: false, reason: hidden, printable: true };
     return { eligible: true, root: state.root, commit: state.commit };
 }
 
@@ -432,11 +376,13 @@ export function captureReceiptPrecondition(cwd: string): Precondition {
 export function finalizeReceipt(pre: Precondition, output: Pick<RunOutput, 'overall' | 'sensors'>, deps: { now?: () => Date; version?: () => string } = {}): string {
     try {
         if (pre === null || typeof pre !== 'object') return 'no sensor receipt written: precondition was not captured\n';
-        if (!pre.eligible) return `no sensor receipt written: ${esc(pre.reason)}\n`;
-        const after = gitState(pre.root, false);
+        if (!pre.eligible) return `no sensor receipt written: ${pre.printable ? pre.reason : esc(pre.reason)}\n`;
+        const after = treeState(pre.root, false);
         if (after.kind === 'failed') return `no sensor receipt written: ${REASON_GIT_FAILED}\n`;
         if (after.kind === 'not-repo') return `no sensor receipt written: ${REASON_NOT_REPO}\n`;
         if (after.commit !== pre.commit || after.dirty) return 'no sensor receipt written: HEAD or tracked files changed during the run\n';
+        const hidden = hiddenChanges(pre.root, pre.commit);
+        if (hidden !== null) return `no sensor receipt written: ${hidden}\n`;
         writeReceipt(pre.root, buildReceipt({ commit: pre.commit, ranAt: (deps.now ?? (() => new Date()))().toISOString(), cliVersion: (deps.version ?? cliVersion)(), output }));
         return '';
     } catch (error) {
@@ -453,7 +399,7 @@ export function isRootManifest(root: string, manifestPath: unknown): boolean {
 /**
  * R2.2b/R2.2c: the receipt of a `sensors run`. On top of finalizeReceipt, a receipt certifies the WHOLE declared sensor set or
  * nothing: none is written when no sensor ran (an empty list), when the run dropped part of the manifest (schema-invalid entries,
- * pack drift), when the verdict is `not_certified`, nor when the manifest that ran is not the repository root's (a receipt is
+ * pack drift), when the verdict is `not_certified`, when a sensor did not finish, nor when the manifest that ran is not the repository root's (a receipt is
  * keyed by commit only, so the manifests of a monorepo's packages would overwrite each other). Returns '' on success, or one
  * stderr line that says which case applies. Never throws.
  */
@@ -466,6 +412,8 @@ export function finalizeRunReceipt(pre: Precondition, output: Pick<RunOutput, 'o
         if (Array.isArray(output.invalidEntries) && output.invalidEntries.length > 0) return withheld('some sensor entries of the manifest were invalid and skipped, so the verdict does not cover it');
         if (output.packDrift !== undefined && output.packDrift !== null) return withheld('the manifest is on the generic fallback while the tree has real stack indicators (pack drift)');
         if (output.overall === 'not_certified') return withheld('the verdict was not certified (not_certified)');
+        // A baseline can leave `pass` on a run that was cut short; its absence of findings proves nothing (CAC-03).
+        if (output.sensors.some((sensor) => sensor !== null && typeof sensor === 'object' && sensor.incomplete)) return withheld('a sensor did not finish, so the run certified nothing for it');
         if (!isRootManifest(pre.root, output.manifestPath)) return withheld("the manifest that ran is not the repository root's .awm/sensors.json (a receipt certifies a whole commit)");
         return finalizeReceipt(pre, output, deps);
     } catch (error) {

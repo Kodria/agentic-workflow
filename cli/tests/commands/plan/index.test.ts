@@ -756,7 +756,7 @@ describe('plan admit Commander wiring', () => {
 
         try {
             await program.parseAsync(['node', 'awm', 'plan', 'admit', 'plans/r4.md', '--provider', 'codex', '--cwd', repositoryRoot, '--verify-sensors', '--json']);
-            expect(sensorRun).toHaveBeenCalledWith({ cwd: repositoryRoot, all: true, readOnly: true });
+            expect(sensorRun).toHaveBeenCalledWith({ cwd: repositoryRoot, all: true, readOnly: true, requestedBy: 'admission' });
             expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'codex', cwd: repositoryRoot, requireCurrent: false, verifySensors: true, plan: valid, provenance: 'proven' }));
             expect(JSON.parse(String(output.mock.calls[0][0]))).toMatchObject({ state: 'blocked', provider: 'codex' });
             expect(process.exitCode).toBe(2);
@@ -891,5 +891,75 @@ describe('plan migration-facts command', () => {
         registerPlanCommand(program, { validatePlanFile: () => valid, collectMigrationFacts });
         await expect(program.parseAsync(['node', 'awm', 'plan', 'migration-facts', 'old.md'])).rejects.toThrow();
         expect(collectMigrationFacts).not.toHaveBeenCalled();
+    });
+});
+
+describe('plan validate with the authoring contract', () => {
+    let root: string;
+    const previousExitCode = process.exitCode;
+    const output = jest.fn();
+    let write: jest.SpyInstance;
+
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-plan-authoring-'));
+        output.mockClear();
+        write = jest.spyOn(process.stdout, 'write').mockImplementation((chunk: any) => { output(String(chunk)); return true; });
+        process.exitCode = undefined;
+    });
+    afterEach(() => { write.mockRestore(); process.exitCode = previousExitCode; fs.rmSync(root, { recursive: true, force: true }); });
+
+    function authored(command: string): void {
+        fs.writeFileSync(path.join(root, 'source.md'), '## Source\n');
+        const manifest = {
+            schema: 'compact-slices/v1', planId: 'authored', requirements: ['PLN-04'],
+            sources: [{ id: 'SRC-ONE', path: 'source.md', locator: '## Source', fact: 'Known fact' }],
+            commands: [{ id: 'CMD-ONE', program: 'npm', args: ['test'], covers: ['PLN-04'] }, { id: 'CMD-OTHER', program: 'npm', args: ['run', 'lint'], covers: [] }],
+            slices: [{ id: 'S1', title: 'One', requirements: ['PLN-04'], dependsOn: [], sectionAnchor: 'slice-s1', sources: ['SRC-ONE'], redCommands: ['CMD-ONE'], greenCommands: ['CMD-ONE'], reviewEvidence: ['specification', 'code-quality'], risk: 'bounded', fallback: ['ambiguous'] }],
+            closureCommands: ['CMD-OTHER'],
+        };
+        fs.writeFileSync(path.join(root, 'plan.md'), `<!-- AWM:AUTHORING v1 -->\n<!-- AWM:COMPACT-SLICES:START v1 -->\n${JSON.stringify(manifest)}\n<!-- AWM:COMPACT-SLICES:END v1 -->\n\n<a id="slice-s1"></a>\n### Slice S1: One\n\n#### Surfaces\n\nImpacto | parser | interno | interno\n\n#### Implementation\n\nOne.\n\n#### Edge cases\n\nOne.\n\n#### Evidence\n\nPrueba | PLN-04 | cobertura ajena aceptada | ${command}\n\n#### Fallback\n\nOne.\n`);
+    }
+    /** Adds a second slice that alone runs CMD-OTHER, which also covers S1's requirement. */
+    function runOtherOnlyFromSecondSlice(): void {
+        const file = path.join(root, 'plan.md');
+        const [head, manifestText, tail] = fs.readFileSync(file, 'utf8').split(/(?<=START v1 -->\n)|(?=\n<!-- AWM:COMPACT-SLICES:END)/);
+        const manifest = JSON.parse(manifestText);
+        manifest.requirements.push('PLN-05');
+        manifest.commands[1].covers = ['PLN-04', 'PLN-05'];
+        manifest.slices.push({ ...manifest.slices[0], id: 'S2', title: 'Two', requirements: ['PLN-05'], dependsOn: ['S1'], sectionAnchor: 'slice-s2', redCommands: ['CMD-OTHER'], greenCommands: ['CMD-OTHER'] });
+        const second = '\n<a id="slice-s2"></a>\n### Slice S2: Two\n\n#### Surfaces\n\nImpacto | parser | interno | interno\n\n#### Implementation\n\nTwo.\n\n#### Edge cases\n\nTwo.\n\n#### Evidence\n\nPrueba | PLN-05 | cobertura ajena aceptada | CMD-OTHER\n\n#### Fallback\n\nTwo.\n';
+        fs.writeFileSync(file, `${head}${JSON.stringify(manifest)}${tail}${second}`);
+    }
+    async function run(...args: string[]): Promise<string> {
+        const program = new Command(); program.exitOverride();
+        registerPlanCommand(program);
+        await program.parseAsync(['node', 'awm', 'plan', 'validate', 'plan.md', '--cwd', root, ...args]);
+        return output.mock.calls.map(call => call[0]).join('');
+    }
+
+    it('command owner: rejects coverage declared by a command the slice does not execute', async () => {
+        authored('CMD-OTHER');
+        expect(JSON.parse(await run('--json'))).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF', field: 'S1/Evidence', message: expect.stringContaining('PLN-04') }] });
+        expect(process.exitCode).toBe(2);
+    });
+
+    it('command owner: rejects a covering command that only another slice executes', async () => {
+        authored('CMD-OTHER');
+        runOtherOnlyFromSecondSlice();
+        expect(JSON.parse(await run('--json'))).toMatchObject({ state: 'invalid', diagnostics: [{ code: 'PLAN_PROOF', field: 'S1/Evidence', message: expect.stringContaining('PLN-04 points to CMD-OTHER, which this slice does not run') }] });
+        expect(process.exitCode).toBe(2);
+    });
+
+    it('names slice, section and cause in the human report', async () => {
+        authored('CMD-OTHER');
+        expect(await run()).toMatch(/- PLAN_PROOF: .*PLN-04.*\(S1\/Evidence\)/);
+    });
+
+    it('reports a verified marked plan without claiming the proofs are sufficient', async () => {
+        authored('CMD-ONE');
+        expect(await run()).toBe('Plan validation: valid "plan.md" (compact-slices/v1; 1 slices; 1 requirements; complete ownership; authoring v1 structure only, proof sufficiency requires review)\n');
+        output.mockClear();
+        expect(JSON.parse(await run('--json'))).toMatchObject({ state: 'valid', authoring: 'v1' });
+        expect(process.exitCode).toBe(0);
     });
 });

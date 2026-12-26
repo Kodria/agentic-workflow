@@ -473,3 +473,202 @@ describe('checkCurrentness', () => {
         }));
     });
 });
+
+describe('entry currentness (ENT-02)', () => {
+    const { entryFixture } = require('../../helpers/entry-fixture');
+    const entry = () => require('../../../src/core/currentness/entry');
+    const claude = () => require('../../../src/commands/hooks/claude');
+    let f: ReturnType<typeof import('../../helpers/entry-fixture').entryFixture>;
+
+    beforeEach(() => { jest.resetModules(); f = entryFixture(); });
+    afterEach(() => f.cleanup());
+
+    const start = (sessionId: string, source = 'startup') => {
+        const outcome = claude().claudeEntryEvent(f.event(sessionId, source), f.hookEnv(sessionId));
+        return outcome.kind === 'launch' ? entry().issueEntryReceipt(outcome.launch) : outcome;
+    };
+    const verify = (activeSessionId: string | undefined, deps = {}) =>
+        entry().verifyEntry({ cwd: f.root, provider: 'claude-code', activeSessionId }, deps);
+    const receiptFile = (sessionId: string) => entry().entryReceiptPath('claude-code', sessionId);
+
+    it('fresh session: rejects edited instructions, copied ack and agent declaration; accepts a new observed session', () => {
+        const first = start('session-a');
+        expect(first.status).toBe('issued');
+        expect(first.receipt).toMatchObject({ sessionId: 'session-a', provider: 'claude-code', assurance: 'host-event' });
+        expect(first.receipt.launchId).toEqual(expect.any(String));
+        expect(Object.keys(first.receipt.registryCommits)).toEqual(['baseline']);
+        expect(verify('session-a')).toMatchObject({ accepted: true, state: 'current', reloadRequired: false });
+
+        f.edit();
+        const sameSessionAfterEdit = verify('session-a');
+        expect(sameSessionAfterEdit.accepted).toBe(false);
+        expect(sameSessionAfterEdit).toMatchObject({ state: 'reload-required', reason: 'contracts-changed', changed: ['AGENTS.md'] });
+
+        // The agent re-declaring the same session never renews the receipt.
+        expect(start('session-a').status).toBe('preserved');
+        const agentAck = verify('session-a');
+        expect(agentAck.accepted).toBe(false);
+
+        // Without the host hook context the adapter refuses to issue anything.
+        expect(claude().claudeEntryEvent(f.event('session-x'), { CLAUDE_CODE_SESSION_ID: 'session-x' }).kind).toBe('rejected');
+
+        const freshHostSession = (start('session-b'), verify('session-b'));
+        expect(freshHostSession.accepted).toBe(true);
+
+        // A copied receipt is not this session's receipt.
+        fs.copyFileSync(receiptFile('session-b'), receiptFile('session-c'));
+        expect(verify('session-c')).toMatchObject({ accepted: false, reason: 'identity-mismatch' });
+    });
+
+    it('fresh session: a CLI or registry upgrade requires a new reading', () => {
+        start('session-a');
+        const afterUpgrade = verify('session-a', { cliVersion: () => '999.0.0' });
+        expect(afterUpgrade.reloadRequired).toBe(true);
+        expect(afterUpgrade.changed).toEqual(['cli']);
+
+        f.commitRegistry('two');
+        expect(verify('session-a')).toMatchObject({ reloadRequired: true, changed: ['registry:baseline'] });
+    });
+
+    it('fresh session: fails closed without a channel, a receipt, a matching root or a well-formed receipt', () => {
+        expect(verify(undefined)).toMatchObject({ accepted: false, state: 'unverified', reason: 'active-session-unobservable' });
+        expect(verify('never-started')).toMatchObject({ accepted: false, reason: 'receipt-missing' });
+        expect(verify('../../escape')).toMatchObject({ accepted: false, reason: 'identity-invalid' });
+        start('session-a');
+        expect(entry().verifyEntry({ cwd: f.base, provider: 'claude-code', activeSessionId: 'session-a' })).toMatchObject({ reason: 'root-mismatch' });
+        expect(entry().verifyEntry({ cwd: f.root, provider: 'opencode', activeSessionId: 'session-a' })).toMatchObject({ reason: 'provider-unsupported' });
+        for (const corrupt of ['{', '[]', JSON.stringify({ ...JSON.parse(fs.readFileSync(receiptFile('session-a'), 'utf8')), extra: 1 })]) {
+            fs.writeFileSync(receiptFile('session-a'), corrupt);
+            expect(verify('session-a')).toMatchObject({ accepted: false, state: 'unverified', reason: 'receipt-invalid' });
+        }
+        expect(() => entry().verifyEntry({ cwd: '', provider: 'claude-code' })).toThrow(/cwd/);
+        expect(() => entry().issueEntryReceipt({ provider: 'claude-code', sessionId: '', cwd: f.root })).toThrow(/session/);
+    });
+
+    const reload = (...changed: string[]) => ({ accepted: false, state: 'reload-required', reloadRequired: true, changed });
+
+    it('fresh session: digests every Context Kernel kernel file', () => {
+        f.write('project/AGENTS.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->\n<!-- awm-context:CTX-A -->\nrules\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n');
+        f.write('project/RULES.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->\nmore\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n');
+        f.write('project/.awm/context/index.json', JSON.stringify({ schema: 1, kernelFiles: ['AGENTS.md', 'RULES.md'], maxFixedBytes: 100000, entries: [{ id: 'CTX-A', tier: 'kernel', path: 'AGENTS.md', anchor: 'awm-context:CTX-A', when: 'always' }] }));
+        start('session-a');
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/RULES.md', '<!-- AWM:CONTEXT-KERNEL:START v1 -->\nchanged\n<!-- AWM:CONTEXT-KERNEL:END v1 -->\n');
+        expect(verify('session-a')).toMatchObject(reload('RULES.md'));
+    });
+
+    it('fresh session: digests CLAUDE.md imports recursively, cycle-safe and only outside code', () => {
+        f.write('project/CLAUDE.md', 'see @docs/a.md and @~/shared.md, not `@docs/code.md`\n```\n@docs/fenced.md\n```\nby @someone\n');
+        f.write('project/docs/a.md', 'then @b.md\n');
+        f.write('project/docs/b.md', 'back to @a.md\n');
+        f.write('home/shared.md', 'mine\n');
+        start('session-a');
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/docs/code.md', 'quoted, never imported\n');
+        f.write('project/docs/fenced.md', 'quoted, never imported\n');
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/docs/b.md', 'changed\n');
+        expect(verify('session-a')).toMatchObject(reload('import:docs/b.md'));
+        start('session-b');
+        f.write('home/shared.md', 'changed\n');
+        expect(verify('session-b')).toMatchObject(reload('import:~/shared.md'));
+    });
+
+    it('fresh session: follows the imports of a file that is also tracked in its own right', () => {
+        f.write('project/CLAUDE.md', '@CONSTITUTION.md\n');
+        f.write('project/CONSTITUTION.md', '@docs/law.md\n');
+        f.write('project/docs/law.md', 'one\n');
+        start('session-a');
+        f.write('project/docs/law.md', 'two\n');
+        expect(verify('session-a')).toMatchObject(reload('import:docs/law.md'));
+    });
+
+    it('fresh session: digests host rules directories and instructions between the launch directory and the root', () => {
+        f.write('project/.claude/rules/style/a.md', 'one\n');
+        f.write('home/.claude/rules/me.md', 'one\n');
+        f.write('project/pkg/CLAUDE.md', 'one\n');
+        const pkg = `${f.root}/pkg`;
+        entry().issueEntryReceipt({ provider: 'claude-code', sessionId: 'session-a', cwd: pkg });
+        expect(verify('session-a')).toMatchObject({ accepted: true });
+        f.write('project/.claude/rules/style/a.md', 'two\n');
+        f.write('project/.claude/rules/new.md', 'added\n');
+        f.write('home/.claude/rules/me.md', 'two\n');
+        f.write('project/pkg/CLAUDE.md', 'two\n');
+        expect(verify('session-a').changed.sort()).toEqual(['.claude/rules/new.md', '.claude/rules/style/a.md', 'pkg/CLAUDE.md', 'user:rules/me.md']);
+    });
+
+    it('fresh session: an instruction source that cannot be enumerated or read safely is never accepted', () => {
+        const unverified = { accepted: false, state: 'unverified', reason: 'current-state-unobservable' };
+        start('session-a');
+        fs.writeFileSync(`${f.base}/outside.md`, 'outside project and home\n');
+        f.write('project/CLAUDE.md', `@${f.base}/outside.md\n`);
+        expect(() => start('session-b')).toThrow(/cannot be observed/);
+        // Whatever was observed to change still demands a reload; it is not downgraded.
+        expect(verify('session-a')).toMatchObject(reload('CLAUDE.md'));
+        fs.rmSync(`${f.root}/CLAUDE.md`);
+        fs.mkdirSync(`${f.root}/.claude/rules`, { recursive: true });
+        f.write('project/.claude/rules/huge.md', 'x'.repeat(4 * 1024 * 1024 + 1));
+        expect(verify('session-a')).toMatchObject(unverified);
+        fs.rmSync(`${f.root}/.claude/rules`, { recursive: true });
+        f.write('project/.awm/context/index.json', '{ not an index');
+        expect(() => start('session-c')).toThrow(/cannot be observed/);
+    });
+
+    it('fresh session: moving to another root does not hide changed versions or launch sources', () => {
+        const elsewhere = () => entry().verifyEntry({ cwd: f.base, provider: 'claude-code', activeSessionId: 'session-a' });
+        start('session-a');
+        expect(elsewhere()).toMatchObject({ accepted: false, state: 'unverified', reason: 'root-mismatch' });
+        expect(entry().verifyEntry({ cwd: f.base, provider: 'claude-code', activeSessionId: 'session-a' }, { cliVersion: () => '999.0.0' }))
+            .toMatchObject(reload('cli'));
+        f.edit();
+        expect(elsewhere()).toMatchObject(reload('AGENTS.md'));
+        f.commitRegistry('two');
+        expect(elsewhere()).toMatchObject(reload('registry:baseline', 'AGENTS.md'));
+    });
+
+    const startElsewhere = (provider: string, sessionId: string) => entry().issueEntryReceipt({ provider, sessionId, cwd: f.root });
+    const verifyFor = (provider: string, sessionId: string) => entry().verifyEntry({ cwd: f.root, provider, activeSessionId: sessionId });
+
+    it('fresh session: only Claude Code can be current; Codex and Cursor receipts only detect staleness', () => {
+        for (const provider of ['codex', 'cursor']) {
+            startElsewhere(provider, `${provider}-1`);
+            const unchanged = verifyFor(provider, `${provider}-1`);
+            expect(unchanged).toMatchObject({ accepted: false, state: 'unverified', reloadRequired: false, reason: 'delivery-unprovable' });
+            expect(unchanged.remedy).toMatch(/draft/);
+        }
+        expect(entry().verifyObservedEntry({ cwd: f.root, env: { CODEX_THREAD_ID: 'codex-1' } }))
+            .toMatchObject({ accepted: false, state: 'unverified', provider: 'codex' });
+        f.edit();
+        expect(verifyFor('codex', 'codex-1')).toMatchObject(reload('AGENTS.md'));
+        expect(verifyFor('cursor', 'cursor-1')).toMatchObject(reload('AGENTS.md'));
+    });
+
+    it('fresh session: Codex developer_instructions cannot be enumerated, in user or project config', () => {
+        const configs = ['home/.codex/config.toml', 'project/.codex/config.toml', 'project/pkg/.codex/config.toml'];
+        const spellings = [
+            'developer_instructions = "x"\n',
+            '[profiles.a]\n  "developer_instructions" = "x"\n',
+            'profiles = { a = { developer_instructions = "x" } }\n',
+        ];
+        fs.mkdirSync(`${f.root}/pkg`);
+        configs.forEach((config, index) => {
+            const file = f.write(config, spellings[index]);
+            expect(() => entry().issueEntryReceipt({ provider: 'codex', sessionId: `t-${index}`, cwd: `${f.root}/pkg` })).toThrow(/cannot be observed/);
+            fs.rmSync(file);
+        });
+        f.write('home/.codex/config.toml', '# developer_instructions = "commented out"\nmodel = "x"\n');
+        expect(startElsewhere('codex', 't-ok').status).toBe('issued');
+    });
+
+    it('fresh session: stops reading instruction files at the source cap', () => {
+        const rules = path.join(f.root, '.claude', 'rules');
+        for (let index = 0; index < 1100; index++) f.write(`project/.claude/rules/r${String(index).padStart(4, '0')}.md`, 'x\n');
+        const read = jest.spyOn(fs, 'readFileSync');
+        try {
+            const { instructionDigests } = require('../../../src/core/currentness/sources');
+            const observed = instructionDigests('claude-code', f.root, f.root);
+            expect(observed.unobservable).toContain('source count');
+            expect(read.mock.calls.filter(([file]) => String(file).startsWith(rules)).length).toBeLessThanOrEqual(1024);
+        } finally { read.mockRestore(); }
+    });
+});

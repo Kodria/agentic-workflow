@@ -3,6 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { spawnSync } from 'child_process';
 import type { ReadOnlyCandidateRejection, ReadOnlyObservation } from './types';
+import { programPath } from '../../core/program-path';
 
 /**
  * Admission's read-only observation (issue #215). `runSensors({ readOnly })` hashes
@@ -173,7 +174,7 @@ function scrubGitLocation(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export function gitVerifier(projectRoot: string, env: NodeJS.ProcessEnv = process.env, spawn: typeof spawnSync = spawnSync): CandidateVerifier {
     const cwd = requireRoot(projectRoot, 'git verifier projectRoot');
     const childEnv = scrubGitLocation(env);
-    const git = (args: string[]) => spawn('git', args, {
+    const git = (args: string[]) => spawn(programPath('git', { env: childEnv }), args, {
         cwd,
         env: childEnv,
         encoding: 'utf8',

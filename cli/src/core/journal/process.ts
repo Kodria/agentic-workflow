@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { spawn, execFileSync, ChildProcess } from 'child_process';
 import type { ProcessRef } from './types';
 import { isWindowsNative } from '../paths';
+import { programPath } from '../program-path';
 
 export const NONCE_ENV = 'AWM_SPAWN_NONCE';
 
@@ -41,7 +42,7 @@ const PS_TIMEOUT_MS = 3000;
 
 function psField(pid: number, field: string): string | null {
     try {
-        const out = execFileSync('ps', ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS }).trim();
+        const out = execFileSync(programPath('ps'), ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS }).trim();
         return out.length > 0 ? out : null;
     } catch (error) {
         const status = (error as { status?: number | null }).status;
@@ -51,7 +52,7 @@ function psField(pid: number, field: string): string | null {
 }
 
 function sleepSync(seconds: string): void {
-    try { execFileSync('sleep', [seconds], { stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS }); } catch { /* sin sleep: seguimos */ }
+    try { execFileSync(programPath('sleep'), [seconds], { stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS }); } catch { /* sin sleep: seguimos */ }
     // Nota win32: `sleep` no existe nativamente ahi (ver callers via
     // win32ProcessInfo/captureRefFor) — el catch de arriba lo absorbe
     // silenciosamente, asi que en esa plataforma los reintentos que llaman
@@ -95,7 +96,7 @@ function win32ProcessInfo(pid: number): { creationDate: string; commandLine: str
     let out: string;
     try {
         const script = `try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { [PSCustomObject]@{ CreationDate = $p.CreationDate.ToString('o'); CommandLine = [string]$p.CommandLine } | ConvertTo-Json -Compress } } catch { exit 1 }`;
-        out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-NoLogo', '-Command', script], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: 2000 }).trim();
+        out = execFileSync(programPath('powershell.exe'), ['-NoProfile', '-NonInteractive', '-NoLogo', '-Command', script], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: 2000 }).trim();
     } catch {
         return null;   // powershell/WMI no disponible, timeout, o error interno: sin evidencia (nunca "ausente")
     }
@@ -206,7 +207,8 @@ export function captureSelfRef(nonce: string): ProcessRef {
  *  nonce por entorno (referencia, no valor persistido), grupo propio (detached). */
 export function spawnStructured(argv: string[], cwd: string, nonce: string, extraEnv: Record<string, string> = {}): { child: ChildProcess; ref: ProcessRef } {
     const [exe, ...args] = argv;
-    const child = spawn(exe, args, {
+    const env = { ...process.env, [NONCE_ENV]: nonce, ...extraEnv };
+    const child = spawn(programPath(exe, { env }), args, {
         cwd, shell: false,
         // R6 ronda 4 probo `detached: true` incondicional en win32 (razonando
         // desde la doc de Node sobre supervivencia post-muerte del padre) y
@@ -226,7 +228,7 @@ export function spawnStructured(argv: string[], cwd: string, nonce: string, extr
         // proximo intento debe verificarse contra CI real antes de asumir
         // que un cambio de `detached` lo resuelve.
         detached: !isWindowsNative(),
-        env: { ...process.env, [NONCE_ENV]: nonce, ...extraEnv },
+        env,
         // stdio:'ignore' completo (nada de pipes): un pipe destruido/abandonado
         // por el padre puede EPIPE-crashear al hijo si este escribe a su propio
         // stdout/stderr despues (ver defaultWrapperSpawner) — el hijo maneja su
@@ -407,7 +409,7 @@ export function groupIsGone(pgid: number): boolean {
     }
     let pids: number[];
     try {
-        const out = execFileSync('pgrep', ['-g', String(pgid)], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS });
+        const out = execFileSync(programPath('pgrep'), ['-g', String(pgid)], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS });
         pids = out.split('\n').filter(Boolean).map(Number).filter(Number.isInteger);
     } catch (error) {
         const status = (error as { status?: number | null }).status;
@@ -478,7 +480,7 @@ function observeDescendants(rootPid: number): string {
     let lastError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            const table = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,time='], {
+            const table = execFileSync(programPath('ps'), ['-A', '-o', 'pid=,ppid=,time='], {
                 encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
             });
             return descendantActivity(table, rootPid);
@@ -511,7 +513,7 @@ export function activitySnapshot(ref: ProcessRef): ActivitySnapshot | null {
     try { cpu = psField(ref.pid, 'time') ?? '0'; } catch { cpu = '0'; }
     let groupSize = 1;
     try {
-        groupSize = execFileSync('pgrep', ['-g', String(ref.processGroup)], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS })
+        groupSize = execFileSync(programPath('pgrep'), ['-g', String(ref.processGroup)], { encoding: 'utf8', stdio: EXEC_STDIO, timeout: PS_TIMEOUT_MS })
             .split('\n').filter(Boolean).length;
     } catch { groupSize = 1; }
     return { cpuTime: cpu, groupSize, descendants: observeDescendants(ref.pid) };
@@ -523,7 +525,7 @@ export function activitySnapshot(ref: ProcessRef): ActivitySnapshot | null {
  *  escalera completa. Mismo patron ya usado y testeado en
  *  sensors/exec.ts::killTree (ver tests/commands/sensors/exec-windows.test.ts). */
 function killTreeWindows(pid: number): void {
-    try { execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: EXEC_STDIO }); }
+    try { execFileSync(programPath('taskkill'), ['/pid', String(pid), '/T', '/F'], { stdio: EXEC_STDIO }); }
     catch { /* ya ausente, o taskkill no disponible: best-effort — la confirmacion la hace el poll de groupIsGone */ }
 }
 

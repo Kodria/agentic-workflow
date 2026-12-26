@@ -2,27 +2,31 @@ import fs from 'fs';
 import path from 'path';
 import { Command } from 'commander';
 import type { CommandResult } from '../../core/command-result';
-import { fail, failed, inCwd as inCwdShared, line } from '../../core/changes/command';
+import { fail, failed, failWithStep, inCwd as inCwdShared, line } from '../../core/changes/command';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
-import { BASE_OPTION_HELP, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
+import { ownAuditDelta } from '../../core/audit/read';
+import { recordRefusal, recordStandings, type DeliveryRange, type Standings } from '../../core/evidence/delivery';
+import { detailsFor } from '../../core/evidence/reasons';
+import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
+import { protocolRequired, unreadableRegistry } from '../../core/evidence/protocol';
+import { BASE_OPTION_HELP, deliveryBase, headMovedFailure, recordDirProblem, resolveRange } from '../../core/changes/range';
 import { deriveFields, type Derived } from '../../core/changes/derive';
-import { hasOptOut } from '../../core/changes/trailers';
-import { filterLateFilesForReceipt, readReceipt, sensorPairs } from '../../core/changes/receipt';
+import { allOptOut, hasOptOut } from '../../core/changes/trailers';
+import { readReceipt, sensorPairs } from '../../core/changes/receipt';
 import { refreshDerived, renderSkeleton } from '../../core/changes/render';
 import { isRegularFileInside } from '../../core/changes/fs-safe';
 import { createExclusive, createRecordDir, inspectRecordDir, readRecord, recordsWithSlug, replaceRecord, unchangedSince, type RecordDir } from '../../core/changes/record-io';
-import { esc, isCanonicalIso, isHttpsUrl, isObj, isSingleLine, isWellFormed, sliceNoSplit } from '../../core/changes/text-safety';
+import { cleanText, esc, isCanonicalIso, isHttpsUrl, isObj, isSingleLine, isWellFormed, sliceNoSplit } from '../../core/changes/text-safety';
 import { DERIVED_KEYS, MAX_RECORD_BYTES, RECORD_DIR, type ChangeRecord, type DerivedFields, type Diagnostic, type Verification } from '../../core/changes/types';
 import { validateRecordShape } from '../../core/changes/validate-shape';
 
 export interface ChangeDeps { now?: () => Date }
 export interface NewOpts { base?: string; plan?: string; issue?: string; model?: string; session?: string; refresh?: boolean }
 
-/** RF-4.7: full-gate run; cache may reuse when inputs unchanged — never claim every binary must re-exec. */
-const REMEDY_RECEIPT = 'commit your work, then run full-gate awm sensors run (cache may reuse unchanged sensors)';
+const REMEDY_RECEIPT = 'commit your work, then run full-gate awm sensors run';
 const REMEDY_SPLIT = 'split the change into smaller ones';
 const REMEDY_SENSORS = 'reduce the sensors listed in .awm/sensors.json (the sensor receipt makes the record too large)';
 
@@ -93,6 +97,41 @@ function utcDate(deps: ChangeDeps): string | null {
     }
 }
 
+const UNDER_ITS_OWN_NAME = 'record this change under its own name with `awm change new <slug>`';
+
+/**
+ * Qué se dice de un registro entregado que la rama no lleva igual. El que la rama tuvo vuelve a la versión de la
+ * base; el propio que solo comparte nombre se renombra, porque traer el de la base lo pisaría.
+ */
+function deliveredChanged(held: boolean, tip: string | null, paths: readonly string[]): { message: string; remedy: string } {
+    const named = paths.map(esc).join(', ');
+    return held
+        ? { message: `${named} is on the delivery base and this branch does not keep it as delivered`,
+            remedy: `restore the delivered version with \`git checkout ${esc(tip ?? '<base>')} -- ${named}\` and commit it` }
+        : { message: `${named} only shares its name with a record the delivery base delivered`,
+            remedy: `keep both: rename yours with \`git mv ${esc(paths[0])} ${RECORD_DIR}/<date>-<new-slug>.md\`, set its \`id\` to that name and `
+                + 'commit it; checking the version of the base out over it would lose yours' };
+}
+
+/** Antes de escribir `file`: lo que la entrega rechazaría después se rechaza ahora, sin tocar el disco. */
+function refusedRecord(root: string, runId: string, file: string, range: DeliveryRange): CommandResult | null {
+    const refusal = recordRefusal(root, runId, file, range);
+    if (refusal === null) return null;
+    const paths = refusal.paths.map(esc).join(', ');
+    if (refusal.reason === 'delivered-record-changed') {
+        const changed = deliveredChanged(refusal.held === true, range.tip, refusal.paths);
+        return failWithStep('cycle-not-deliverable', `${changed.message} (delivered-record-changed)`, changed.remedy);
+    }
+    const [message, remedy] = refusal.reason === 'technical-change'
+        ? [`${paths} is already in the delivery base: writing it would be a change after the seal (technical-change)`, UNDER_ITS_OWN_NAME]
+        : refusal.reason === 'second-change-record'
+            ? [`the branch already carries ${paths}: writing ${esc(file)} would leave two Change Records (second-change-record)`,
+                `keep a single Change Record: update ${paths} with \`awm change new <slug> --refresh\`, `
+                + 'or pass `--base <ref>` naming the branch this one is delivered onto if that record belongs there']
+            : [`the seal of run ${runId} cannot be compared with this checkout (${refusal.reason})`, detailsFor([refusal.reason], new Map(), runId)[0].next!];
+    return failWithStep('cycle-not-deliverable', message, remedy);
+}
+
 function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps): CommandResult {
     if (typeof cwd !== 'string' || cwd.length === 0) return fail('invalid-input', 'the working directory must be a non-empty string');
     if (!isValidSlug(slug)) return fail('slug-invalid', `slug "${esc(slug)}" must match [a-z0-9]+(-[a-z0-9]+)* and be at most 64 characters`);
@@ -107,15 +146,24 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const range = resolveRange(root, opts.base);
     if (!range.ok) return failed(range.failure);
     const { head } = range;
+    // Under the protocol the record describes the closed cycle: its sealed commit is the verified one, and nothing is run again.
+    // Where the protocol is required, finding no run is a refusal too: never a fall back to the receipt of HEAD.
+    const delivery = { mergeBase: range.mergeBase, tip: deliveryBase(root, opts.base)?.ref ?? null };
+    const cycle = branchClosure(root, range.mergeBase, head, { requireSeal: protocolRequired(root), tip: delivery.tip });
+    if (cycle !== null && !cycle.ok) return failWithStep(cycle.code, cycle.message, cycle.remedy);
+    const notices = cycle === null ? [] : cycle.notices;
     const derived = deriveFields(root, range.mergeBase, head);
     if (!derived.ok) return fail(derived.diagnostic.code, derived.diagnostic.message);
     const movedAfterDerive = headMovedFailure(root, head);
     if (movedAfterDerive) return failed(movedAfterDerive);
 
-    // R3.6: the tree equals HEAD (apart from docs/changes and the runtime state) and a receipt vouches for HEAD.
-    if (isDirtyOutside(root, [RECORD_DIR])) return fail('tree-dirty', `working tree has uncommitted changes outside ${RECORD_DIR}/`, REMEDY_RECEIPT);
-    const receipt = readReceipt(root, head);
-    if (!receipt.ok) return fail(receipt.code, `no valid sensor receipt for HEAD ${head.slice(0, 12)}`, REMEDY_RECEIPT);
+    // R3.6: the tree equals HEAD (apart from docs/changes and the runtime state) and a receipt vouches for HEAD,
+    // or for the commit the cycle sealed, whose later commits the delivery check has already judged.
+    const own = ownAuditDelta(root);
+    if (isDirtyOutside(root, own === null ? [RECORD_DIR] : [RECORD_DIR, own])) return fail('tree-dirty', `working tree has uncommitted changes outside ${RECORD_DIR}/`, REMEDY_RECEIPT);
+    const verified = cycle === null ? head : cycle.verified;
+    const receipt = readReceipt(root, verified);
+    if (!receipt.ok) return fail(receipt.code, `no valid sensor receipt for ${cycle === null ? 'HEAD' : 'the sealed commit'} ${verified.slice(0, 12)}`, REMEDY_RECEIPT);
     const verification: Verification = { commit: receipt.receipt.commit, overall: receipt.receipt.overall, sensors: receipt.receipt.sensors, receipt_digest: receipt.receipt.digest };
 
     let dir = inspectRecordDir(root);
@@ -124,7 +172,17 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const existing = dir.kind === 'ok' ? recordsWithSlug(dir.dir, slug) : [];
     if (existing === null) return fail('io-failed', `could not list ${RECORD_DIR}`);
 
-    if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root });
+    const admits = (file: string): CommandResult | null => {
+        if (cycle !== null) return refusedRecord(root, cycle.runId, file, delivery);
+        // Sin ciclo rigen las reglas históricas, pero la historia de la base de entrega tampoco se reescribe.
+        const standingOf = recordStandings(root, null, delivery);
+        const standing = standingOf(file);
+        if (standing === 'own') return null;
+        if (standing !== 'divergent') return fail('record-delivered', `${esc(file)} is already in the delivery base`, UNDER_ITS_OWN_NAME);
+        const changed = deliveredChanged(standingOf.held(file), delivery.tip, [file]);
+        return fail('delivered-record-changed', changed.message, changed.remedy);
+    };
+    if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices, admits });
 
     if (existing.length > 0) return fail('record-exists', `a record for slug "${slug}" already exists (${existing[0]})`, 'use --refresh to update derived fields');
     const date = utcDate(deps);
@@ -133,7 +191,7 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const links: { plan?: string; issue?: string } = {};
     if (opts.plan !== undefined) links.plan = opts.plan;
     if (opts.issue !== undefined) links.issue = opts.issue;
-    const content = renderSkeleton({ id, fields: derived.fields, verification, links, provenance: provenance(root, opts) });
+    const content = renderSkeleton({ id, fields: derived.fields, verification, links, provenance: provenance(root, opts), notices });
     if (content === null) return fail('skeleton-invalid', 'the record skeleton could not be rendered');
     // R3.4: a change touching thousands of directories (or a huge receipt) outgrows the record bound: say so, instead of a validation code.
     if (Buffer.byteLength(content, 'utf8') > MAX_RECORD_BYTES) return fail('record-too-large', `the generated record would exceed ${MAX_RECORD_BYTES} bytes`, tooLargeRemedy(derived.fields, verification));
@@ -142,6 +200,8 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     if (problem) return fail('skeleton-invalid', `the generated record failed validation: ${esc(problem.code)}${problem.field ? ` (${esc(problem.field)})` : ''}`);
     const movedBeforeWrite = headMovedFailure(root, head);
     if (movedBeforeWrite) return failed(movedBeforeWrite);
+    const refused = admits(`${RECORD_DIR}/${id}.md`);
+    if (refused !== null) return refused;
 
     if (dir.kind === 'absent') dir = createRecordDir(root);
     if (dir.kind !== 'ok') return failed(recordDirProblem(dir, 'create'));
@@ -151,21 +211,26 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     return { code: 0, stdout: `Created ${RECORD_DIR}/${id}.md\n`, stderr: '' };
 }
 
-interface RefreshInput { dir: RecordDir; existing: string[]; slug: string; fields: DerivedFields; verification: Verification; head: string; root: string }
+interface RefreshInput {
+    dir: RecordDir; existing: string[]; slug: string; fields: DerivedFields; verification: Verification; head: string; root: string; notices: string[];
+    admits: (file: string) => CommandResult | null;
+}
 
 /** R3.11: rewrites only the derived fields and verification of the one existing record. */
-function refresh({ dir, existing, slug, fields, verification, head, root }: RefreshInput): CommandResult {
+function refresh({ dir, existing, slug, fields, verification, head, root, notices, admits }: RefreshInput): CommandResult {
     if (dir.kind !== 'ok' || existing.length === 0) return fail('record-missing', `no record found for slug "${slug}"`, `run awm change new ${slug} to create it`);
     if (existing.length > 1) return fail('record-ambiguous', `${existing.length} records exist for slug "${slug}"; keep one`);
     const name = existing[0];
     const target = path.join(dir.dir, name);
     const current = readRecord(target, name);
     if (!current.ok) return fail(current.code, current.message);
-    const next = refreshDerived(current.text, fields, verification);
+    const next = refreshDerived(current.text, fields, verification, notices);
     if (next !== null && Buffer.byteLength(next, 'utf8') > MAX_RECORD_BYTES) return fail('record-too-large', `${esc(name)} would exceed ${MAX_RECORD_BYTES} bytes once refreshed`, tooLargeRemedy(fields, verification));
     if (next === null) return fail('record-invalid', `${esc(name)} has unparseable frontmatter, misses a derived key, or cannot be refreshed safely`);
     const moved = headMovedFailure(root, head);
     if (moved) return failed(moved);
+    const refused = next === current.text ? null : admits(`${RECORD_DIR}/${name}`);
+    if (refused !== null) return refused;
     // Someone else may have edited (or replaced) the record since it was read: their version wins, nothing is written.
     if (!unchangedSince(target, current.snapshot)) return fail('record-changed', `${esc(name)} changed while it was being refreshed; run the command again`);
     const written = replaceRecord(target, next);
@@ -197,10 +262,11 @@ const MAX_LATE_PATHS = 20;
 /** Each half of a `derived-mismatch` message gets this many UTF-16 units, so the recorded and the derived value are both always visible. */
 const MAX_SHOWN_VALUE = 120;
 
-const safeDiagnostic = (d: Diagnostic): Diagnostic => {
-    const base: Diagnostic = { code: line(d.code), message: line(d.message) };
-    return d.field === undefined ? base : { ...base, field: line(d.field) };
-};
+const safeDiagnostic = (d: Diagnostic): Diagnostic => ({
+    code: line(d.code), message: line(d.message),
+    ...(d.field === undefined ? {} : { field: line(d.field) }),
+    ...(d.remedy === undefined ? {} : { remedy: cleanText(d.remedy) }),
+});
 
 /**
  * One record's report: every text field made single-line and bounded, at most 20 diagnostics. `dropped` counts the diagnostics
@@ -219,7 +285,10 @@ function formatText(state: RunState, records: RecordReport[]): string {
     const lines = [`Change Record validation: ${state}${state === 'exempt' ? ' (Change-Record: none)' : ''}`];
     for (const r of records) {
         lines.push(line(`- ${r.path}: ${r.state}`));
-        for (const d of r.diagnostics) lines.push(line(`  - ${d.code}${d.field === undefined ? '' : ` (${d.field})`}: ${d.message}`));
+        for (const d of r.diagnostics) {
+            lines.push(line(`  - ${d.code}${d.field === undefined ? '' : ` (${d.field})`}: ${d.message}`));
+            if (d.remedy !== undefined) lines.push(`    remedy: ${d.remedy}`);
+        }
     }
     return `${lines.join('\n')}\n`;
 }
@@ -241,25 +310,23 @@ interface ValidateRun {
     dir: RecordDir;
     derived?: Derived;
     ancestors: Map<string, boolean>;
-    /** The files changed since a verification commit after RF-4.5/4.6 filtering: count and first MAX_LATE_PATHS (null: git failed). */
+    /** The files changed since a verification commit, records apart: count and first MAX_LATE_PATHS (null: git failed). */
     late: Map<string, { count: number; first: string[] } | null>;
+    /** The local cycle state that applies to this branch; null when there is none (then the historic rules apply). */
+    closure: Closure | null;
+    /** Which delivery each record belongs to, and the base ref that says so. */
+    standingOf: Standings;
+    tip: string | null;
 }
 
 const deriveOnce = (run: ValidateRun): Derived => (run.derived ??= deriveFields(run.root, run.mergeBaseSha, run.head));
 
 function lateFiles(run: ValidateRun, commit: string): { count: number; first: string[] } | null {
     if (!run.late.has(commit)) {
-        const raw = changedFiles(run.root, commit, run.head);
-        if (raw === null) {
-            run.late.set(commit, null);
-        } else {
-            // RF-4.5/4.6: when a schema-2 receipt covers every sensor with authored inputs,
-            // measured ∪ always-measured ∪ inputs-glob rematch count; otherwise schema-1 rules.
-            const receiptRead = readReceipt(run.root, commit);
-            const receipt = receiptRead.ok ? receiptRead.receipt : null;
-            const files = filterLateFilesForReceipt(raw, receipt, RECORD_DIR);
-            run.late.set(commit, { count: files.length, first: files.slice(0, MAX_LATE_PATHS) });
-        }
+        // VAL-05: a receipt certifies the verified commit, so every later change outside the records is late.
+        const own = ownAuditDelta(run.root, commit);
+        const files = changedFiles(run.root, commit, run.head)?.filter((f) => f !== own && !f.startsWith(`${RECORD_DIR}/`));
+        run.late.set(commit, files === undefined ? null : { count: files.length, first: files.slice(0, MAX_LATE_PATHS) });
     }
     return run.late.get(commit) ?? null;
 }
@@ -330,6 +397,18 @@ function checkCommitted(root: string, rel: string, out: Diagnostic[]): void {
     out.push({ code: 'record-uncommitted', message: clean === false ? `${esc(rel)} has uncommitted changes; commit it and validate again` : `could not tell whether ${esc(rel)} has uncommitted changes` });
 }
 
+/**
+ * A record this branch adds under a sealed cycle is checked against the version QA approved: the closed cycle's delivery
+ * takes the place of the late-file rule. Returns false when the historic rules apply.
+ */
+function checkCycle(run: ValidateRun, rel: string, record: ChangeRecord, out: Diagnostic[]): boolean {
+    const { closure } = run;
+    if (closure === null || run.standingOf(rel) !== 'own') return false;
+    if (closure.ok) out.push(...closedRecordProblems(run.root, rel, record, closure, run.mergeBaseSha, run.head));
+    else out.push({ code: closure.code, message: closure.message, remedy: closure.remedy });
+    return true;
+}
+
 /** The records are read from the working tree, through the symlink-safe, size-bounded readers. Never throws. */
 function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): RecordReport {
     const name = path.posix.basename(rel);
@@ -341,6 +420,9 @@ function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): 
         return dirProblem ? single(dirProblem.code, dirProblem.message) : single('record-missing', `${RECORD_DIR}/ does not exist`);
     }
     if (!isRegularFileInside(run.root, rel)) return single('record-missing', `${esc(rel)} is not a regular file in the working tree`);
+    if (run.standingOf(rel) === 'divergent') {
+        return finish(rel, [{ code: 'delivered-record-changed', ...deliveredChanged(run.standingOf.held(rel), run.tip, [rel]) }]);
+    }
     const read = readRecord(path.join(dir.dir, name), name);
     if (!read.ok) return single(read.tooLarge === true ? 'record-too-large' : read.code, read.message);
 
@@ -353,7 +435,7 @@ function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): 
     const record = shape.record;
     if (record) {
         checkDerived(run, record, diagnostics);
-        checkVerifiedCommit(run, record.verification.commit, diagnostics);
+        if (!checkCycle(run, rel, record, diagnostics)) checkVerifiedCommit(run, record.verification.commit, diagnostics);
         if (run.strict) checkReceipt(run, record, diagnostics);
     }
     return finish(rel, diagnostics, dropped);
@@ -390,16 +472,41 @@ function validateOpts(rawOpts: unknown): ValidateOpts | string {
 
 const verdict = (records: RecordReport[]): { state: RunState; records: RecordReport[] } => ({ state: records.every((r) => r.state === 'valid') ? 'valid' : 'invalid', records });
 
+/**
+ * `Change-Record: none` exempts, and never certifies. Where the protocol is required or cycle state applies, every
+ * non-merge commit has to carry it and no run of the branch may be incomplete, limited or undeliverable.
+ */
+function exempted(run: ValidateRun): boolean {
+    const { closure } = run;
+    const range = `${run.mergeBaseSha}..${run.head}`;
+    if (closure === null && !protocolRequired(run.root)) return hasOptOut(run.root, [range]);
+    return (closure === null || closure.ok) && allOptOut(run.root, range);
+}
+
 /** The records added in the range, validated; the opt-out trailer exempts a branch that adds none. Null when git cannot list them. */
 function branchVerdict(run: ValidateRun): { state: RunState; records: RecordReport[] } | null {
     const added = addedFilesUnder(run.root, run.mergeBaseSha, run.head, RECORD_DIR);
     if (added === null) return null;
-    const names = added.filter(isRecordPath);
-    if (names.length === 0) {
-        if (hasOptOut(run.root, [`${run.mergeBaseSha}..${run.head}`])) return { state: 'exempt', records: [] };
-        return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: 'this branch adds no Change Record and no commit carries Change-Record: none' }])]);
+    // A record the delivery base took since (squash, cherry-pick), identical here, is not one this branch adds.
+    const removed = run.standingOf.removed();
+    const recordsAdded = added.filter((rel) => isRecordPath(rel) && !removed.includes(rel));
+    const names = recordsAdded.filter((rel) => run.standingOf(rel) !== 'delivered');
+    // Quitar lo entregado no aparece entre lo añadido: se juzga aparte, y ninguna exención lo cubre.
+    const gone = removed.map((rel) => finish(rel, [{
+        code: 'delivered-record-changed',
+        ...deliveredChanged(true, run.tip, [rel]), message: `${esc(rel)} is on the delivery base and this branch removed it`,
+    }]));
+    if (names.length === 0 && gone.length === 0) {
+        if (exempted(run)) return { state: 'exempt', records: [] };
+        // What holds the cycle is not a forgotten record: an undeliverable or limited one has none to add.
+        const { closure } = run;
+        if (closure !== null && !closure.ok) return verdict([finish(RECORD_DIR, [{ code: closure.code, message: closure.message, remedy: closure.remedy }])]);
+        const unreadable = unreadableRegistry();
+        const delivered = recordsAdded.map((rel) => `; ${esc(rel)} is already delivered on the delivery base`).slice(0, 1).join('');
+        const message = `this branch adds no Change Record and Change-Record: none does not exempt it (under the protocol, every non-merge commit has to carry it)${delivered}`;
+        return verdict([finish(RECORD_DIR, [{ code: 'record-missing', message: unreadable === null ? message : `${message}; ${unreadable}` }])]);
     }
-    const records = names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true));
+    const records = [...gone, ...names.slice(0, MAX_RECORDS).map((name) => validateOne(run, name, true))];
     if (names.length > MAX_RECORDS) records.push(finish(RECORD_DIR, [{ code: 'too-many-records', message: `${names.length} records were added; only the first ${MAX_RECORDS} were validated` }]));
     return verdict(records);
 }
@@ -423,7 +530,12 @@ function changeValidate(cwd: string, target: unknown, rawOpts: unknown): Command
     const range = resolveRange(root, opts.base);
     if (!range.ok) return bail(range.failure.code, range.failure.message, range.failure.remedy);
 
-    const run: ValidateRun = { root, head: range.head, mergeBaseSha: range.mergeBase, strict: opts.strict === true, dir: inspectRecordDir(root), ancestors: new Map(), late: new Map() };
+    const tip = deliveryBase(root, opts.base)?.ref ?? null;
+    const run: ValidateRun = {
+        root, head: range.head, mergeBaseSha: range.mergeBase, strict: opts.strict === true, dir: inspectRecordDir(root), ancestors: new Map(), late: new Map(),
+        closure: branchClosure(root, range.mergeBase, range.head, { tip }), tip,
+        standingOf: recordStandings(root, null, { mergeBase: range.mergeBase, tip }),
+    };
     const outcome = rel !== null ? verdict([validateOne(run, rel, false)]) : branchVerdict(run);
     if (outcome === null) return bail('git-failed', `git could not list the records added since ${range.mergeBase.slice(0, 12)}`);
     const moved = headMovedFailure(root, range.head);

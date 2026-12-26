@@ -3,12 +3,10 @@ import os from 'os';
 import path from 'path';
 import { computeSensorStatus } from '../../../src/commands/sensors/status';
 
-/**
- * RF-3.4 — status surfaces a non-blocking warning when a configured enabled
- * sensor lacks effective `inputs` (not cacheable). Warnings must not degrade
- * `overall`, and opt-out / native-gate must stay silent.
- */
-describe('computeSensorStatus inputs warnings (RF-3.4)', () => {
+/** What status must never say again: no result is reused, so declaring inputs buys nothing (CAC-01). */
+const PROMISE_OF_REUSE = /cacheable|reuse|effective inputs|lacks inputs|declare inputs/i;
+
+describe('computeSensorStatus says nothing about reuse, with or without inputs (CAC-01)', () => {
     let tmpDir: string;
     let previousHome: string | undefined;
     let home: string;
@@ -49,30 +47,29 @@ describe('computeSensorStatus inputs warnings (RF-3.4)', () => {
         };
     }
 
-    it('warns when an enabled sensor lacks effective inputs (not cacheable)', async () => {
-        writeOnlyProject({ custom: projectSensor() });
+    it.each([
+        ['without patterns', {}],
+        ['with patterns', { inputs: ['**/*.ts'] }],
+    ])('gives no advisory for an enabled project sensor %s', async (_name, extra) => {
+        writeOnlyProject({ custom: projectSensor(extra) });
 
         const result = await computeSensorStatus(tmpDir);
 
         expect(result.overall).toBe('READY');
-        expect(result.warnings).toEqual(expect.arrayContaining([
-            expect.objectContaining({
-                sensor: 'custom',
-                detail: expect.stringMatching(/not cacheable|no effective inputs|lacks inputs/i),
-            }),
-        ]));
+        expect(result).not.toHaveProperty('warnings');
+        expect(JSON.stringify(result)).not.toMatch(PROMISE_OF_REUSE);
     });
 
-    it('does not warn when effective inputs are present', async () => {
-        writeOnlyProject({ custom: projectSensor({ inputs: ['**/*.ts'] }) });
+    it('still rejects patterns that are not valid, which is a real manifest problem', async () => {
+        writeOnlyProject({ custom: projectSensor({ inputs: ['../outside/**'] }) });
 
         const result = await computeSensorStatus(tmpDir);
 
-        expect(result.overall).toBe('READY');
-        expect(result.warnings ?? []).toEqual([]);
+        expect(result.overall).not.toBe('READY');
+        expect(result.reason).toMatch(/schema-invalid.*inputs/);
     });
 
-    it('does not warn for disabled sensors that lack inputs', async () => {
+    it('reports a disabled sensor as disabled, with no advisory', async () => {
         writeOnlyProject({ custom: projectSensor({ enabled: false }) });
 
         const result = await computeSensorStatus(tmpDir);
@@ -95,7 +92,7 @@ describe('computeSensorStatus inputs warnings (RF-3.4)', () => {
         expect(result.warnings ?? []).toEqual([]);
     });
 
-    it('uses pack-variant inputs as effective inputs (no warning when only the pack declares them)', async () => {
+    it('gives no advisory when only the pack declares patterns', async () => {
         const registry = path.join(home, 'registries', 'baseline');
         fs.mkdirSync(path.join(registry, 'sensor-packs', 'js-ts'), { recursive: true });
         fs.writeFileSync(path.join(home, 'registries.json'), JSON.stringify([
@@ -161,7 +158,7 @@ describe('computeSensorStatus inputs warnings (RF-3.4)', () => {
         expect(result.warnings ?? []).toEqual([]);
     });
 
-    it('warns for pack-bound enabled sensors when neither project nor pack variant provides inputs', async () => {
+    it('gives no advisory when neither the project nor the pack variant declares patterns', async () => {
         const registry = path.join(home, 'registries', 'baseline');
         fs.mkdirSync(path.join(registry, 'sensor-packs', 'js-ts'), { recursive: true });
         fs.writeFileSync(path.join(home, 'registries.json'), JSON.stringify([
@@ -223,16 +220,11 @@ describe('computeSensorStatus inputs warnings (RF-3.4)', () => {
         const result = await computeSensorStatus(tmpDir);
 
         expect(result.overall).toBe('READY');
-        expect(result.warnings).toEqual(expect.arrayContaining([
-            expect.objectContaining({
-                sensor: 'lint',
-                detail: expect.stringMatching(/not cacheable|no effective inputs|lacks inputs/i),
-            }),
-        ]));
+        expect(result).not.toHaveProperty('warnings');
     });
 });
 
-describe('awm sensors status CLI renders inputs warnings (RF-3.4)', () => {
+describe('awm sensors status CLI output (CAC-01)', () => {
     let tmpDir: string;
     let previousHome: string | undefined;
     let home: string;
@@ -271,7 +263,11 @@ describe('awm sensors status CLI renders inputs warnings (RF-3.4)', () => {
         fs.rmSync(home, { recursive: true, force: true });
     });
 
-    it('prints warning text in human-readable status output without failing READY', async () => {
+    it.each([
+        ['a project sensor without patterns', undefined],
+        ['a legacy manifest', { pack: 'js-ts', sensors: { custom: { cmd: 'eslint .', fast: true } } }],
+    ])('prints no promise of reuse for %s', async (_name, manifest) => {
+        if (manifest) fs.writeFileSync(path.join(tmpDir, '.awm', 'sensors.json'), JSON.stringify(manifest));
         const { Command } = require('commander');
         const { registerSensorsCommand } = require('../../../src/commands/sensors/index');
         const program = new Command();
@@ -285,7 +281,8 @@ describe('awm sensors status CLI renders inputs warnings (RF-3.4)', () => {
             const rendered = output.mock.calls.flat().join('\n');
             expect(rendered).toMatch(/READY/);
             expect(rendered).toMatch(/custom/);
-            expect(rendered).toMatch(/not cacheable|no effective inputs|lacks inputs/i);
+            expect(rendered).not.toMatch(PROMISE_OF_REUSE);
+            expect(rendered).not.toContain('⚠');
             expect(exitSpy).not.toHaveBeenCalled();
         } finally {
             output.mockRestore();

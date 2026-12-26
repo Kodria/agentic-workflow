@@ -1,6 +1,7 @@
 // Leaf module: how every git child of the change-record code is spawned. No sibling imports.
 
 import { execFileSync } from 'child_process';
+import { programPath } from '../program-path';
 
 export const GIT_TIMEOUT_MS = 15000;
 
@@ -64,10 +65,15 @@ export function gitSpawnOptions(cwd: string, extras: GitSpawnExtras = {}) {
  * stderr onto ours), as tests/structural/exec-invocation-explicit-stdio.test.ts requires. Throws like execFileSync does.
  */
 export function execGit(cwd: string, args: string[], extras: GitSpawnExtras = {}): string {
-    return execFileSync('git', args, { ...gitSpawnOptions(cwd, extras), stdio: ['ignore', 'pipe', extras.stderr ?? 'pipe'] });
+    return execFileSync(programPath('git'), args, { ...gitSpawnOptions(cwd, extras), stdio: ['ignore', 'pipe', extras.stderr ?? 'pipe'] });
 }
 
 /** Like execGit, but returns the raw bytes of stdout (no decoding): for content that must be checked as UTF-8 strictly. */
 export function execGitBytes(cwd: string, args: string[], extras: GitSpawnExtras = {}): Buffer {
-    return execFileSync('git', args, { ...gitSpawnOptions(cwd, extras), encoding: 'buffer' as const, stdio: ['ignore', 'pipe', extras.stderr ?? 'pipe'] });
+    return execFileSync(programPath('git'), args, { ...gitSpawnOptions(cwd, extras), encoding: 'buffer' as const, stdio: ['ignore', 'pipe', extras.stderr ?? 'pipe'] });
+}
+
+/** Like execGit, but hands `input` to git on stdin: for path lists that would not fit on a command line. */
+export function execGitInput(cwd: string, args: string[], input: string, extras: GitSpawnExtras = {}): string {
+    return execFileSync(programPath('git'), args, { ...gitSpawnOptions(cwd, extras), input, stdio: ['pipe', 'pipe', extras.stderr ?? 'pipe'] });
 }

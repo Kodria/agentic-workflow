@@ -46,16 +46,30 @@ export function resolveRange(root: string, explicitBase: string | undefined): Ra
     const head = headSha(root);
     if (head === null) return failure('git-failed', 'git could not read HEAD');
     if (explicitBase !== undefined && !isSafeRef(explicitBase)) return unsafeBase(explicitBase);
+    const found = sharedBase(root, explicitBase);
+    if ('mergeBase' in found) return { ok: true, head, mergeBase: found.mergeBase };
+    if (found.named === null) return failure('base-unresolved', 'could not resolve a base branch', REMEDY_BASE);
+    return failure('base-unresolved', `no merge base between "${esc(found.named)}" and HEAD`, REMEDY_BASE);
+}
+
+/** The first candidate that shares history with HEAD: its ref and the merge base. Without one, the first that named a commit. */
+function sharedBase(root: string, explicitBase: string | undefined): { ref: string; mergeBase: string } | { named: string | null } {
     let named: string | null = null;
     for (const { ref, name } of baseCandidates(root, explicitBase)) {
         const sha = commitSha(root, ref);
         if (sha === null) continue;
         named ??= name;
         const mergeBaseSha = mergeBase(root, sha);
-        if (mergeBaseSha !== null) return { ok: true, head, mergeBase: mergeBaseSha };
+        if (mergeBaseSha !== null) return { ref, mergeBase: mergeBaseSha };
     }
-    if (named === null) return failure('base-unresolved', 'could not resolve a base branch', REMEDY_BASE);
-    return failure('base-unresolved', `no merge base between "${esc(named)}" and HEAD`, REMEDY_BASE);
+    return { named };
+}
+
+/** The delivery base `resolveRange` takes, with the ref that names it, for who has to follow it as it moves; null without one. */
+export function deliveryBase(root: string, explicitBase: string | undefined): { ref: string; mergeBase: string } | null {
+    if (explicitBase !== undefined && !isSafeRef(explicitBase)) return null;
+    const found = sharedBase(root, explicitBase);
+    return 'mergeBase' in found ? found : null;
 }
 
 /** `HEAD_MOVED` when HEAD is no longer `head` (or cannot be read), else null: a verdict about a moving target is never given. */

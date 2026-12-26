@@ -58,6 +58,7 @@
     "simple-git": "4.0.2"
   },
   "devDependencies": {
+    "@jest/test-sequencer": "30.2.0",
     "@types/jest": "^30.0.0",
     "@types/js-yaml": "4.0.9",
     "@types/node": "^25.3.0",

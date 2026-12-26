@@ -4,6 +4,7 @@
 // referencia falsa.
 import { activeRequestProblems, type JournalState, type VerificationItem, type VerificationKind } from '../../core/journal/types';
 import { ABSENT_JOURNAL_DETAIL } from '../../core/journal/store';
+import { operationOf } from '../../core/audit/events';
 
 export type GateCategory =
     | 'corrupt' | 'absent' | 'cycle-blocked' | 'live-job' | 'pending-task'
@@ -13,6 +14,17 @@ export type GateCategory =
     | 'corrupt-state' | 'absent-state' | 'wrong-context' | 'foreign-task' | 'routing-evidence';
 export interface GateReason { category: GateCategory; detail: string; }
 export interface GateResult { pass: boolean; reasons: GateReason[]; }
+
+/**
+ * The audit fact of one gate evaluation. Observation only: it never changes the decision.
+ * Only the outcome is recorded, never the free text of its reasons.
+ */
+export function gateCheckResult(result: GateResult, evaluationId: string, captureMs: number): Record<string, unknown> {
+    return {
+        type: 'check.result', operationId: operationOf('job-gate', evaluationId),
+        data: { checkId: 'job-gate', result: result.pass ? 'pass' : 'fail', captureMs },
+    };
+}
 
 /** Recomputo de vigencia inyectado: el CLI/supervisor pasan computeFingerprint
  *  real; null = no demostrable => NO certifica. */

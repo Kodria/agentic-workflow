@@ -1,6 +1,10 @@
 import type { Selection } from './types';
-import { spawn } from 'child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import os from 'os';
+import { programLaunch, programPath, type ProgramHost } from '../program-path';
 import { readCodexRolloutSelection } from './native-codex-rollout';
+import type { ObservedContext } from '../audit/events';
+import { assessReturn, dispatchIdOf, observedContext } from '../evidence/native-verdict';
 export { normalizeCodexRolloutSelection } from './native-codex-rollout';
 
 export type CodexCatalogDiscovery = {
@@ -94,7 +98,7 @@ export function normalizeCodexModelCatalog(value: unknown): CodexCatalogDiscover
     return { provenance: 'native-catalog', selections, nativeDispatchVerified: false, actualModelVerified: false };
 }
 
-export type CodexCatalogQuery = { command: string; args: string[]; timeoutMs: number };
+export type CodexCatalogQuery = { command: string; args: string[]; timeoutMs: number; host?: ProcessHost };
 
 export type CodexChildThreadQuery = CodexCatalogQuery & { parentThreadId: string; childThreadId: string; codexHome?: string };
 
@@ -108,7 +112,7 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
     const childThreadId = boundedText(input.childThreadId, 'child thread id');
     if (parentThreadId === childThreadId) throw new Error('Codex child and parent thread ids must differ');
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+        const { child, end } = launcher(input.command, input.args, input.host ?? thisHost(), DIRECT)();
         let settled = false;
         let buffer = '';
         let expectedId = 1;
@@ -116,7 +120,7 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            child.kill();
+            end();
             if (error) reject(error);
             else { nativeChildObservations.set(observed!, JSON.stringify(observed!)); resolve(observed!); }
         };
@@ -171,6 +175,208 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
     });
 }
 
+/** A controller thread carries its whole history; a child turn does not. */
+const MAX_THREAD_RESPONSE = 32 * 1024 * 1024;
+
+/** How processes are started and ended, and on what machine; injected to exercise another platform. */
+export interface ProcessHost extends ProgramHost { platform: NodeJS.Platform; spawn: typeof spawn; execFileSync: typeof execFileSync; }
+
+const thisHost = (): ProcessHost => ({ platform: os.platform(), spawn, execFileSync });
+
+export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string };
+
+export type CodexDispatchReturn =
+    /** No single parent-child-turn relation can be established for the dispatch. */
+    | { status: 'unlinked' | 'ambiguous' }
+    /** `text` is the final agent message of the completed reserved turn, never a concatenation. */
+    | {
+        status: 'pending' | 'interrupted' | 'final'; childThreadId: string; turnId: string | null; text: string | null;
+        /** Size and sources of the turn's prompt, and how long the server says the turn took. */
+        context: ObservedContext | null; durationMs: number | null;
+    };
+
+type Row = Record<string, unknown>;
+
+function turnsOf(thread: Row): Array<Row & { id: string; items: Row[] }> {
+    if (!Array.isArray(thread.turns) || thread.turns.length > 4096) throw new Error('Codex thread turns are invalid');
+    return thread.turns.map((raw: unknown) => {
+        const turn = record(raw, 'Codex turn');
+        boundedText(turn.id, 'Codex turn id');
+        if (!Array.isArray(turn.items) || turn.items.length > 16384) throw new Error('Codex turn items are invalid');
+        return { ...turn, id: turn.id as string, items: turn.items.map((item: unknown) => record(item, 'Codex thread item')) };
+    });
+}
+
+/** The single child the parent's tool calls handed this dispatch to. */
+export function linkCodexDispatch(value: unknown, parentThreadId: string, dispatchId: string):
+    { status: 'unlinked' | 'ambiguous' } | { status: 'linked'; childThreadId: string; spawned: boolean } {
+    const thread = record(record(value, 'Codex thread/read response').thread, 'Codex parent thread');
+    if (thread.id !== parentThreadId) throw new Error('Codex parent thread id mismatch');
+    const calls = turnsOf(thread).flatMap((turn) => turn.items).filter((item) => item.type === 'collabAgentToolCall'
+        && item.status === 'completed' && item.senderThreadId === parentThreadId && dispatchIdOf(item.prompt) === dispatchId);
+    if (calls.length === 0) return { status: 'unlinked' };
+    const receivers = new Set<unknown>();
+    for (const call of calls) {
+        if (!Array.isArray(call.receiverThreadIds) || call.receiverThreadIds.length !== 1) return { status: 'ambiguous' };
+        receivers.add(call.receiverThreadIds[0]);
+    }
+    if (receivers.size !== 1) return { status: 'ambiguous' };
+    const childThreadId = boundedText([...receivers][0], 'Codex child thread id');
+    if (childThreadId === parentThreadId) return { status: 'unlinked' };
+    return { status: 'linked', childThreadId, spawned: calls.every((call) => call.tool === 'spawnAgent') };
+}
+
+/** The exact turn of the child that received the dispatch, and its final answer. */
+export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: string; childThreadId: string; dispatchId: string; spawned: boolean }): CodexDispatchReturn {
+    const thread = record(record(value, 'Codex thread/read response').thread, 'Codex child thread');
+    if (thread.id !== input.childThreadId || thread.parentThreadId !== input.parentThreadId) return { status: 'unlinked' };
+    const turns = turnsOf(thread);
+    const prompt = (turn: { items: Row[] }): Row | undefined => turn.items.find((item) => item.type === 'userMessage');
+    const header = (turn: { items: Row[] }): string | null => {
+        const content = prompt(turn)?.content;
+        const first = Array.isArray(content) ? content.find((part: Row) => part?.type === 'text') as Row | undefined : undefined;
+        return dispatchIdOf(first?.text);
+    };
+    /** The closing answer of a completed turn, when it can be told apart. */
+    const answer = (turn: { items: Row[] }): string | null => {
+        const items = turn.items.filter((item) => item.type !== 'reasoning');
+        const last = items.filter((item) => item.type === 'agentMessage').pop();
+        // Without a declared phase only the closing item of the turn can be its answer.
+        const final = last && (last.phase === 'final_answer' || ((last.phase === null || last.phase === undefined) && items[items.length - 1] === last));
+        return final && typeof last.text === 'string' ? last.text : null;
+    };
+    const asksForContext = (turn: Row & { items: Row[] }): boolean => {
+        const text = turn.status === 'completed' ? answer(turn) : null;
+        return text !== null && assessReturn(text).issue === 'needs-context';
+    };
+    let matching = turns.filter((turn) => header(turn) === input.dispatchId);
+    // A spawned child whose only turn exposes no prompt is still the turn the parent opened.
+    if (matching.length === 0 && input.spawned && turns.length === 1 && !prompt(turns[0])) matching = turns;
+    const observed = (status: 'pending' | 'interrupted' | 'final', origin: (Row & { id: string; items: Row[] }) | null, text: string | null,
+        ran: Row | null): CodexDispatchReturn => {
+        const content = origin ? prompt(origin)?.content : undefined;
+        const briefing = Array.isArray(content) ? content.filter((part: Row) => part?.type === 'text' && typeof part.text === 'string').map((part: Row) => part.text as string).join('') : '';
+        const durationMs = ran && Number.isSafeInteger(ran.durationMs) && (ran.durationMs as number) >= 0 ? ran.durationMs as number : null;
+        return { status, childThreadId: input.childThreadId, turnId: origin?.id ?? null, text, context: briefing === '' ? null : observedContext(briefing), durationMs };
+    };
+    if (matching.length === 0) return turns.length === 0 ? observed('pending', null, null, null) : { status: 'unlinked' };
+    // A request for context is not a final: the answer comes in a later turn of the same child.
+    const chain = [matching[0]];
+    for (const next of turns.slice(turns.indexOf(matching[0]) + 1)) {
+        const addressed = header(next);
+        if (!asksForContext(chain[chain.length - 1]) || (addressed !== null && addressed !== input.dispatchId)) break;
+        chain.push(next);
+    }
+    if (matching.some((turn) => !chain.includes(turn))) return { status: 'ambiguous' };
+    if (chain.some((turn) => turn.itemsView !== undefined && turn.itemsView !== 'full')) return { status: 'unlinked' };
+    // The turn that received the dispatch identifies it; the last one of the exchange answers it.
+    const origin = chain[0];
+    const turn = chain[chain.length - 1];
+    // One turn's duration is not that of the whole exchange.
+    const ran = chain.length === 1 ? turn : null;
+    if (turn.status === 'interrupted' || turn.status === 'failed') return observed('interrupted', origin, null, ran);
+    if (turn.status !== 'completed') return observed('pending', origin, null, ran);
+    return observed('final', origin, answer(turn), ran);
+}
+
+/** `ownGroup`: on POSIX, end its descendants with it. `stderr`: what becomes of the child's. */
+type LaunchMode = { ownGroup: boolean; stderr: 'pipe' | 'ignore' };
+const DIRECT: LaunchMode = { ownGroup: false, stderr: 'pipe' };
+
+/**
+ * Starts the app-server and knows how to end everything it started. On Windows programLaunch decides what runs
+ * (maybe the npm `.cmd` shim through `cmd.exe`), so the whole tree is ended with `taskkill`. The app-server reads
+ * threads from its own home and needs no checkout.
+ */
+function launcher(command: string, args: string[], host: ProcessHost, mode: LaunchMode): () => { child: ChildProcessWithoutNullStreams; end: () => void } {
+    const windows = host.platform === 'win32';
+    const launch = programLaunch(command, args, host);
+    return () => {
+        const child = host.spawn(launch.file, launch.args, {
+            stdio: ['pipe', 'pipe', mode.stderr], shell: false, windowsHide: true, detached: !windows && mode.ownGroup, ...launch.options,
+        }) as ChildProcessWithoutNullStreams;
+        const end = (): void => {
+            try {
+                if (child.pid !== undefined) {
+                    if (windows) host.execFileSync(programPath('taskkill', host), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+                    else if (mode.ownGroup) process.kill(-child.pid, 'SIGKILL');
+                }
+            } catch { /* already gone */ }
+            child.kill();
+        };
+        return { child, end };
+    };
+}
+
+/** Read-only: initialize, read the parent, then the one child it names. Never starts a thread or turn. */
+export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<CodexDispatchReturn> {
+    if (!input || typeof input !== 'object' || typeof input.command !== 'string' || input.command.length === 0 || input.command.length > 4096
+        || !Array.isArray(input.args) || input.args.length > 16 || input.args.some(arg => typeof arg !== 'string' || arg.length > 65536)
+        || !Number.isInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30000) throw new Error('Codex dispatch query is invalid');
+    const parentThreadId = boundedText(input.parentThreadId, 'parent thread id');
+    const dispatchId = boundedText(input.dispatchId, 'dispatch id');
+    const launch = launcher(input.command, input.args, input.host ?? thisHost(), { ownGroup: true, stderr: 'ignore' });
+    return new Promise((resolve, reject) => {
+        const { child, end } = launch();
+        let settled = false;
+        let chunks: string[] = [];
+        let size = 0;
+        let expectedId = 1;
+        let link: { childThreadId: string; spawned: boolean } | null = null;
+        const finish = (error?: Error, result?: CodexDispatchReturn): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            end();
+            if (error) reject(error);
+            else resolve(result!);
+        };
+        const send = (request: unknown): void => { if (!settled) child.stdin.write(`${JSON.stringify(request)}\n`); };
+        const readThread = (threadId: string): void => send({ id: ++expectedId, method: 'thread/read', params: { threadId, includeTurns: true } });
+        const receive = (line: string): void => {
+            const message = record(JSON.parse(line), 'Codex protocol response');
+            if (message.id === undefined) return;
+            if (message.id !== expectedId) throw new Error('Codex protocol response id mismatch');
+            if (message.error !== undefined) throw new Error('Codex app-server rejected thread/read request');
+            if (expectedId === 1) {
+                record(message.result, 'Codex initialize result');
+                send({ method: 'initialized' });
+                readThread(parentThreadId);
+                return;
+            }
+            if (!link) {
+                const found = linkCodexDispatch(message.result, parentThreadId, dispatchId);
+                if (found.status !== 'linked') return finish(undefined, { status: found.status });
+                link = found;
+                readThread(found.childThreadId);
+                return;
+            }
+            finish(undefined, readCodexDispatchTurn(message.result, { parentThreadId, dispatchId, ...link }));
+        };
+        const timer = setTimeout(() => finish(new Error('Codex dispatch query timed out')), input.timeoutMs);
+        child.on('error', () => finish(new Error('Codex app-server could not be started')));
+        child.stdin.on('error', () => finish(new Error('Codex app-server input failed')));
+        child.on('close', () => finish(new Error('Codex app-server exited before thread/read response')));
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => {
+            if (settled) return;
+            size += chunk.length;
+            if (size > MAX_THREAD_RESPONSE) return finish(new Error('Codex thread/read response exceeds 32 MiB'));
+            chunks.push(chunk);
+            if (!chunk.includes('\n')) return;
+            const lines = chunks.join('').split('\n');
+            chunks = [lines.pop()!];
+            try {
+                for (const line of lines) if (!settled && line.trim()) receive(line);
+            } catch (error) {
+                // A parse error may quote the response: only a static message leaves this function.
+                finish(new Error(error instanceof SyntaxError ? 'Codex protocol returned invalid JSON' : (error as Error).message));
+            }
+        });
+        send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'awm', title: 'AWM native observation', version: '1.0.0' } } });
+    });
+}
+
 /** Explicit no-inference App Server discovery. Never invoked by doctor/preflight. */
 export function queryCodexModelCatalog(input: CodexCatalogQuery): Promise<CodexCatalogDiscovery> {
     if (!input || typeof input !== 'object'
@@ -181,7 +387,7 @@ export function queryCodexModelCatalog(input: CodexCatalogQuery): Promise<CodexC
         throw new Error('Codex catalog query is invalid');
     }
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+        const { child, end: stop } = launcher(input.command, input.args, input.host ?? thisHost(), DIRECT)();
         let settled = false;
         let buffer = '';
         let nextRequestId = 2;
@@ -192,7 +398,7 @@ export function queryCodexModelCatalog(input: CodexCatalogQuery): Promise<CodexC
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            child.kill();
+            stop();
             if (error) reject(error);
             else resolve(result!);
         };

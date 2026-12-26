@@ -5,16 +5,19 @@ import { computeSensorStatus } from '../sensors/status';
 import { detectStack } from '../sensors/detection';
 import { SensorManifest, SensorStatusResult } from '../sensors/types';
 import { readBaseline } from '../sensors/baseline';
-import { runSensors } from '../sensors/run';
+import { isFrozenOmission, runSensors } from '../sensors/run';
 import { resolveOnPath } from '../../core/paths';
 import { resolveProjectContextSchema } from '../../core/registries';
 import { inspectContextKernel } from '../../core/context-kernel/inspect';
 import { verifyMinCliVersions } from '../../core/registries';
 import { checkCurrentness } from '../../core/currentness/check';
+import { verifyObservedEntry, type EntryVerdict } from '../../core/currentness/entry';
+import { isAgentTarget } from '../../providers';
 import type { CurrentnessReport } from '../../core/currentness/types';
 import { readEffectivePolicy } from '../../core/model-policy/store';
 import { routingSetupGuidance } from '../../core/model-policy/setup-readiness';
 import { evaluateAwmGitignorePolicy } from '../../core/awm-gitignore';
+import { programPath } from '../../core/program-path';
 
 /**
  * Preflight: can this project be gated at all?
@@ -37,7 +40,7 @@ import { evaluateAwmGitignorePolicy } from '../../core/awm-gitignore';
  */
 
 export type PreflightCheck = {
-    id: 'context' | 'context-kernel' | 'manifest' | 'tools' | 'pack' | 'host' | 'sensors-baseline' | 'sensors-inputs' | 'sensors-execution' | 'compatibility' | 'currentness' | 'routing-setup' | 'awm-gitignore';
+    id: 'context' | 'context-kernel' | 'manifest' | 'tools' | 'pack' | 'host' | 'sensors-baseline' | 'sensors-execution' | 'compatibility' | 'currentness' | 'routing-setup' | 'awm-gitignore' | 'entry';
     ok: boolean;
     /** Informational warning: rendered prominently, but does not degrade the harness. */
     advisory?: boolean;
@@ -66,6 +69,9 @@ export type PreflightReport = {
     checks: PreflightCheck[];
     /** Present only for the explicit authoritative, remote currentness gate. */
     currentness?: CurrentnessReport;
+    /** Whether this session's instructions are the current ones. `preflight` always sets it:
+     *  outside an agent session it is `unverified`. Optional only for hand-built reports. */
+    entry?: EntryVerdict;
 };
 
 export type PreflightOptions = {
@@ -73,6 +79,8 @@ export type PreflightOptions = {
     verifySensors?: boolean;
     /** Query authoritative npm/Git sources; default preflight remains fully local. */
     requireCurrent?: boolean;
+    /** Host whose session is checked; defaults to claude-code inside a Claude Code session. */
+    provider?: string;
 };
 
 const MANIFEST = path.join('.awm', 'sensors.json');
@@ -137,7 +145,7 @@ function checkContextKernel(cwd: string): PreflightCheck | null {
             ok: false,
             advisory: true,
             detail: 'legacy full context — Context Kernel v1 migration available',
-            remedy: 'run project-context-init and review the generated rule trace; awm update never rewrites project files',
+            remedy: inspection.remedy,
         };
     }
     if (inspection.state === 'valid') {
@@ -153,6 +161,19 @@ function checkContextKernel(cwd: string): PreflightCheck | null {
         advisory: false,
         detail: inspection.detail,
         remedy: inspection.remedy,
+    };
+}
+
+/**
+ * Static entry control shared by direct and orchestrated entries (ENT-02). Evidence that the
+ * session is stale blocks; a host that cannot be verified only warns and is never accredited.
+ */
+function checkEntry(entry: EntryVerdict): PreflightCheck {
+    if (entry.accepted) return { id: 'entry', ok: true, detail: entry.detail };
+    return {
+        id: 'entry', ok: false, advisory: !entry.reloadRequired,
+        detail: entry.reloadRequired ? entry.detail : `session entry not verified: ${entry.detail}`,
+        remedy: entry.remedy,
     };
 }
 
@@ -387,27 +408,6 @@ function checkSensorsBaseline(cwd: string, status: SensorStatusResult): Prefligh
 }
 
 /**
- * RF-3.4 — advisory only: enabled sensors without effective `inputs` are not cacheable.
- * Sourced from `computeSensorStatus().warnings` so status and preflight stay aligned.
- * Omitted when there is nothing to warn about (including opt-out / native-gate).
- */
-function checkSensorsInputs(status: SensorStatusResult): PreflightCheck | null {
-    // RF-3.4 only — ignore RF-3.1 test-baseline-refresh advisories on the same channel.
-    const warnings = (status.warnings ?? []).filter(
-        entry => entry.kind === 'uncacheable-inputs' || (entry.kind === undefined && /not cacheable|no effective inputs/i.test(entry.detail)),
-    );
-    if (warnings.length === 0) return null;
-    const names = warnings.map(entry => entry.sensor).join(', ');
-    return {
-        id: 'sensors-inputs',
-        ok: false,
-        advisory: true,
-        detail: `${names} lack effective inputs and are not cacheable`,
-        remedy: 'declare inputs on those sensors (project override or pack variant) so results can be reused',
-    };
-}
-
-/**
  * Empirical diagnostics intentionally name only stable execution facts. Sensor output
  * can include source, environment values, or tool-specific unbounded text; preflight
  * is a phase gate, not a log transport, so none of that crosses this boundary.
@@ -444,7 +444,14 @@ function executionRemedy(output: Awaited<ReturnType<typeof runSensors>>): string
 /** Run the full read-only sensor gate and reject every verdict except `pass`. */
 export async function checkSensorExecution(cwd: string): Promise<PreflightCheck> {
     try {
-        const output = await runSensors({ cwd, all: true });
+        const output = await runSensors({ cwd, all: true, requestedBy: 'preflight' });
+        if (isFrozenOmission(output)) {
+            return {
+                id: 'sensors-execution', ok: false,
+                detail: `sensor execution omitted: no sensor was launched (${output.reason})`,
+                remedy: 'the quality cycle is sealed: finish its delivery, or return to execution with `awm cycle reopen --run <id>`',
+            };
+        }
         if (output.overall === 'pass') {
             const invalid = output.invalidEntries ?? [];
             if (invalid.length > 0) {
@@ -528,7 +535,7 @@ function checkAwmGitignore(cwd: string): PreflightCheck {
 function checkHost(cwd: string): PreflightCheck {
     let remote: string;
     try {
-        remote = execFileSync('git', ['remote', 'get-url', 'origin'], {
+        remote = execFileSync(programPath('git'), ['remote', 'get-url', 'origin'], {
             cwd,
             encoding: 'utf-8',
             stdio: ['ignore', 'pipe', 'ignore'], // no origin / not a repo prints to stderr — keep it off the operator's screen
@@ -604,22 +611,25 @@ function checkAuthoritativeCurrentness(report: CurrentnessReport): PreflightChec
         };
 }
 
-export async function preflight(cwd: string = process.cwd(), opts: PreflightOptions = {}): Promise<PreflightReport> {
+export async function preflight(cwd: string = process.cwd(), opts: PreflightOptions = {}): Promise<PreflightReport & { entry: EntryVerdict }> {
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)
         || (opts.verifySensors !== undefined && typeof opts.verifySensors !== 'boolean')
         || (opts.requireCurrent !== undefined && typeof opts.requireCurrent !== 'boolean')) {
         throw new Error('preflight options must contain optional boolean verifySensors and requireCurrent');
     }
+    if (opts.provider !== undefined && !isAgentTarget(opts.provider)) {
+        throw new Error(`preflight provider is unknown: ${String(opts.provider)}`);
+    }
+    // Always reported, so no consumer can read a missing verdict as acceptance. The check line is
+    // added only when a provider was named or an agent session is observable.
+    const entry = verifyObservedEntry({ cwd, requested: opts.provider });
     const sensorStatus = await computeSensorStatus(cwd);
     const manifestExists = sensorStatus.mode !== 'missing';
-    // RF-3.4: advisory inputs/cacheability warning (status.warnings is empty for
-    // opt-out / native-gate / missing, so this stays quiet there).
-    const sensorsInputs = checkSensorsInputs(sensorStatus);
-
     const contextKernel = checkContextKernel(cwd);
     const checks: PreflightCheck[] = [
         checkContext(cwd),
         ...(contextKernel ? [contextKernel] : []),
+        ...(entry.provider === 'unknown' ? [] : [checkEntry(entry)]),
         checkManifest(sensorStatus),
         // Skipped when there is no manifest: reporting "tools broken" (or nudging toward
         // a baseline that has nothing to snapshot) on a repo that was never set up
@@ -629,7 +639,6 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
                 ...(sensorStatus.mode !== 'invalid' ? [await checkTools(cwd, sensorStatus), checkPack(cwd, sensorStatus)] : []),
                 checkSensorsBaseline(cwd, sensorStatus),
             ] : []),
-        ...(sensorsInputs ? [sensorsInputs] : []),
         // The empirical mode is intentionally opt-in: ordinary preflight remains a
         // quick static inspection and must not dispatch project software.
         ...(opts.verifySensors === true ? [await checkSensorExecution(cwd)] : []),
@@ -645,7 +654,8 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
 
     const blockingFailure = (check: PreflightCheck): boolean => !check.ok && check.advisory !== true;
     const invalidContextKernel = contextKernel !== null && blockingFailure(contextKernel);
-    const status = invalidContextKernel ? 'degraded'
+    const staleEntry = entry.reloadRequired;
+    const status = invalidContextKernel || staleEntry ? 'degraded'
         : sensorStatus.mode === 'native-gate' ? 'native_gate'
         : sensorStatus.mode === 'opt-out' ? 'ungated'
         : !manifestExists ? 'not_configured'
@@ -657,7 +667,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
         checks.splice(checks.length - 1, 0, checkAuthoritativeCurrentness(currentness));
     }
     const strictFailure = checks.some(blockingFailure);
-    const strictStatus = invalidContextKernel ? 'degraded'
+    const strictStatus = invalidContextKernel || staleEntry ? 'degraded'
         : sensorStatus.mode === 'native-gate' ? 'native_gate'
         : sensorStatus.mode === 'opt-out' ? 'ungated'
         : !manifestExists ? 'not_configured'
@@ -673,6 +683,7 @@ export async function preflight(cwd: string = process.cwd(), opts: PreflightOpti
         projectRoot: sensorStatus.projectRoot ?? path.resolve(cwd),
         manifestPath: sensorStatus.manifestPath ?? path.join(path.resolve(cwd), MANIFEST),
         ...(authorityRemedy ? { remedy: authorityRemedy } : {}),
+        entry,
     };
     return currentness ? { status: strictStatus, checks, currentness, ...authority } : { status, checks, ...authority };
 }

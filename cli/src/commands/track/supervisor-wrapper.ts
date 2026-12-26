@@ -12,6 +12,7 @@ import { writeFileAtomicDurable, fsyncDirSync } from '../../core/atomic-file';
 import { initJournal, readJournal } from '../../core/journal/store';
 import { supervisorLockPath } from '../../core/journal/paths';
 import type { TrackPhase } from '../../core/tracks/types';
+import { programPath } from '../../core/program-path';
 
 export interface SupervisorWrapperOptions {
     worktreePath: string;
@@ -43,7 +44,7 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => set
 const LAUNCH_PHASES: TrackPhase[] = ['ACTIVE', 'JOIN_REQUESTED', 'FROZEN', 'JOIN_INTENT', 'MERGED_UNVERIFIED', 'JOINED'];
 
 function localBranch(worktreePath: string): string {
-    return execFileSync('git', ['branch', '--show-current'], { cwd: worktreePath, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
+    return execFileSync(programPath('git'), ['branch', '--show-current'], { cwd: worktreePath, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
 }
 
 function defaultLaunchWatch(worktreePath: string): void {

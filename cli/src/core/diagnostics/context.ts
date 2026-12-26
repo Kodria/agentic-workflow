@@ -15,6 +15,7 @@ import { classifySkillLinks, managedLinkTargets } from '../skill-integrity';
 import { ManagedArtifactRecord, readArtifactState } from '../artifact-state';
 import { awmHome } from '../paths';
 import { gatherProviderChecks, ScanSkills } from './provider-checks';
+import { programPath } from '../program-path';
 
 // Estado de un artefacto en <dir>/<skill>: link vivo / symlink colgante / ausente.
 function linkState(dir: string, skill: string): 'present' | 'broken' | 'absent' {
@@ -52,11 +53,11 @@ function classifyLinks(names: string[], dir: string, renderer: RendererId): { li
 
 function detectGitState(repoDir: string): GitState {
     try {
-        const porcelain = execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' })
+        const porcelain = execFileSync(programPath('git'), ['status', '--porcelain'], { cwd: repoDir, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' })
             .toString().trim();
         if (porcelain.length > 0) return 'dirty';
         try {
-            const behind = execFileSync('git', ['rev-list', '--count', 'HEAD..@{u}'], { cwd: repoDir, stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, encoding: 'utf8' })
+            const behind = execFileSync(programPath('git'), ['rev-list', '--count', 'HEAD..@{u}'], { cwd: repoDir, stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, encoding: 'utf8' })
                 .toString().trim();
             if (behind !== '' && behind !== '0') return 'behind';
         } catch { /* sin upstream configurado */ }

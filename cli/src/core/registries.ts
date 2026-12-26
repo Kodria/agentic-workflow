@@ -7,6 +7,7 @@ import { formatClassifiedRegistryFailure } from './registry-git-errors';
 import { resolveTargetRef, machineVersionOpts, compareSemver, currentVersion, normalizePin } from './versioning';
 import { cliVersion } from './cli-version';
 import { awmHome } from './paths';
+import { readGuardedFile } from './guarded-read';
 
 // Computed at require-time by calling the shared resolver (single source of truth: core/paths.ts).
 
@@ -170,6 +171,24 @@ export function assertRegularRegistryFile(file: string): boolean {
     if (stat.isSymbolicLink()) throw new Error(`Registry metadata at ${file} must not be a symbolic link`);
     if (!stat.isFile()) throw new Error(`Registry metadata at ${file} must be a regular file`);
     return true;
+}
+
+export const REGISTRY_DOCUMENT_MAX_BYTES = 1024 * 1024;
+
+/** Lectura acotada de un documento de registry (CTX-CONSTITUTION-052). Lanza ante
+ *  cualquier duda, incluidos un padre simbólico, la ausencia y UTF-8 inválido. */
+export function readRegistryDocument(file: string, maxBytes = REGISTRY_DOCUMENT_MAX_BYTES): string {
+    const text = readGuardedFile(file, (descriptor, size) => {
+        const bytes = Buffer.alloc(Number(size));
+        for (let offset = 0; offset < bytes.length;) {
+            const read = fs.readSync(descriptor, bytes, offset, bytes.length - offset, offset);
+            if (read <= 0) throw new Error('file changed while reading');
+            offset += read;
+        }
+        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    }, maxBytes);
+    if (text === null) throw new Error('file does not exist');
+    return text;
 }
 
 /** Verifica que la raíz y cada directorio que AWM consume sean regulares y no tengan
@@ -353,6 +372,8 @@ export interface RegistryManifest {
     minCliVersion?: string;
     /** Optional Context Kernel compatibility declaration (R3). */
     projectContextSchema?: 1;
+    /** Cycle protocols the content of this registry drives (e.g. `quality-evidence/v1`). Optional. */
+    protocols?: string[];
 }
 
 export function readRegistryManifest(root: string): RegistryManifest {
@@ -391,7 +412,14 @@ export function readRegistryManifest(root: string): RegistryManifest {
         }
         projectContextSchema = 1;
     }
-    return { overrides: new Set(overrides as string[]), minCliVersion, projectContextSchema };
+    const protocols = (raw as Record<string, unknown>)?.protocols;
+    if (protocols !== undefined && (!Array.isArray(protocols) || protocols.some((n) => typeof n !== 'string'))) {
+        throw new Error(`Invalid registry manifest at ${file}: "protocols" must be an array of strings`);
+    }
+    return {
+        overrides: new Set(overrides as string[]), minCliVersion, projectContextSchema,
+        ...(protocols === undefined ? {} : { protocols: protocols as string[] }),
+    };
 }
 
 export interface ProjectContextSchemaDeclaration {

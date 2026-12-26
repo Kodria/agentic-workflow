@@ -3,6 +3,7 @@ import { assertVerifiedValidPlanReport, validatePlanFile } from '../../core/plan
 import type { PlanDiagnostic, PlanValidationReport } from '../../core/plan/types';
 import { admitPlan, sanitizeAdmissionReport, type AdmissionInput, type AdmissionReport } from '../../core/admission';
 import { checkCurrentness } from '../../core/currentness/check';
+import { verifyObservedEntry } from '../../core/currentness/entry';
 import { runSensors } from '../sensors/run';
 import { readPreferences } from '../../utils/config';
 import { isAgentTarget } from '../../providers';
@@ -22,6 +23,7 @@ import { queryLocalCodexScope } from '../../core/model-policy/local-codex-scope'
 import { queryLocalEventScope } from '../../core/model-policy/local-event-scope';
 import type { EventReceipt, EventScope } from '../../core/model-policy/capabilities-v2';
 import type { ImplementerProfile, RoutingRole } from '../../core/model-policy/types';
+import { programPath } from '../../core/program-path';
 
 const SUPPORTED_SCHEMA = 'compact-slices/v1, compact-slices/v2';
 const MAX_PATH_LENGTH = 4096;
@@ -46,7 +48,7 @@ export interface PlanCommandDependencies {
 
 function journalObservation(cwd: string): { journalState: ReturnType<typeof readJournal>['state']; journalCorrupt: boolean } {
     try {
-        const branch = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+        const branch = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
         if (!branch) return { journalState: null, journalCorrupt: true };
         const journal = readJournal(cwd, branch);
         return { journalState: journal.state, journalCorrupt: journal.corrupt };
@@ -119,6 +121,7 @@ function reportPayload(report: PlanValidationReport, planPath: string): Record<s
         return {
             state: report.state, path: planPath, schema: report.schema, planId: report.manifest.planId,
             ...(report.dispatchMode ? { dispatchMode: report.dispatchMode } : {}),
+            ...(report.authoring ? { authoring: report.authoring } : {}),
             planDigest: report.planDigest,
             requirements: report.manifest.requirements.length, sources: report.manifest.sources.length,
             commands: report.manifest.commands.length, slices: report.manifest.slices.length, completeOwnership: true,
@@ -146,7 +149,7 @@ export function formatReport(report: PlanValidationReport, planPath: string): st
     const payload = reportPayload(report, planPath);
     switch (report.state) {
     case 'valid':
-        return `Plan validation: valid "${terminalSafe(planPath)}" (${terminalSafe(report.schema)}; ${payload.slices} slices; ${payload.requirements} requirements; complete ownership)\n`;
+        return `Plan validation: valid "${terminalSafe(planPath)}" (${terminalSafe(report.schema)}; ${payload.slices} slices; ${payload.requirements} requirements; complete ownership${report.authoring ? `; authoring ${report.authoring} structure only, proof sufficiency requires review` : ''})\n`;
     case 'migration-required':
         return `Plan validation: migration-required "${terminalSafe(planPath)}" (${terminalSafe(report.reason)})\nMigrate this plan to compact-slices/v1 before execution.\n`;
     case 'invalid':
@@ -306,9 +309,22 @@ export function registerPlanCommand(program: Command, deps: PlanCommandDependenc
                 return { ...base, capabilities: capabilities.state === 'current' ? capabilities.receipt : undefined };
             };
             if (options.controllerAutonomy !== undefined && !isControllerAutonomy(options.controllerAutonomy)) throw new Error(`--controller-autonomy is invalid: ${options.controllerAutonomy} (valid: ${CONTROLLER_AUTONOMIES.join(', ')})`);
+            // ENT-02: the same static entry control as preflight, before any gate runs.
+            const verdict = verifyObservedEntry({ cwd: options.cwd, requested: options.provider });
+            const entry = verdict.provider === 'unknown' ? undefined : verdict;
+            if (entry?.reloadRequired && isAgentTarget(options.provider)) {
+                process.stdout.write(admissionOutput({
+                    state: 'blocked', planState: planReport.state, ...(planReport.state === 'valid' ? { planDigest: planReport.planDigest } : {}),
+                    provider: options.provider, executionMode: executionMode === 'desatendido' ? 'desatendido' : 'interactivo',
+                    journal: 'not-required', currentness: 'not-checked', sensors: 'not-required', entry: entry.state,
+                    diagnostics: [{ code: 'ADMISSION_ENTRY_RELOAD_REQUIRED', message: `Session instructions are stale (${entry.changed.join(', ')}). ${entry.remedy}` }],
+                }, options.json === true));
+                process.exitCode = 2;
+                return;
+            }
             const report = await admitRegistryPlan({ plan: planReport, provider: options.provider, cwd: options.cwd, enabledAgents, executionMode, planPath: normalizedPlanPath, ...journal, requireCurrent: options.requireCurrent === true, verifySensors: options.verifySensors === true, ...(options.controllerAutonomy === undefined ? {} : { controllerAutonomy: options.controllerAutonomy }) },
                 { admitPlan: admission, listRegistries: registryInventory, checkCurrentness: currentnessCheck, runSensors: sensorRun, readRouting });
-            process.stdout.write(admissionOutput(report, options.json === true));
+            process.stdout.write(admissionOutput({ ...report, ...(entry ? { entry: entry.state } : {}) }, options.json === true));
             if (report.state !== 'admitted') process.exitCode = 2;
         });
 }

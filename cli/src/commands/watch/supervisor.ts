@@ -4,6 +4,8 @@
 import { readJournal, writeJournal, appendEvent } from '../../core/journal/store';
 import { computeFingerprint, reconcileUnattendedRecovery } from '../../core/journal/fingerprint';
 import { validatePlanFile } from '../../core/plan/validate';
+import type { PlanValidationReport } from '../../core/plan/types';
+import { readPhaseState } from '../../core/evidence/phase-state';
 import { type AdmissionReport } from '../../core/admission';
 import { admitRegistryPlan } from '../../core/admission/registry-contracts';
 import { readPreferences } from '../../utils/config';
@@ -281,11 +283,15 @@ export function recoveryWhitelistBlocker(state: JournalState): string | undefine
     return undefined;
 }
 
+/** Authority to dispatch, which is not certification: a verified declared limitation also operates. */
+const operable = (admission: AdmissionReport): boolean => admission.sensors === 'pass' || admission.sensorEvidence === 'declared-limited';
+
 export class Supervisor {
     private backoff = new Backoff();
     private relaunchNotBefore = 0;
     private lastActivity: { key: string; changedAt: number } | null = null;
     private lastGenerationToken: string | null = null;
+    private omissionReported = false;
 
     private trackRuntime: TrackRuntime;
 
@@ -330,6 +336,18 @@ export class Supervisor {
         }
     }
 
+    /**
+     * The plan is still the admitted one. Under a seal its phase markers may differ from the admitted
+     * bytes: the execution identity is what binds, and the admission digest is never replaced.
+     */
+    private sameAdmittedPlan(plan: PlanValidationReport, binding: NonNullable<JournalState['planBinding']>): boolean {
+        if (plan.state !== 'valid' || plan.schema !== binding.schema) return false;
+        if (binding.executionDigest !== undefined && plan.executionDigest !== binding.executionDigest) return false;
+        if (plan.planDigest === binding.digest) return true;
+        const phase = readPhaseState(this.repoRoot);
+        return binding.executionDigest !== undefined && phase.frozen && ['sealing', 'sealed', 'closed'].includes(phase.state);
+    }
+
     async tick(): Promise<TickOutcome> {
         let before0 = readJournal(this.repoRoot, this.branch);
         if (before0.corrupt || before0.state === null) throw new Error('journal corrupto: el supervisor no opera sobre corrupcion (R1.6)');
@@ -368,8 +386,7 @@ export class Supervisor {
         const generationAdmitted = launched?.controllerJobId !== undefined && launched.launchArgvDigest !== undefined && ownedLaunch;
         if (generationAdmitted) {
             const plan = validatePlanFile(binding.path, this.repoRoot);
-            if (plan.state !== 'valid' || plan.planDigest !== binding.digest || plan.schema !== binding.schema
-                || (binding.executionDigest !== undefined && plan.executionDigest !== binding.executionDigest)) {
+            if (!this.sameAdmittedPlan(plan, binding)) {
                 enterCustody(this.repoRoot, this.branch, 'binding del plan alterado durante generacion admitida');
                 return 'custody';
             }
@@ -420,7 +437,7 @@ export class Supervisor {
                 return 'custody';
             }
             if (admission.state !== 'admitted' || admission.executionMode !== 'desatendido'
-                || admission.currentness !== 'current' || admission.sensors !== 'pass' || admission.journal !== 'current') {
+                || admission.currentness !== 'current' || !operable(admission) || admission.journal !== 'current') {
                 const kind = transientAdmission(admission);
                 if (kind) {
                     const plan = validatePlanFile(binding.path, this.repoRoot);
@@ -478,7 +495,7 @@ export class Supervisor {
                 catch { return true; }
             });
             const boundPlan = validatePlanFile(before0.state.planBinding.path, this.repoRoot);
-            const planChanged = boundPlan.state !== 'valid' || boundPlan.planDigest !== before0.state.planBinding.digest || boundPlan.schema !== before0.state.planBinding.schema;
+            const planChanged = !this.sameAdmittedPlan(boundPlan, before0.state.planBinding);
             const passed = (id: string | undefined): boolean => {
                 if (!id) return false;
                 const job = before0.state!.jobs[id];
@@ -632,10 +649,15 @@ export class Supervisor {
         // replacement before runnerTick can launch received jobs.
         const supervision = await this.superviseController();
         if (supervision === 'custody') return 'custody';
-        runnerTick(this.repoRoot, this.branch, this.spawner, {
+        const ran = runnerTick(this.repoRoot, this.branch, this.spawner, {
             reconcileGraceMs: this.cfg.reconcileGraceMs, stallObservationMs: this.cfg.jobStallObservationMs,
             dispatch: !freezing && supervision === 'ok',
         });
+        if (ran.omitted !== undefined && !this.omissionReported) {
+            this.omissionReported = true;
+            appendEvent(this.repoRoot, this.branch, { kind: 'launch-omitted', phase: ran.omitted });
+            process.stderr.write(`awm watch: omitted: the quality cycle is ${ran.omitted}; no job is launched\n`);
+        }
         if (freezing) return this.attemptFreeze();
         const r = readJournal(this.repoRoot, this.branch);
         const gate = computeGate(r.state, r.corrupt, this.fingerprintNow, r.absent);
@@ -815,7 +837,7 @@ export class Supervisor {
             return 'custody';
         }
         if (replacementAdmission.state !== 'admitted' || replacementAdmission.executionMode !== 'desatendido'
-            || replacementAdmission.currentness !== 'current' || replacementAdmission.sensors !== 'pass'
+            || replacementAdmission.currentness !== 'current' || !operable(replacementAdmission)
             || replacementAdmission.journal !== 'current' || replacementAdmission.sensorEvidence === 'generation-bound') {
             enterCustody(this.repoRoot, this.branch, `admisión de reemplazo bloqueada antes de dispatch: ${replacementAdmission.diagnostics.map(d => `${d.code}: ${d.message}`).join('; ')}`);
             return 'custody';

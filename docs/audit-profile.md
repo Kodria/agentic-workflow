@@ -12,36 +12,35 @@ Perfil que lee la skill `auditing-pull-requests` (registry personal, bundle
   forzar un release sin commits releasables, D-022). Un cambio de metadata publicada del paquete
   se titula `fix:`, no `chore:` (D-022).
 - **Draft PRs run CI:** sí. `ci.yml` corre en todo `pull_request`, sin gate de draft. El veredicto
-  «aprobado» exige los 12 jobs en verde sobre el SHA auditado. Con jobs pendientes, el veredicto es
+  «aprobado» exige los 20 jobs en verde sobre el SHA auditado. Con jobs pendientes, el veredicto es
   «⚠️ casi listo — CI pendiente».
 - **Required checks / CI matrix** (`ci.yml`, Node 22, `fail-fast: false`):
-  - **`test` × 6:**
-    - `ubuntu-latest` (linux-x64) y `ubuntu-24.04-arm` (linux-arm64);
-    - `macos-15-intel` (darwin-x64) y `macos-15` (darwin-arm64);
-    - `windows-2022` (win32-x64) y `windows-11-arm` (win32-arm64).
+  - **`test` × 20:** seis plataformas, cada una con su suite repartida en shards (`jest --shard`, reparto por
+    `cli/jest.sequencer.js`):
+    - `ubuntu-latest` (linux-x64) 1 y `ubuntu-24.04-arm` (linux-arm64) 2;
+    - `macos-15-intel` (darwin-x64) 3 y `macos-15` (darwin-arm64) 2;
+    - `windows-2022` (win32-x64) 5 y `windows-11-arm` (win32-arm64) 7.
 
     Pasos de cada job:
     1. guard `wait-npm-publication.test.cjs`;
     2. `npm ci`, `native:build`, `build` y `native:test-build`;
-    3. `tsc --noEmit`;
+    3. `tsc --noEmit` (los pasos 3, 4, 6, 7 y la subida del artefacto nativo, solo en el shard 1);
     4. regenerar la support matrix contra el registry `v2.0.1` (`6f40632…`, `ci.yml:117`) y luego
        `git diff --exit-code docs/support-matrix.md`;
-    5. Jest `--runInBand --bail` (en Windows, solo el «remainder»);
+    5. Jest `--bail --maxWorkers=2 --shard=i/N`, en todos los shards;
     6. consumidor R3 publicado: `npm install --prefix published-consumer
        agentic-workflow-manager@8.1.2` y luego `published-r3-acceptance.e2e.test.ts`;
     7. guard de procedencia `published-doctor-evidence.e2e.test.ts`. El doctor contra el paquete
        realmente publicado corre recién en `release.yml`, después del publish.
-  - **`windows-shards` × 6:** `windows-2022` y `windows-11-arm`, cada uno con los shards `watch`,
-    `changes-core` y `changes-commands`.
-  - **Gate de release:** en `release.yml`, `release` declara `needs: [test, windows-shards]`, con
-    las mismas 12 combinaciones de plataforma y shard. Si algo está rojo en cualquiera, no se
+  - **Gate de release:** en `release.yml`, `release` declara `needs: [test]`, con
+    las mismas 20 combinaciones de plataforma y shard. Si algo está rojo en cualquiera, no se
     publica. Ojo: el job `test` de `release.yml` corre install, build, addon y Jest, pero **no**
     `tsc`, la support matrix ni el guard de publicación; esos solo los corre `ci.yml` en el PR.
     Después del publish corre `published-doctor-evidence`.
   - **El gate de hecho son estos jobs:** según la API de GitHub, `main` no tiene branch
     protection ni rulesets (404 «Branch not protected»), y merge, squash y rebase están
     habilitados. GitHub no bloquea un merge con CI rojo; lo que impide publicar es el `needs` de
-    `release.yml`. Por eso el veredicto exige los 12 jobs verdes antes del merge.
+    `release.yml`. Por eso el veredicto exige los 20 jobs verdes antes del merge.
   - **Los workflows mandan sobre la prosa:** `CLAUDE.md` (CTX-CLAUDE-008, «`ubuntu-latest`,
     `windows-latest`, `macos-latest`») y CTX-CONSTITUTION-032 describen una matriz anterior. Ante
     una diferencia, vale `ci.yml` / `release.yml`.
@@ -53,8 +52,8 @@ Perfil que lee la skill `auditing-pull-requests` (registry personal, bundle
 - **Lint / depcheck:** `cd cli && npm run lint` y `npm run depcheck`. El CI **no** los corre. Los
   cubre `awm sensors run`, siempre **desde la raíz del repo**, nunca desde `cli/`
   (CTX-CONSTITUTION-022).
-- **Full suite:** `cd cli && npx jest` para comparar por nombre de test; `npx jest --runInBand --bail`
-  es lo que corre el CI. Para atribuir un fallo, reproducirlo en un worktree limpio de `origin/main`.
+- **Full suite:** `cd cli && npx jest` para comparar por nombre de test; `npx jest --bail --maxWorkers=2
+  --shard=i/N` es lo que corre cada job del CI. Para atribuir un fallo, reproducirlo en un worktree limpio de `origin/main`.
 - **Build / runtime smoke:**
   - El comportamiento nuevo se prueba con `node cli/dist/src/index.js …`, nunca con el `awm` del
     PATH, que puede ser anterior al árbol.
@@ -135,7 +134,7 @@ Perfil que lee la skill `auditing-pull-requests` (registry personal, bundle
 - **E2E/visual harness:** no hay. El equivalente es el runtime real: `cli/dist` en un repo
   descartable, con `HOME` y `AWM_HOME` aislados.
 - **Who merges:** Nicolás.
-  1. El PR pasa de draft a «Ready for review» con los 12 jobs en verde.
+  1. El PR pasa de draft a «Ready for review» con los 20 jobs en verde.
   2. Squash merge a `main`.
   3. `release.yml` publica.
   4. Post-deploy: `npm i -g agentic-workflow-manager`, `awm --version` muestra la versión nueva y

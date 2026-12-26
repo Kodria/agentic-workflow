@@ -171,4 +171,30 @@ describe('runSensors read-only observation (admission)', () => {
             expect(mockRunCommand).toHaveBeenCalledTimes(1);
         });
     });
+
+    it('origin record: each request can be located with its real execution, cause and requester, writing nothing observed (OBS-03)', async () => {
+        commitProject('.awm/\n');
+        const binding = require('../../../src/core/audit/binding');
+        const runId = binding.openRun(project, require('../../helpers/audit-fixture').openOptions()).runId;
+        binding.bindRun(project, runId, '.');
+        git(['add', '-A']);
+        git(['commit', '-qm', 'custody']);
+        process.env.AWM_RUN_ID = runId;
+        try {
+            const out = await load().runSensors({ cwd: project, readOnly: true, requestedBy: 'admission' });
+            await load().runSensors({ cwd: project, readOnly: true, requestedBy: 'admission' });
+
+            expect(out.reason).not.toBe('read-only-mutation-detected');
+            const records = require('../../../src/core/audit/read').readRun(project, runId).events.filter((event: any) => event.type === 'check.result');
+            expect(records.map((event: any) => event.data)).toMatchObject([
+                { checkId: 'lint', command: 'admission', reason: 'unknown-inputs', detail: 'no-input-contract', process: true },
+                { checkId: 'lint', command: 'admission', reason: 'unknown-inputs', detail: 'no-input-contract', process: true },
+            ]);
+            expect(records[0].operationId).not.toBe(records[1].operationId);
+            expect(records.every((event: any) => typeof event.ts === 'string' && event.branch === 'main')).toBe(true);
+            expect(git(['status', '--porcelain', '--untracked-files=all']).trim()).toBe('');
+        } finally {
+            delete process.env.AWM_RUN_ID;
+        }
+    });
 });

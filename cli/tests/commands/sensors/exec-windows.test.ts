@@ -30,6 +30,8 @@ function restoreEnvironment(name: 'PATH' | 'PATHEXT', value: string | undefined)
 
 describe('runCommand — win32', () => {
     const originalPlatform = process.platform;
+    // Only a drive or a share is searched on Windows; elsewhere a doubled slash reads as one to that rule.
+    const pathEntry = (dir: string) => originalPlatform === 'win32' ? dir : `/${dir}`;
 
     beforeEach(() => {
         Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
@@ -55,13 +57,33 @@ describe('runCommand — win32', () => {
         expect(r.code).toBe(0);
     });
 
+    it('tells the shell of a sensor command not to look for programs in the checkout, however the user spells the variable', async () => {
+        const saved = process.env.NODEFAULTCURRENTDIRECTORYINEXEPATH;
+        try {
+            process.env.NODEFAULTCURRENTDIRECTORYINEXEPATH = '';
+            const child = fakeChild();
+            mockSpawn.mockReturnValue(child);
+
+            const pending = runCommand('npx eslint .', { timeout: 5000, cwd: process.cwd() });
+
+            const env = (mockSpawn.mock.calls[0] as unknown as [string, { env: NodeJS.ProcessEnv }])[1].env;
+            expect(Object.entries(env).filter(([key]) => key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH'))
+                .toEqual([['NoDefaultCurrentDirectoryInExePath', '1']]);
+            child.emit('close', 0, null);
+            await expect(pending).resolves.toMatchObject({ code: 0 });
+        } finally {
+            if (saved === undefined) delete process.env.NODEFAULTCURRENTDIRECTORYINEXEPATH;
+            else process.env.NODEFAULTCURRENTDIRECTORYINEXEPATH = saved;
+        }
+    });
+
     it('resolves a PATHEXT executable and keeps structured argv shell-free', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-structured-win-'));
         const savedPath = process.env.PATH;
         const savedPathExt = process.env.PATHEXT;
         try {
             fs.writeFileSync(path.join(dir, 'tool.exe'), 'fixture');
-            process.env.PATH = dir;
+            process.env.PATH = pathEntry(dir);
             process.env.PATHEXT = '.CMD;.EXE';
             const child = fakeChild();
             mockSpawn.mockReturnValue(child);
@@ -77,13 +99,63 @@ describe('runCommand — win32', () => {
         }
     });
 
+    it('runs a PATH executable that is a link to the real file, as winget installs them', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-structured-win-link-'));
+        const savedPath = process.env.PATH;
+        const savedPathExt = process.env.PATHEXT;
+        try {
+            fs.writeFileSync(path.join(dir, 'real-binary'), 'fixture');
+            fs.symlinkSync(path.join(dir, 'real-binary'), path.join(dir, 'tool.exe'), 'file');
+            process.env.PATH = pathEntry(dir);
+            process.env.PATHEXT = '.EXE';
+            const child = fakeChild();
+            mockSpawn.mockReturnValue(child);
+
+            const pending = runStructuredCommand({ executable: 'tool', resolution: 'path', args: ['--version'] }, { timeout: 5000, cwd: dir });
+
+            expect(mockSpawn).toHaveBeenCalledWith(path.join(dir, 'tool.exe'), ['--version'], expect.anything());
+            child.emit('close', 0, null);
+            await expect(pending).resolves.toMatchObject({ code: 0 });
+        } finally {
+            restoreEnvironment('PATH', savedPath);
+            restoreEnvironment('PATHEXT', savedPathExt);
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it("searches the PATH the child gets, which starts with the CLI's own Node directory", async () => {
+        const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-structured-win-runtime-'));
+        const savedPath = process.env.PATH;
+        const savedPathExt = process.env.PATHEXT;
+        const execPath = Object.getOwnPropertyDescriptor(process, 'execPath')!;
+        try {
+            fs.writeFileSync(path.join(runtime, 'tool.exe'), 'fixture');
+            Object.defineProperty(process, 'execPath', { value: `${pathEntry(runtime)}/node.exe`, configurable: true });
+            delete process.env.PATH;
+            process.env.PATHEXT = '.EXE';
+            const child = fakeChild();
+            mockSpawn.mockReturnValue(child);
+
+            const pending = runStructuredCommand({ executable: 'tool', resolution: 'path', args: ['--version'] }, { timeout: 5000, cwd: runtime });
+
+            expect(mockSpawn).toHaveBeenCalledWith(path.join(runtime, 'tool.exe'), ['--version'], expect.anything());
+            child.emit('close', 0, null);
+            await expect(pending).resolves.toMatchObject({ code: 0 });
+        } finally {
+            Object.defineProperty(process, 'execPath', execPath);
+            restoreEnvironment('PATH', savedPath);
+            restoreEnvironment('PATHEXT', savedPathExt);
+            fs.rmSync(runtime, { recursive: true, force: true });
+        }
+    });
+
     it('spawns the allowlisted flat-config environment for ESLint 8', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-structured-win-env-'));
         const savedPath = process.env.PATH;
         const savedPathExt = process.env.PATHEXT;
         try {
             fs.writeFileSync(path.join(dir, 'tool.exe'), 'fixture');
-            process.env.PATH = dir;
+            process.env.PATH = pathEntry(dir);
             process.env.PATHEXT = '.EXE';
             const child = fakeChild();
             mockSpawn.mockReturnValue(child);
@@ -220,7 +292,7 @@ describe('runCommand — win32', () => {
         jest.advanceTimersByTime(1000);
 
         expect(mockExecFile).toHaveBeenCalledWith(
-            'taskkill', ['/pid', '4242', '/T', '/F'], expect.any(Function),
+            expect.stringMatching(/\\System32\\taskkill\.exe$/), ['/pid', '4242', '/T', '/F'], expect.any(Function),
         );
         // The win32 branch returns before ever reaching the POSIX fallback.
         expect(posixKillSpy).not.toHaveBeenCalled();
@@ -228,7 +300,7 @@ describe('runCommand — win32', () => {
         // Escalation to SIGKILL, then the post-kill grace that resolves regardless.
         jest.advanceTimersByTime(500);
         expect(mockExecFile).toHaveBeenCalledWith(
-            'taskkill', ['/pid', '4242', '/T', '/F'], expect.any(Function),
+            expect.stringMatching(/\\System32\\taskkill\.exe$/), ['/pid', '4242', '/T', '/F'], expect.any(Function),
         );
         expect(mockExecFile).toHaveBeenCalledTimes(2);
         expect(posixKillSpy).not.toHaveBeenCalled();

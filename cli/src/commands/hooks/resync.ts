@@ -3,8 +3,8 @@ import path from 'path';
 import { AGENT_TARGETS, AgentTarget, getHookConfig } from '../../providers';
 import { computeHookStatus } from './status';
 import { claudeResyncSourcesExist, installClaudeHook } from './claude';
-import { codexResyncSourcesExist, resyncCodexHookFiles } from './codex';
-import { cursorResyncSourcesExist, resyncCursorHookFiles } from './cursor';
+import { codexResyncSourcesExist, mergeCodexEntryCommand, resyncCodexHookFiles } from './codex';
+import { cursorResyncSourcesExist, mergeCursorEntryCommand, resyncCursorHookFiles } from './cursor';
 
 export type ResyncAction = 'resynced' | 'not-installed' | 'registry-missing';
 
@@ -30,6 +30,11 @@ export function resyncInstalledHooks(
     for (const agent of targets) {
         const config = getHookConfig(agent);
         if (!config) continue;
+
+        // The receipt command needs no registry file, and a Cursor install without the deferred
+        // events does not pass the settings gate below: merge it first (no-op without AWM's hook).
+        if (config.type === 'codex-hooks-json') mergeCodexEntryCommand(config);
+        if (config.type === 'cursor-hooks-json') mergeCursorEntryCommand(config);
 
         const status = computeHookStatus(agent);
         if (!status.checks.settingsEntry.ok) {

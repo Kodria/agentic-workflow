@@ -81,6 +81,32 @@ The main workflows are [Product process](docs/guides/product-process.md), from
 a raw idea to a ready brief, and [Development process](docs/guides/development-process.md),
 from a concrete requirement to verified code.
 
+## Quality cycle: what is certified, and its limits
+
+When a configured registry declares `quality-evidence/v1`, `awm cycle open` pins
+the CLI version and registry commit for that run. After QA, `awm cycle seal`
+approves one commit, and documentation, retro, closure and the Change Record are
+judged against it without running sensors or tests again. A project with an
+`opt-out` or `native-gate` sensor declaration closes visibly as `not_certified`
+and gets no certified Change Record.
+
+Two limits are deliberate:
+
+- **Local limit.** The sensor receipt, the seal and the custody of a run stay on
+  the machine that produced them. A clone can read the committed execution record
+  (`docs/awm/audit/<runId>.jsonl`), but AWM does not rebuild receipts from it.
+  Known limitation: for a certified cycle, `awm change validate` in a clean
+  clone or CI exits non-zero even without `--strict`, because the protocol
+  commits plan marks and the execution record after the verified commit
+  ([details](docs/cli-reference.md#awm-change-validate-path)).
+- **External limit.** AWM only guarantees the path it controls. It does not block
+  a merge made outside the CLI and does not configure branch protection or CI.
+
+See the [CLI reference](docs/cli-reference.md#quality-cycle-awm-cycle). If you
+are upgrading an existing installation, read
+[what changes](docs/runbook.md#upgrading-to-the-quality-cycle-release)
+first.
+
 ## Support and scope
 
 AWM supports Claude Code, Codex, OpenCode, Cursor, Copilot, and Antigravity
