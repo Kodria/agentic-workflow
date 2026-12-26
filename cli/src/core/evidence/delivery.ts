@@ -11,7 +11,7 @@ import { auditCopy, writtenContent, type AuditCopy } from '../audit/read';
 import { AUDIT_DIR, AuditError, sha256 } from '../audit/schema';
 import { readBounded, toLf } from '../audit/store';
 import { diskState, isRuntimeState, plainGit } from '../changes/disk';
-import type { Listings } from '../changes/fs-safe';
+import { isRegularFileInside, type Listings } from '../changes/fs-safe';
 import { isRecordPath } from '../changes/parse';
 import { RECORD_DIR } from '../changes/types';
 import { headSha, isAncestor, mergeBase, resolveBaseCommit, runGit, runGitBytes } from '../changes/git';
@@ -135,24 +135,69 @@ function unreadableCause(error: unknown): string | null {
     return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `reading it failed with ${code}` : 'reading it failed';
 }
 
-/** Desde dónde la rama se separó de la base por defecto; `null` si no hay base que resolver. */
-export function forkPoint(root: string): string | null {
+/** La base de entrega entera: donde la rama se separó de ella y su punta, que puede haber seguido. */
+export interface DeliveryRange { mergeBase: string | null; tip: string | null; }
+
+/** La de por defecto: la que resuelven `change new` y `change validate` sin `--base`. */
+function defaultRange(root: string): DeliveryRange {
     const base = resolveBaseCommit(root);
-    return base === null ? null : mergeBase(root, base.sha);
+    return base === null ? { mergeBase: null, tip: null } : { mergeBase: mergeBase(root, base.sha), tip: base.sha };
 }
 
 /**
- * El único Change Record que la entrega deja escribir (diseño §6.3): nuevo respecto del sello, o el que
- * la rama ya traía y la base no tiene, para que el retrabajo tras un cierre pueda actualizarlo.
+ * De qué entrega es un Change Record. `own`: de esta. `inherited`: la rama ya partió con él. `delivered` y
+ * `divergent`: llegó después a la punta de la base (un squash, un cherry-pick) y la rama lo lleva igual o distinto.
  */
-export function branchRecord(root: string, sealed: string, base: string | null, file: string): boolean {
-    const absent = (commit: string): boolean => runGit(root, plainGit(['cat-file', '-e', `${commit}:${file}`])) === null;
-    return RECORD.test(file) && (absent(sealed) || (base !== null && absent(base)));
+export type RecordStanding = 'own' | 'inherited' | 'delivered' | 'divergent';
+
+/** Los registros que `revision` tiene, con el objeto de cada uno. */
+function recordsAt(root: string, revision: string): Map<string, string> {
+    const out = runGit(root, plainGit(['ls-tree', '-z', '--full-name', revision, '--', `${RECORD_DIR}/`]));
+    if (out === null) throw new AuditError('io', 'git could not list the Change Records');
+    return new Map(out.split('\0').filter(Boolean).map((entry): [string, string] => {
+        const tab = entry.indexOf('\t');
+        return [entry.slice(tab + 1), entry.slice(0, tab).split(' ')[2]];
+    }));
+}
+
+/** El objeto que Git haría de `file` tal como está en el disco; `null` si no está. */
+function diskObject(root: string, file: string): string | null {
+    try { fs.lstatSync(path.join(root, ...file.split('/'))); } catch { return null; }
+    // Un enlace o lo que no sea un archivo no es el registro entregado.
+    return (isRegularFileInside(root, file) ? runGit(root, ['hash-object', '--', file])?.trim() : undefined) ?? 'not-a-file';
+}
+
+/**
+ * El único criterio de pertenencia de un registro a la entrega (diseño §6.3): con él se crea, se refresca, se escribe
+ * la narrativa y se valida. Se juzga por ruta y contenido, contra el merge-base y la punta de la base de entrega.
+ */
+export function recordStandings(root: string, sealed: string | null, range: DeliveryRange): (file: string) => RecordStanding {
+    const listings = new Map<string, Map<string, string>>();
+    const at = (revision: string): Map<string, string> => {
+        let found = listings.get(revision);
+        if (found === undefined) listings.set(revision, found = recordsAt(root, revision));
+        return found;
+    };
+    // Una punta que ya contiene HEAD (el tronco) no tiene historia aparte con la que comparar. Se pregunta si decide algo.
+    let separate: boolean | undefined;
+    const ahead = (): boolean => (separate ??= range.tip !== null && !isAncestor(root, 'HEAD', range.tip));
+    const atSeal = (file: string): boolean => sealed !== null && at(sealed).has(file);
+    return (file) => {
+        // En el tronco el merge-base es HEAD: ahí es historia solo lo que además ya estaba al sellar.
+        if (range.mergeBase !== null && at(range.mergeBase).has(file)) return sealed === null || atSeal(file) || ahead() ? 'inherited' : 'own';
+        const delivered = range.tip === null ? undefined : at(range.tip).get(file);
+        if (delivered !== undefined && ahead()) {
+            return [at('HEAD').get(file) ?? null, diskObject(root, file)].every((held) => held === null || held === delivered)
+                ? 'delivered' : 'divergent';
+        }
+        return range.mergeBase === null && atSeal(file) ? 'inherited' : 'own';
+    };
 }
 
 function authorized(
-    root: string, approval: Approval, policy: PolicyReading, records: Set<string>, unreadable: (cause: string) => void, base: string | null,
+    root: string, approval: Approval, policy: PolicyReading, records: Set<string>, unreadable: (cause: string) => void, range: DeliveryRange,
 ): (change: Change) => string | null {
+    const standingOf = recordStandings(root, approval.commit, range);
     const plan = approval.plan?.ref ?? null;
     const audit = `${AUDIT_DIR}/${approval.runId}.jsonl`;
     let written: string | null = null;
@@ -180,10 +225,13 @@ function authorized(
             const lost = current === '' && change.oldMode === '000000';
             return lost || (current !== null && written !== null && written.startsWith(current)) ? null : 'audit-foreign';
         }
-        if (branchRecord(root, approval.commit, base, change.file)) {
+        const standing = RECORD.test(change.file) ? standingOf(change.file) : null;
+        if (standing === 'own') {
             records.add(change.file);
             return records.size > 1 ? 'second-change-record' : null;
         }
+        // Lo que la rama lleva igual que la base lo entregó no es un cambio suyo.
+        if (standing === 'delivered') return null;
         if (policy.state === 'approved' && (writableBy(policy, 'docs').includes(change.file) || writableBy(policy, 'retro').includes(change.file))) return null;
         return 'technical-change';
     };
@@ -227,7 +275,8 @@ function diskMoved(root: string, commit: string, manifest: WorktreeManifest, mov
 export function keepsCandidate(root: string, approval: Approval, base: string | null): boolean {
     const manifest = readWorktree(root, approval);
     if (manifest === null) throw new AuditError('invalid-state', 'the sealed worktree manifest is missing or altered');
-    const judge = authorized(root, approval, policyAt(root, approval.commit), new Set(), () => undefined, base);
+    // Solo se pregunta qué mueve el candidato: la punta de la base no lo cambia.
+    const judge = authorized(root, approval, policyAt(root, approval.commit), new Set(), () => undefined, { mergeBase: base, tip: null });
     const moved = (changes: Change[]): boolean => changes.some((change) => MOVES_CANDIDATE.includes(judge(change) ?? ''));
     // De lo más barato a lo que cuesta una pregunta por commit: el neto confirmado, el disco y cada commit.
     const net = runGit(root, plainGit(['diff', ...RAW, approval.commit, 'HEAD']));
@@ -238,41 +287,39 @@ export function keepsCandidate(root: string, approval: Approval, base: string | 
 }
 
 /** Por qué no se admitiría `file` como registro de la rama, con las rutas que lo causan. */
-export interface RecordRefusal { reason: 'seal-lost' | 'git-unavailable' | 'technical-change' | 'second-change-record'; paths: string[]; }
+export interface RecordRefusal {
+    reason: 'seal-lost' | 'git-unavailable' | 'technical-change' | 'second-change-record' | 'delivered-record-changed';
+    paths: string[];
+}
 
-/**
- * Los registros que la rama ya lleva, vengan del sello que vengan: los del disco que ninguna de
- * `delivered` tiene. `null` si Git no puede listarlas.
- */
-function carriedRecords(root: string, delivered: readonly string[]): string[] | null {
-    const known = new Set<string>();
-    for (const revision of delivered) {
-        const out = runGit(root, plainGit(['ls-tree', '--name-only', '-z', '--full-name', revision, '--', `${RECORD_DIR}/`]));
-        if (out === null) return null;
-        for (const file of out.split('\0')) known.add(file);
-    }
+/** Los registros que hay en el disco, vengan del sello que vengan. */
+function recordsOnDisk(root: string): string[] {
     const directory = path.join(root, ...RECORD_DIR.split('/'));
-    const onDisk = fs.existsSync(directory) ? fs.readdirSync(directory).map((name) => `${RECORD_DIR}/${name}`) : [];
-    return onDisk.filter((file) => isRecordPath(file) && !known.has(file));
+    const names = fs.existsSync(directory) ? fs.readdirSync(directory) : [];
+    return names.map((name) => `${RECORD_DIR}/${name}`).filter(isRecordPath);
 }
 
 /**
- * Antes de escribir `file`: un registro que la base ya tiene es un cambio técnico, y junto a otro cambiado
- * desde el sello la entrega lo daría por el segundo. Crear uno nuevo mira además los que la rama ya lleva
- * de sellos anteriores (frente al merge-base y la punta de la base de entrega): la entrega no los cuenta,
- * pero `change validate` sí. Refrescar uno existente no añade ninguno.
+ * Antes de escribir `file`: un registro que la base ya tiene es un cambio técnico, uno entregado que la rama lleva
+ * distinto lo rechazaría `change validate`, y junto a otro cambiado desde el sello la entrega lo daría por el segundo.
+ * Crear uno nuevo mira además los propios que la rama ya lleva de sellos anteriores: la entrega no los cuenta, pero
+ * `change validate` sí. Refrescar uno existente no añade ninguno.
  */
-export function recordRefusal(cwd: string, runId: string, file: string, base: string, tip: string | null): RecordRefusal | null {
+export function recordRefusal(cwd: string, runId: string, file: string, range: DeliveryRange): RecordRefusal | null {
     const root = checkoutAt(cwd).root.path;
     const approval = readApproval(root, runId);
     const manifest = approval === null ? null : readWorktree(root, approval);
     if (approval === null || manifest === null) return { reason: 'seal-lost', paths: [] };
-    if (!branchRecord(root, approval.commit, base, file)) return { reason: 'technical-change', paths: [file] };
+    const standingOf = recordStandings(root, approval.commit, range);
+    const own = (other: string): boolean => RECORD.test(other) && standingOf(other) === 'own';
+    if (!own(file)) return { reason: 'technical-change', paths: [file] };
     const since = changesSince(root, approval, manifest, `${AUDIT_DIR}/${runId}.jsonl`);
-    const creating = !fs.existsSync(path.join(root, ...file.split('/')));
-    const carried = creating ? carriedRecords(root, tip === null ? [base] : [base, tip]) : [];
-    if (since === null || carried === null) return { reason: 'git-unavailable', paths: [] };
-    const changed = since.changes.map((change) => change.file).filter((other) => branchRecord(root, approval.commit, base, other));
+    if (since === null) return { reason: 'git-unavailable', paths: [] };
+    const present = recordsOnDisk(root);
+    const divergent = present.filter((other) => standingOf(other) === 'divergent');
+    if (divergent.length > 0) return { reason: 'delivered-record-changed', paths: divergent.sort() };
+    const carried = fs.existsSync(path.join(root, ...file.split('/'))) ? [] : present.filter(own);
+    const changed = since.changes.map((change) => change.file).filter(own);
     const others = [...new Set([...changed, ...carried])].filter((other) => other !== file);
     return others.length === 0 ? null : { reason: 'second-change-record', paths: others.sort() };
 }
@@ -311,9 +358,9 @@ function isAbandoned(root: string, runId: string): boolean {
 
 /**
  * `committed` es la comprobación de entrega: además, el registro completo tiene que estar confirmado.
- * `base` es el merge-base de la entrega cuando quien pregunta ya lo fijó.
+ * `range` es la base de entrega cuando quien pregunta ya la fijó.
  */
-export function verifyDelivery(cwd: string, runId: string, options: { committed?: boolean; base?: string } = {}): Delivery {
+export function verifyDelivery(cwd: string, runId: string, options: { committed?: boolean; range?: DeliveryRange } = {}): Delivery {
     const root = checkoutAt(cwd).root.path;
     let phase: string | null = null;
     // Una ejecución cerrada no se reabre: su paso siguiente es otra.
@@ -350,7 +397,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
         else {
             since.reasons.forEach((reason) => reasons.add(reason));
             const records = new Set<string>();
-            const judge = authorized(root, approval, policy, records, noteUnreadable, options.base ?? forkPoint(root));
+            const judge = authorized(root, approval, policy, records, noteUnreadable, options.range ?? defaultRange(root));
             for (const change of since.changes) {
                 const reason = judge(change);
                 if (reason !== null) add(reason, change.file);

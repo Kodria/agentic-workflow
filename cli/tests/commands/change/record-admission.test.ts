@@ -20,7 +20,17 @@ const filled = (): string => read().split(PENDING_MARKER).join('filled');
 /** Every record on disk, with its bytes. */
 const records = (): Record<string, string> => Object.fromEntries(fs.readdirSync(path.join(repo.root, 'docs/changes'))
     .map((name) => [name, read(`docs/changes/${name}`)]));
-const narrate = (): void => { repo.put(record, filled()); repo.git('add', '--', record); repo.git('commit', '-q', '-m', 'docs: record'); };
+const narrate = (file = record): void => {
+    repo.put(file, read(file).split(PENDING_MARKER).join('filled'));
+    repo.git('add', '--', file);
+    repo.git('commit', '-q', '-m', 'docs: record');
+};
+const other = 'docs/changes/2026-10-17-other.md';
+/** The delivery base takes what `from` holds as one commit of its own: neither line contains the other. */
+const squash = (from = 'HEAD'): void => {
+    repo.git('branch', '-f', 'main', repo.git('commit-tree', `${from}^{tree}`, '-p', repo.git('rev-parse', 'main'), '-m', 'feat: squashed'));
+};
+const validate = (opts: { base?: string } = {}, file?: string): CommandResult => runChangeValidate(repo.root, file, { strict: true, ...opts });
 
 function certified(options: Parameters<typeof makeSealedRepo>[0] = {}): SealedRepo {
     repo = makeSealedRepo({ certified: true, negotiated: true, branch: 'feat/a', ...options });
@@ -64,16 +74,69 @@ it('counts the record a branch already carries from an earlier seal, unless the 
     expect(second.stderr).toContain(record);
     expect(records()).toEqual(before);
 
-    // Delivered by squash the record is on the base branch, though not in the merge base: it no longer counts.
-    const main = repo.git('rev-parse', 'main');
-    repo.git('branch', '-f', 'main', repo.git('commit-tree', 'HEAD^{tree}', '-p', main, '-m', 'feat: squashed'));
+    // Delivered by squash after the second close: on the base branch, though not in the merge base, it is history.
+    const delivered = read();
+    squash();
+    for (const opts of [{}, { base: 'main' }]) {
+        const refreshed = runChangeNew(repo.root, 'feature', { refresh: true, ...opts }, { now });
+        expect(refreshed).toMatchObject({ code: 2, stdout: '' });
+        expect(refreshed.stderr).toContain('technical-change');
+    }
+    expect(applyRecord(repo.root, repo.runId, { path: record, priorDigest: bytesDigest(Buffer.from(delivered)), content: delivered.replace('filled', 'rewritten') }))
+        .toMatchObject({ status: 'rejected', reasons: ['record-not-authorized'] });
+    expect(read()).toBe(delivered);
     expect(create('other')).toMatchObject({ code: 0, stderr: '' });
-    fs.rmSync(path.join(repo.root, 'docs/changes/2026-10-17-other.md'));
-    repo.git('branch', '-f', 'main', main);
+    narrate(other);
+    // The delivered record, identical to the one of the base, does not fail the one of the branch.
+    for (const opts of [{}, { base: 'main' }]) {
+        const checked = validate(opts);
+        expect(checked).toMatchObject({ code: 0 });
+        expect(checked.stdout).toContain(other);
+        expect(checked.stdout).not.toContain(record);
+    }
+});
 
-    expect(create('feature', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
+it('keeps the history the base took by squash before the rework, on every path that writes or judges a record', () => {
+    certified();
+    expect(create()).toMatchObject({ code: 0 });
     narrate();
-    expect(runChangeValidate(repo.root, undefined, { base: 'main', strict: true })).toMatchObject({ code: 0 });
+    squash();
+    repo = rework();
+    const delivered = read();
+    const rewritten = delivered.replace('filled', 'rewritten');
+
+    expect(create('feature', { refresh: true }).stderr).toContain('technical-change');
+    expect(applyRecord(repo.root, repo.runId, { path: record, priorDigest: bytesDigest(Buffer.from(delivered)), content: rewritten }))
+        .toMatchObject({ status: 'rejected', reasons: ['record-not-authorized'] });
+    expect(read()).toBe(delivered);
+    // Nothing of its own yet: the delivered record is not the record of this branch.
+    expect(validate().stdout).toContain('record-missing');
+    expect(create('other')).toMatchObject({ code: 0, stderr: '' });
+    narrate(other);
+    expect(validate()).toMatchObject({ code: 0 });
+
+    // A history the branch holds with other content is not hidden by its name.
+    repo.put(record, rewritten);
+    repo.git('commit', '-q', '-m', 'docs: rewrite history', '--', record);
+    for (const checked of [validate(), validate({}, record)]) {
+        expect(checked).toMatchObject({ code: 2 });
+        expect(checked.stdout).toContain('delivered-record-changed');
+    }
+    // Once a new run has sealed it, the seal has nothing to say: the history itself refuses the next write.
+    repo = sealRework(repo, () => { repo.put('src/app.ts', 'export const app = 3;\n'); });
+    closeCycle(repo);
+    const before = records();
+    for (const refused of [create('third'), create('other', { refresh: true })]) {
+        expect(refused).toMatchObject({ code: 2, stdout: '' });
+        expect(refused.stderr).toContain('delivered-record-changed');
+    }
+    expect(records()).toEqual(before);
+    // The way out the refusal names, and then the record of the branch is refreshed as usual.
+    repo.git('checkout', '-q', 'main', '--', record);
+    repo.git('commit', '-q', '-m', 'docs: restore history', '--', record);
+    expect(create('other', { refresh: true })).toMatchObject({ code: 0, stderr: '' });
+    narrate(other);
+    expect(validate()).toMatchObject({ code: 0 });
 });
 
 it('refuses to refresh a record the delivery base already carries, leaving its bytes, and takes a new one', () => {

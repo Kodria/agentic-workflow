@@ -6,9 +6,9 @@ import { fail, failed, failWithStep, inCwd as inCwdShared, line } from '../../co
 import { readJournal } from '../../core/journal/store';
 import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
-import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot, runGit } from '../../core/changes/git';
+import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
 import { ownAuditDelta } from '../../core/audit/read';
-import { recordRefusal } from '../../core/evidence/delivery';
+import { recordRefusal, recordStandings, type DeliveryRange, type RecordStanding } from '../../core/evidence/delivery';
 import { detailsFor } from '../../core/evidence/reasons';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
 import { protocolRequired, unreadableRegistry } from '../../core/evidence/protocol';
@@ -97,14 +97,21 @@ function utcDate(deps: ChangeDeps): string | null {
     }
 }
 
+const UNDER_ITS_OWN_NAME = 'record this change under its own name with `awm change new <slug>`';
+
+/** El remedio de un registro entregado que la rama lleva distinto: volver a la versión de la base. */
+const restoreDelivered = (tip: string | null, paths: string): string =>
+    `restore the delivered version with \`git checkout ${esc(tip ?? '<base>')} -- ${paths}\` and commit it`;
+
 /** Antes de escribir `file`: lo que la entrega rechazaría después se rechaza ahora, sin tocar el disco. */
-function refusedRecord(root: string, runId: string, file: string, base: string, tip: string | null): CommandResult | null {
-    const refusal = recordRefusal(root, runId, file, base, tip);
+function refusedRecord(root: string, runId: string, file: string, range: DeliveryRange): CommandResult | null {
+    const refusal = recordRefusal(root, runId, file, range);
     if (refusal === null) return null;
     const paths = refusal.paths.map(esc).join(', ');
     const [message, remedy] = refusal.reason === 'technical-change'
-        ? [`${paths} is already in the delivery base: writing it would be a change after the seal (technical-change)`,
-            'record this change under its own name with `awm change new <slug>`']
+        ? [`${paths} is already in the delivery base: writing it would be a change after the seal (technical-change)`, UNDER_ITS_OWN_NAME]
+        : refusal.reason === 'delivered-record-changed'
+            ? [`${paths} is on the delivery base with other content (delivered-record-changed)`, restoreDelivered(range.tip, paths)]
         : refusal.reason === 'second-change-record'
             ? [`the branch already carries ${paths}: writing ${esc(file)} would leave two Change Records (second-change-record)`,
                 `keep a single Change Record: update ${paths} with \`awm change new <slug> --refresh\`, `
@@ -129,7 +136,8 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const { head } = range;
     // Under the protocol the record describes the closed cycle: its sealed commit is the verified one, and nothing is run again.
     // Where the protocol is required, finding no run is a refusal too: never a fall back to the receipt of HEAD.
-    const cycle = branchClosure(root, range.mergeBase, head, { requireSeal: protocolRequired(root) });
+    const delivery = { mergeBase: range.mergeBase, tip: deliveryBase(root, opts.base)?.ref ?? null };
+    const cycle = branchClosure(root, range.mergeBase, head, { requireSeal: protocolRequired(root), tip: delivery.tip });
     if (cycle !== null && !cycle.ok) return failWithStep(cycle.code, cycle.message, cycle.remedy);
     const notices = cycle === null ? [] : cycle.notices;
     const derived = deriveFields(root, range.mergeBase, head);
@@ -152,7 +160,12 @@ function changeNew(cwd: string, slug: string, rawOpts: unknown, deps: ChangeDeps
     const existing = dir.kind === 'ok' ? recordsWithSlug(dir.dir, slug) : [];
     if (existing === null) return fail('io-failed', `could not list ${RECORD_DIR}`);
 
-    const admits = (file: string): CommandResult | null => (cycle === null ? null : refusedRecord(root, cycle.runId, file, range.mergeBase, deliveryBase(root, opts.base)?.ref ?? null));
+    const admits = (file: string): CommandResult | null => {
+        if (cycle !== null) return refusedRecord(root, cycle.runId, file, delivery);
+        // Sin ciclo rigen las reglas históricas, pero la historia de la base de entrega tampoco se reescribe.
+        return recordStandings(root, null, delivery)(file) === 'own' ? null
+            : fail('record-delivered', `${esc(file)} is already in the delivery base`, UNDER_ITS_OWN_NAME);
+    };
     if (opts.refresh === true) return refresh({ dir, existing, slug, fields: derived.fields, verification, head, root, notices, admits });
 
     if (existing.length > 0) return fail('record-exists', `a record for slug "${slug}" already exists (${existing[0]})`, 'use --refresh to update derived fields');
@@ -285,6 +298,9 @@ interface ValidateRun {
     late: Map<string, { count: number; first: string[] } | null>;
     /** The local cycle state that applies to this branch; null when there is none (then the historic rules apply). */
     closure: Closure | null;
+    /** Which delivery each record belongs to, and the base ref that says so. */
+    standingOf: (rel: string) => RecordStanding;
+    tip: string | null;
 }
 
 const deriveOnce = (run: ValidateRun): Derived => (run.derived ??= deriveFields(run.root, run.mergeBaseSha, run.head));
@@ -371,7 +387,7 @@ function checkCommitted(root: string, rel: string, out: Diagnostic[]): void {
  */
 function checkCycle(run: ValidateRun, rel: string, record: ChangeRecord, out: Diagnostic[]): boolean {
     const { closure } = run;
-    if (closure === null || runGit(run.root, ['cat-file', '-e', `${run.mergeBaseSha}:${rel}`]) !== null) return false;
+    if (closure === null || run.standingOf(rel) !== 'own') return false;
     if (closure.ok) out.push(...closedRecordProblems(run.root, rel, record, closure, run.mergeBaseSha, run.head));
     else out.push({ code: closure.code, message: closure.message, remedy: closure.remedy });
     return true;
@@ -388,6 +404,9 @@ function validateOne(run: ValidateRun, rel: string, requireCommitted: boolean): 
         return dirProblem ? single(dirProblem.code, dirProblem.message) : single('record-missing', `${RECORD_DIR}/ does not exist`);
     }
     if (!isRegularFileInside(run.root, rel)) return single('record-missing', `${esc(rel)} is not a regular file in the working tree`);
+    if (run.standingOf(rel) === 'divergent') {
+        return finish(rel, [{ code: 'delivered-record-changed', message: `${esc(rel)} is on the delivery base with other content`, remedy: restoreDelivered(run.tip, esc(rel)) }]);
+    }
     const read = readRecord(path.join(dir.dir, name), name);
     if (!read.ok) return single(read.tooLarge === true ? 'record-too-large' : read.code, read.message);
 
@@ -452,7 +471,8 @@ function exempted(run: ValidateRun): boolean {
 function branchVerdict(run: ValidateRun): { state: RunState; records: RecordReport[] } | null {
     const added = addedFilesUnder(run.root, run.mergeBaseSha, run.head, RECORD_DIR);
     if (added === null) return null;
-    const names = added.filter(isRecordPath);
+    // A record the delivery base took since (squash, cherry-pick), identical here, is not one this branch adds.
+    const names = added.filter((rel) => isRecordPath(rel) && run.standingOf(rel) !== 'delivered');
     if (names.length === 0) {
         if (exempted(run)) return { state: 'exempt', records: [] };
         // What holds the cycle is not a forgotten record: an undeliverable or limited one has none to add.
@@ -486,9 +506,11 @@ function changeValidate(cwd: string, target: unknown, rawOpts: unknown): Command
     const range = resolveRange(root, opts.base);
     if (!range.ok) return bail(range.failure.code, range.failure.message, range.failure.remedy);
 
+    const tip = deliveryBase(root, opts.base)?.ref ?? null;
     const run: ValidateRun = {
         root, head: range.head, mergeBaseSha: range.mergeBase, strict: opts.strict === true, dir: inspectRecordDir(root), ancestors: new Map(), late: new Map(),
-        closure: branchClosure(root, range.mergeBase, range.head),
+        closure: branchClosure(root, range.mergeBase, range.head, { tip }), tip,
+        standingOf: recordStandings(root, null, { mergeBase: range.mergeBase, tip }),
     };
     const outcome = rel !== null ? verdict([validateOne(run, rel, false)]) : branchVerdict(run);
     if (outcome === null) return bail('git-failed', `git could not list the records added since ${range.mergeBase.slice(0, 12)}`);

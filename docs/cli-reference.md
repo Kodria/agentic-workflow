@@ -1463,7 +1463,20 @@ awm change new <slug> [--base <ref>] [--plan <path>] [--issue <url>] [--model <m
 
 The command requires a committed tree (changes under `docs/changes/` and the local `.awm` state excepted) and a valid receipt for HEAD, so the order is: commit, `awm sensors run`, `awm change new`.
 
-Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does). Before writing they also ask the delivery check about the file they would write and refuse, leaving the disk as it is, a record the delivery base already carries (`technical-change`) and a second record of the branch (`second-change-record`), both as `cycle-not-deliverable`. Creating one counts the records changed since the seal and those the branch already carries, from any earlier seal; a record the delivery base already has does not count, and refreshing the branch's own record stays allowed.
+Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does). Before writing they also ask the delivery check about the file they would write and refuse, leaving the disk as it is, a record that is [already delivered](#which-delivery-a-record-belongs-to) (`technical-change`), a delivered record the branch holds with other content (`delivered-record-changed`) and a second record of the branch (`second-change-record`), all as `cycle-not-deliverable`. Creating one counts the branch's own records, changed since the seal or carried from any earlier one; a delivered record does not count, and refreshing the branch's own record stays allowed.
+
+#### Which delivery a record belongs to
+
+`change new`, `change new --refresh`, `cycle apply --phase record` and `change validate` decide it the same way, by path and content, against the merge base and the tip of the delivery base (`--base`, or the default base):
+
+| The record's path | The record is | Effect |
+|---|---|---|
+| In neither | the branch's own | It is the one this branch writes, refreshes and validates. |
+| In the merge base | history the branch started from | It is never rewritten by `change new` or `apply`. |
+| Only in the base tip (a squash or a cherry-pick delivered it), and the branch holds that same content | delivered | It is not written, not counted, and `validate` does not list it among the records the branch adds. |
+| Only in the base tip, and `HEAD` or the file holds other content | history the branch changed | `change new` and `validate` refuse it (`delivered-record-changed`); `git checkout <base> -- <path>` and a commit restore it. |
+
+A base tip that already contains `HEAD` (the trunk) has no history of its own to compare. A base that has not been fetched says nothing about what it delivered.
 
 On a branch with a [quality cycle](#quality-cycle-awm-cycle) the receipt is the one of the **sealed** commit, which is what `verification` records; the fields are derived on HEAD, after the run record is committed, and nothing is run again. When the run record was missing, empty or unavailable, `risks` carries one notice naming it.
 
@@ -1526,6 +1539,7 @@ Failures (all exit `2`, with a `remedy:` line when there is one):
 | `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost`, `history-rewritten` | The protocol is required and no sealed run covers the branch, or the run that applies is not sealed, abandoned, not closed, no longer deliverable as sealed (reasons and paths listed), its seal is lost or its sealed commit was rebased or squashed away; the remedy names the next command. A receipt for HEAD is never used instead. |
 | `not-certified` | The cycle was sealed with the limitation `not_certified`: there is no certified record. |
 | `record-exists` | A record for that slug exists under any date; use `--refresh`. |
+| `record-delivered` | `--refresh`, where no sealed run is required, of a record that is [already delivered](#which-delivery-a-record-belongs-to); record the change under its own name. |
 | `record-missing`, `record-ambiguous`, `record-invalid`, `record-changed` | `--refresh` found no record, several, an unparseable one, or the file changed while it was being refreshed (run again). |
 | `record-too-large` | The record would exceed 65 536 bytes; the remedy names the cause, a change touching too many directories (split it) or a sensor list too large (reduce it). |
 | `unsafe-path` | `docs/changes` or its parent is a symlink; nothing is written. |
@@ -1541,7 +1555,7 @@ awm change validate [path] [--base <ref>] [--strict] [--json]
 
 | Flag | Description |
 |---|---|
-| `[path]` | Validate that one record, as it is in the working tree. Without it, validate every record **added** in `merge-base(base, HEAD)..HEAD` (at most 50; more yields `too-many-records`). |
+| `[path]` | Validate that one record, as it is in the working tree. Without it, validate every record **added** in `merge-base(base, HEAD)..HEAD` (at most 50; more yields `too-many-records`), other than the ones [already delivered](#which-delivery-a-record-belongs-to) with the same content. |
 | `--base <ref>` | As for `change new`. |
 | `--strict` | Also require the receipt of `verification.commit` to exist, match the record, and say `pass`. |
 | `--json` | Print one JSON line instead of the text report. |
@@ -1580,6 +1594,7 @@ What is checked, in this order (the checks that read record fields run only once
 |---|---|
 | `record-missing` | No record added and no exemption; or the named file is not a regular file in the working tree. When the branch adds none and an applicable quality cycle refuses it, that refusal is reported instead. |
 | `record-uncommitted` | Without `[path]`: the record has uncommitted changes, so the verdict would not describe the committed file. |
+| `delivered-record-changed` | The delivery base delivered this record since the branch left it, and the branch holds it with other content ([which delivery](#which-delivery-a-record-belongs-to)). |
 | `name-invalid`, `frontmatter-missing`, `yaml-invalid`, `yaml-alias`, `unknown-field`, `field-invalid`, `body-section-missing`, `record-too-large`, `input-invalid` | The record does not follow the format `awm.change-record/v1` (allowed keys, field rules, the four body sections in order, at most 64 KiB, YAML without anchors or aliases). |
 | `pending-content` | A `<!-- awm:pending -->` marker is left. |
 | `derived-mismatch` | `type`, `scope`, `semver`, `breaking` or `modules` differ from what git derives now; one diagnostic per field, showing both values. |

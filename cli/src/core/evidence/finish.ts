@@ -11,7 +11,7 @@ import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
 import { operationOf } from '../audit/events';
 import { neverBound, readOwner, samePlace, type Checkout, type Owner } from '../audit/owner';
 import { AUDIT_DIR, AuditError, isRunId } from '../audit/schema';
-import { changedFiles, currentBranch, headSha, isAncestor, isSafeRef, mergeBase as mergeBaseWith, runGit } from '../changes/git';
+import { changedFiles, commitSha, currentBranch, headSha, isAncestor, isSafeRef, mergeBase as mergeBaseWith, runGit } from '../changes/git';
 import { deriveFields } from '../changes/derive';
 import { deliveryBase, resolveRange } from '../changes/range';
 import { loadFrontmatter, RECORD_FILE_RE, splitRecord } from '../changes/parse';
@@ -24,7 +24,7 @@ import { detectBranch } from '../ledger/store';
 import { probeAudit } from '../ledger/retro';
 import { sealLocked } from './approval';
 import { readApproval, readPhaseName, type Approval, type SealLevel } from './approval-record';
-import { branchRecord, verifyDelivery } from './delivery';
+import { recordStandings, verifyDelivery, type DeliveryRange } from './delivery';
 import { parsePatch, type PostQaOutcome } from './post-qa';
 import { unreadableRegistry } from './protocol';
 import { detailsFor, type ReasonDetail } from './reasons';
@@ -232,7 +232,7 @@ const listed = (items: readonly string[]): string => `${items.slice(0, 10).join(
  * Lo que el Change Record de la rama puede certificar. Sin estado aplicable es `null`, salvo que quien
  * pregunta exija el sello (`requireSeal`): entonces no encontrar la ejecución también es un rechazo.
  */
-export function branchClosure(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean } = {}): Closure | null {
+export function branchClosure(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean; tip?: string | null } = {}): Closure | null {
     const closure = closureAt(root, mergeBase, head, options);
     if (closure === null || closure.ok) return closure;
     const other = otherBase(root, mergeBase, head);
@@ -277,7 +277,7 @@ function otherBase(root: string, mergeBase: string, head: string): { arg: string
         ];
         for (const { from, arg, when } of candidates) {
             if (from === mergeBase) continue;
-            const closure = closureAt(root, from, head, { requireSeal: true });
+            const closure = closureAt(root, from, head, { requireSeal: true, tip: commitSha(root, arg) });
             if (closure?.ok) return { arg, when, closure };
         }
     }
@@ -285,7 +285,7 @@ function otherBase(root: string, mergeBase: string, head: string): { arg: string
 }
 
 /** El juicio de `branchClosure` desde una base concreta. */
-function closureAt(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean }): Closure | null {
+function closureAt(root: string, mergeBase: string, head: string, options: { requireSeal?: boolean; tip?: string | null }): Closure | null {
     const cycle = branchCycle(root, mergeBase, head);
     const refused = (code: string, message: string, remedy: string): Closure => ({ ok: false, code, message, remedy });
     if (cycle.kind === 'none') {
@@ -343,7 +343,7 @@ function closureAt(root: string, mergeBase: string, head: string, options: { req
                 : `run \`awm cycle reopen --run ${runId}\` to return to execution and QA`);
     }
     if (!cycle.closed) return refused('cycle-not-closed', `run ${runId} is not closed`, `run ${close}, commit the run record, then try again`);
-    const delivery = verifyDelivery(root, runId, { committed: true, base: mergeBase });
+    const delivery = verifyDelivery(root, runId, { committed: true, range: { mergeBase, tip: options.tip ?? null } });
     if (!delivery.canDeliver) {
         const found = delivery.details.map((d) => (d.paths.length === 0 ? d.reason : `${d.reason} (${d.paths.join(', ')})`)).join('; ');
         return refused('cycle-not-deliverable', `${found} [run ${runId}]`, delivery.details.map((d) => d.next).filter(Boolean).join('; '));
@@ -425,10 +425,10 @@ function touched(before: Parsed, after: Parsed): string[] {
  * La cobertura que exige `change new --refresh` con el mismo `--base` (enmienda A1, punto 1). `null` cuando el
  * sello de `runId` es el que cubre la rama.
  */
-function uncoveredBy(root: string, runId: string, mergeBase: string): (Closure & { ok: false }) | null {
+function uncoveredBy(root: string, runId: string, range: DeliveryRange & { mergeBase: string }): (Closure & { ok: false }) | null {
     const head = headSha(root);
     if (head === null) throw new AuditError('io', 'git could not read HEAD');
-    const closure = branchClosure(root, mergeBase, head, { requireSeal: true })!;
+    const closure = branchClosure(root, range.mergeBase, head, { requireSeal: true, tip: range.tip })!;
     if (!closure.ok) return closure;
     return closure.runId === runId ? null
         : { ok: false, code: 'cycle-not-sealed', message: `run ${closure.runId} is the one that covers this branch`, remedy: `apply the record with \`--run ${closure.runId}\`` };
@@ -449,17 +449,18 @@ export function applyRecord(cwd: string, runId: string, raw: unknown, base?: str
     const range = resolveRange(root, base);
     if (!range.ok) return refused(range.failure.code, range.failure.message, range.failure.remedy);
     const { mergeBase } = range;
-    const delivery = verifyDelivery(cwd, runId, { base: mergeBase });
+    const delivering = { mergeBase, tip: deliveryBase(root, base)?.ref ?? null };
+    const delivery = verifyDelivery(cwd, runId, { range: delivering });
     if (!delivery.approved) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     if (delivery.level === 'limited') return rejected('not-certified', [patch.path]);
     if (readPhaseName(root, runId) !== 'closed') return rejected('cycle-not-closed', [patch.path]);
-    const committed = verifyDelivery(cwd, runId, { committed: true, base: mergeBase });
+    const committed = verifyDelivery(cwd, runId, { committed: true, range: delivering });
     if (!committed.canDeliver) return { status: 'rejected', reasons: committed.reasons, details: committed.details };
 
     const name = path.posix.basename(patch.path);
     if (patch.path !== `${RECORD_DIR}/${name}` || !RECORD_FILE_RE.test(name) || !isRegularFileInside(root, patch.path)
-        || !branchRecord(root, delivery.commit!, mergeBase, patch.path)) return rejected('record-not-authorized', [patch.path]);
-    const uncovered = uncoveredBy(root, runId, mergeBase);
+        || recordStandings(root, delivery.commit!, delivering)(patch.path) !== 'own') return rejected('record-not-authorized', [patch.path]);
+    const uncovered = uncoveredBy(root, runId, delivering);
     if (uncovered !== null) return refused(uncovered.code, uncovered.message, uncovered.remedy);
     const target = path.join(root, ...patch.path.split('/'));
     const current = readRecord(target, name);

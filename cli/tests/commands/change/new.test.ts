@@ -869,6 +869,12 @@ describe('awm change new --refresh (R3.11)', () => {
         expect(fm.modules).toEqual(['cli/src', 'cli/src/core']);
         expect(fm).toMatchObject({ type: 'feat', scope: 'changes', semver: 'minor' });
     });
+    test('a record the delivery base took since, by squash, is history and is not rewritten', () => {
+        const edited = recordCommitted();
+        repo.git('branch', '-f', 'main', repo.git('commit-tree', 'HEAD~1^{tree}', '-p', 'main', '-m', 'feat: squashed'));
+        expectFailure(run('change-record', { refresh: true }), 'record-delivered', 'record this change under its own name with `awm change new <slug>`');
+        expect(read()).toBe(edited);
+    });
     test('every byte outside the derived keys and verification is unchanged', () => {
         const edited = recordCommitted();
         run('change-record', { refresh: true });
