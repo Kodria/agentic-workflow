@@ -1295,8 +1295,15 @@ report instead, where each detail names the next step.
 
 ### Capsule plan
 
-`capsule --dispatch <id>` says which review the capsule is for, and the CLI then
-holds that review to the plan it delivered:
+A capsule never hands out a plan the [seal](#awm-cycle-seal) would refuse for
+one of these two reasons. It is refused before anything is delivered or recorded:
+
+- A journal of this branch that is not complete is bound to another plan, or to
+  another version of it. This holds with and without `--dispatch`.
+- The capsule has `--dispatch` and its plan is not under `docs/plans/`.
+
+`capsule --dispatch <id>` also says which review the capsule is for, and the CLI
+then holds that review to the plan it delivered:
 
 - A reservation made with `reserve --plan` only takes a capsule of that plan, in
   the same effective version (checkboxes and phase marks do not change it). Any
@@ -1306,7 +1313,7 @@ holds that review to the plan it delivered:
 - At the [seal](#awm-cycle-seal), the plan delivered to each review that counts
   has to be the sealed one (`plan-mismatch`), also without `--plan`.
 
-This holds per reservation: a new round starts clean, and only the latest
+That binding is per reservation: a new round starts clean, and only the latest
 reservation of each obligation counts. A capsule asked for without `--dispatch`
 cannot be attributed to a review, so it binds nothing. Capsules are not required.
 

@@ -13,6 +13,7 @@ import { sanitized } from '../audit/store';
 import { isAncestor } from '../changes/git';
 import { execGit } from '../changes/git-env';
 import { selectContextReferences } from '../context-kernel/inspect';
+import { capsulePlanRefusal } from './approval';
 import { candidateChanges, reviewCandidateDigest } from './candidate';
 import { fallbackOf } from './capsule-fallback';
 import { currentReport, evidenceLines, referenceLines } from './capsule-fields';
@@ -55,6 +56,9 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
         const allow = ALLOW[role];
         const run = runAt(cwd, runId);
         const plan = verifiedPlan(run, runId, request.plan);
+        // Antes de preparar nada: un plan que el sello rechazaría no se entrega.
+        const refusal = capsulePlanRefusal(run.root, plan, request.dispatch !== undefined);
+        if (refusal !== null) throw new AuditError('invalid-state', refusal);
         const slices = request.slice === undefined ? plan.manifest.slices : plan.manifest.slices.filter((slice) => slice.id === request.slice);
         if (slices.length === 0) throw usage('--slice is not a slice of the plan');
         const scope = request.slice ?? 'branch';

@@ -5,6 +5,9 @@ import path from 'path';
 import { runChangeNew } from '../../../src/commands/change';
 import { sealCycle } from '../../../src/core/evidence/approval';
 import { buildCapsule } from '../../../src/core/evidence/capsule';
+import { readJournal, writeJournal } from '../../../src/core/journal/store';
+import { validatePlanFile } from '../../../src/core/plan/validate';
+import { initWatch } from '../../../src/commands/watch/init';
 import { flowFromEvents } from '../../../src/core/audit/flow-events';
 import { readRun } from '../../../src/core/audit/read';
 import { buildEvent, serializeEvent } from '../../../src/core/audit/schema';
@@ -331,6 +334,48 @@ describe('the phase and scope of a QA obligation', () => {
 
         expect(sealWith(PLAN)).toEqual(['plan-mismatch']);
         expect(sealWith()).toBe(SECOND);
+    });
+
+    const offered = (plan: string): unknown => buildCapsule(repo.root, repo.runId, { role: 'fidelity', branch: true, plan });
+    const rewrite = (change: (text: string) => string): void =>
+        fs.writeFileSync(path.join(repo.root, PLAN), change(fs.readFileSync(path.join(repo.root, PLAN), 'utf8')));
+
+    it('refuses, before delivering it, a capsule of a plan other than the one the journal of the branch is bound to', () => {
+        candidate(full);
+        commitPlans();
+        rewrite((text) => `**Modo de ejecución:** desatendido\n\n${text}\n- [ ] work\n`);
+        repo.git('commit', '-q', '-m', 'docs: unattended', '--', PLAN);
+        initWatch(repo.root, 'fix/x', { path: PLAN, report: validatePlanFile(PLAN, repo.root) });
+        track('fidelity', { before: (dispatch) => {
+            expect(() => capsule('fidelity', SECOND)(dispatch)).toThrow(/journal of this branch/);
+            expect(() => offered(SECOND)).toThrow(/journal of this branch/);
+            expect(delivered()).toBe(0);
+            capsule('fidelity', PLAN)(dispatch);
+        } });
+
+        // Progress is not another version; a change of the work is.
+        rewrite((text) => text.replace('- [ ] work', '- [x] work'));
+        offered(PLAN);
+        rewrite((text) => text.replace('Build First.', 'Build something else.'));
+        expect(() => offered(PLAN)).toThrow(/journal of this branch/);
+
+        // A completed journal is of an earlier cycle: the seal does not follow it, nor does the capsule.
+        const state = readJournal(repo.root, 'fix/x').state!;
+        writeJournal(repo.root, 'fix/x', { ...state, cycle: { ...state.cycle, status: 'COMPLETE', completedAt: new Date().toISOString() } });
+        offered(SECOND);
+        expect(delivered()).toBe(3);
+    });
+
+    it('refuses, before delivering it to a review, a plan the seal cannot take', () => {
+        candidate(full);
+        commitPlans();
+        const outside = 'plans/outside-plan.md';
+        fs.mkdirSync(path.join(repo.root, 'plans'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, outside), planText());
+        track('fidelity', { before: (dispatch) => {
+            expect(() => capsule('fidelity', outside)(dispatch)).toThrow(/under docs\/plans/);
+            expect(delivered()).toBe(0);
+        } });
     });
 
     it('keeps a rejection until a review of the same obligation resolves it', () => {

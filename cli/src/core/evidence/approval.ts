@@ -169,16 +169,36 @@ function nativeVerdicts(root: string, runId: string, records: readonly DispatchR
     return { reasons: [...reasons], verdicts, handed: current.flatMap((record) => (record.capsulePlan ? [record.capsulePlan] : [])) };
 }
 
+/** El journal de la rama mientras gobierna el sello; `null` si ninguno lo hace. */
+function governingJournal(root: string): ReturnType<typeof readJournal> | null {
+    const branch = currentBranch(root);
+    if (branch === null) return null;
+    const read = readJournal(root, branch);
+    // Un journal ya completado es de un ciclo anterior: el sello precede a su cierre.
+    return !read.corrupt && (read.state === null || read.state.cycle.status === 'COMPLETE') ? null : read;
+}
+
+const sealablePlan = (root: string, ref: string): boolean => PLAN_REF.test(ref) && isRegularFileInside(root, ref);
+
+/**
+ * Lo que el sello rechazaría después en el plan de una cápsula, para no llegar a entregarlo: otro plan u otra versión
+ * que la del journal que gobierna y, si la cápsula es de una reserva, un plan que el sello no puede tomar.
+ */
+export function capsulePlanRefusal(root: string, plan: { path: string; executionDigest: string }, reserved: boolean): string | null {
+    const bound = governingJournal(root)?.state?.planBinding;
+    if (bound && (bound.path !== plan.path || (bound.executionDigest !== undefined && bound.executionDigest !== plan.executionDigest))) {
+        return 'the journal of this branch is bound to another plan or another version of it, and the seal takes that one: ask for the capsule of the bound plan';
+    }
+    return reserved && !sealablePlan(root, plan.path) ? 'the seal only takes a plan under docs/plans/: move the plan there before reviewing it' : null;
+}
+
 /** Con un journal en curso en la rama conserva su autoridad: manda su gate. */
 function journalAuthority(root: string): { revision: number | null; planRef: string | null; executionDigest: string | null; reasons: string[] } {
     const none = { revision: null, planRef: null, executionDigest: null, reasons: [] };
-    const branch = currentBranch(root);
-    if (branch === null) return none;
-    const read = readJournal(root, branch);
+    const read = governingJournal(root);
+    if (read === null) return none;
     if (read.corrupt) return { ...none, reasons: ['journal-corrupt'] };
-    const state = read.state;
-    // Un journal ya completado es de un ciclo anterior: el sello precede a su cierre.
-    if (state === null || state.cycle.status === 'COMPLETE') return none;
+    const state = read.state!;
     const gate = computeGate(state, false, (argv, paths, cwd) => {
         try { return computeFingerprint(root, argv, paths, cwd).fingerprint; } catch { return null; }
     });
@@ -229,7 +249,7 @@ function planFor(root: string, openedAt: string, named: readonly string[], commi
     if (new Set(named).size > 1) return refused('plan-mismatch');
     const ref = named[0];
     if (ref === undefined) return { plan: null, reasons: [] };
-    if (!PLAN_REF.test(ref) || !isRegularFileInside(root, ref)) return refused('plan-invalid');
+    if (!sealablePlan(root, ref)) return refused('plan-invalid');
     const content = contentAt(root, commit, ref);
     if (content === null || Buffer.byteLength(content, 'utf8') > MAX_PLAN_BYTES) return refused('plan-invalid');
     const marked = markersIn(content).qa;
