@@ -237,7 +237,7 @@
     "tests/core/evidence/capsule-base.test.ts": 15,
     "tests/core/evidence/capture.test.ts": 6,
     "tests/core/evidence/command.test.ts": 9,
-    "tests/core/evidence/flow-obligations.test.ts": 181,
+    "tests/core/evidence/flow-obligations.test.ts": 207,
     "tests/core/evidence/freeze-continuation.test.ts": 90,
     "tests/core/evidence/history.test.ts": 6,
     "tests/core/evidence/mechanical-run.test.ts": 6,
