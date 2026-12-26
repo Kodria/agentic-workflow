@@ -39,7 +39,7 @@ describe('native seal', () => {
   const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
   const read = (file: string): string => fs.readFileSync(path.join(repo.root, file), 'utf8');
   const reserve = (role: string, round = 1): string => reserveDispatch(repo.root, repo.runId, {
-    kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'S9', phase: 'qa', role, implementers: ['parent'], round,
+    kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'branch', phase: 'qa', role, implementers: ['parent'], round,
   }).dispatchId;
   const deliver = (dispatchId: string, over: Partial<ReturnObservation> & { result?: 'clean' | 'changes-requested' } = {}) => {
     const { result = 'clean', ...rest } = over;

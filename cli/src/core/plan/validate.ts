@@ -181,25 +181,6 @@ function refs(value: unknown, known: Set<string>): boolean { return allStrings(v
 function uniqueRefs(value: unknown, known: Set<string>): boolean { return refs(value, known) && new Set(value as string[]).size === (value as string[]).length; }
 function unsafeCommand(value: string): boolean { return /[\0\r\n]|[`$]|\$\(|\$\{|[;&|<>*?\[\]{}()]/.test(value); }
 function normalizeLineEndings(text: string): string { return text.replace(/\r\n?/g, '\n'); }
-
-/**
- * Los ids de slice que declara el manifiesto compacto, sin volver a validar el plan: sus fuentes se
- * comprueban contra el árbol, y la implementación puede haber movido lo que señalan. Sin manifiesto
- * legible, ninguno.
- */
-export function declaredSliceIds(text: string): string[] {
-    const normalized = normalizeLineEndings(text);
-    for (const [start, end] of [[START, END], [START_V2, END_V2]]) {
-        const from = normalized.indexOf(start);
-        const to = normalized.indexOf(end);
-        if (from < 0 || to < from) continue;
-        let manifest: unknown;
-        try { manifest = parseJsonNoDuplicate(normalized.slice(from + start.length, to).trim()); } catch { continue; }
-        if (!object(manifest) || !Array.isArray(manifest.slices)) continue;
-        return manifest.slices.flatMap((slice: unknown) => (object(slice) && typeof slice.id === 'string' ? [slice.id] : []));
-    }
-    return [];
-}
 /** El mismo texto, línea por línea, con los bloques de código en blanco: ahí no hay estructura. */
 export function withoutFencedCode(text: string): string {
     let fence: { character: string; length: number } | undefined;

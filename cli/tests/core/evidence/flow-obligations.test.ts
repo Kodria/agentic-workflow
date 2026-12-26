@@ -197,31 +197,79 @@ describe('the phase and scope of a QA obligation', () => {
         expect(seal()).toBe('sealed');
     });
 
-    it('is not covered by a review of one slice of the plan', () => {
-        candidate(full);
-        for (const [file, content] of Object.entries(PLAN_FILES)) {
+    const OTHER = 'docs/plans/other.md';
+    /** A compact plan with slices S1 and S2 and a second plan without them, both committed. */
+    const commitPlans = (): void => {
+        for (const [file, content] of Object.entries({ ...PLAN_FILES, [OTHER]: '# Other\n\n- [x] work\n' })) {
             fs.mkdirSync(path.dirname(path.join(repo.root, file)), { recursive: true });
             fs.writeFileSync(path.join(repo.root, file), content);
         }
         repo.git('add', '-A', '--', 'docs', 'src');
         repo.git('commit', '-q', '-m', 'docs: plan');
+    };
+    const sealWith = (plan?: string): unknown => {
+        const outcome = sealCycle(repo.root, repo.runId, plan === undefined ? {} : { plan });
+        return outcome.status === 'sealed' ? outcome.approval.plan?.ref ?? 'sealed without a plan' : outcome.reasons;
+    };
+    const both = (over: Partial<Parameters<typeof accreditReview>[2]>): void => { track('fidelity', over); track('quality-lens', over); };
+
+    it('is not covered by a review of one slice, on any attempt, with or without the plan the reviews name', () => {
+        candidate(full);
+        commitPlans();
         // The implementation moved what a source of the plan points at: the plan still declares its slices.
         fs.writeFileSync(path.join(repo.root, 'src', 'dep.ts'), 'export const renamed = 1;\n');
         repo.git('commit', '-q', '-m', 'refactor: rename', '--', 'src/dep.ts');
-        const planned = (): unknown => {
-            const outcome = sealCycle(repo.root, repo.runId, { plan: PLAN });
-            return outcome.status === 'sealed' ? 'sealed' : outcome.reasons;
-        };
-        track('fidelity', { scope: 'S1' });
-        track('quality-lens', { scope: 'S2' });
-        expect(planned()).toEqual(['verdicts-missing']);
-        // A slice is the same slice however its id is typed.
-        track('fidelity', { scope: 's1' });
-        track('quality-lens', { scope: 's2' });
-        expect(planned()).toEqual(['verdicts-missing']);
-        track('fidelity', { scope: 'branch' });
-        track('quality-lens', { scope: 'branch' });
-        expect(planned()).toBe('sealed');
+        both({ scope: 'S1', planRef: PLAN });
+
+        expect(sealWith(PLAN)).toEqual(['verdicts-missing']);
+        // Leaving the argument out changes nothing: the reviews name the plan.
+        expect(sealWith()).toEqual(['verdicts-missing']);
+        expect(sealWith(OTHER)).toContain('plan-mismatch');
+        // Nor does typing the slice in another case, or reserving it again without the plan.
+        both({ scope: 's1' });
+        both({ scope: 'S1', round: 2 });
+        expect(sealWith()).toEqual(['verdicts-missing']);
+
+        both({ scope: 'branch' });
+        expect(sealWith()).toBe(PLAN);
+    });
+
+    it('is only covered by a review reserved for the branch, also when nobody ever names a plan', () => {
+        candidate(full);
+        commitPlans();
+        for (const scope of ['S1', 's1', 'qa']) both({ scope });
+
+        expect(sealWith()).toEqual(['verdicts-missing']);
+        expect(sealWith()).toEqual(['verdicts-missing']);
+
+        // A plan only a build review named is not dropped either.
+        accreditReview(repo.root, repo.runId, { phase: 'build', scope: 'S1', role: 'specification', planRef: PLAN });
+        both({ scope: 'branch' });
+        expect(sealWith()).toBe(PLAN);
+    });
+
+    it('takes one plan from the reviews, and refuses two or one that is gone', () => {
+        candidate(full);
+        commitPlans();
+        // One names a plan, the other none.
+        track('fidelity', { planRef: PLAN });
+        track('quality-lens', { planRef: OTHER });
+        expect(sealWith()).toEqual(['plan-mismatch']);
+        expect(sealWith(PLAN)).toEqual(['plan-mismatch']);
+        // A later round of the same review replaces the plan it named; one without a plan does not remove it.
+        track('quality-lens', { planRef: PLAN, round: 2 });
+        track('quality-lens', { round: 3 });
+        expect(sealWith(OTHER)).toEqual(['plan-mismatch']);
+        // An earlier review of a slice does not decide the plan once the QA reviews name one.
+        accreditReview(repo.root, repo.runId, { phase: 'build', scope: 'S1', role: 'specification', planRef: OTHER });
+        expect(sealWith(OTHER)).toEqual(['plan-mismatch']);
+
+        repo.git('mv', PLAN, 'docs/plans/renamed.md');
+        repo.git('commit', '-q', '-m', 'docs: rename the plan');
+        both({ round: 4 });
+        expect(sealWith()).toContain('plan-invalid');
+        both({ round: 5, planRef: 'docs/plans/renamed.md' });
+        expect(sealWith()).toBe('docs/plans/renamed.md');
     });
 
     it('keeps a rejection until a review of the same obligation resolves it', () => {

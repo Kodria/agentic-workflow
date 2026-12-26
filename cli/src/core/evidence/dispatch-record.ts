@@ -3,8 +3,8 @@
 // El registro privado de reservas en `<git-common-dir>/awm/cycles/<runId>/native/`
 // (diseño §3.2): su forma, cómo se lee y se guarda, la ejecución vinculada a la que
 // pertenece y la vista que se publica de él. Aquí no entra ni una palabra del
-// mensaje, el encargo o una ruta, salvo la referencia privada a un transcript aún
-// incompleto.
+// mensaje, el encargo o una ruta, salvo la referencia del plan que la reserva nombra
+// y la privada a un transcript aún incompleto.
 import fs from 'fs';
 import path from 'path';
 import { auditFileAt, assertRootPresent, checkoutAt, lockedRun } from '../audit/custody';
@@ -36,6 +36,8 @@ export interface DispatchRecord {
     dispatchId: string; runId: string; kind: DispatchKind; provider: SessionProvider; session: string;
     scope: string; role: string; lens: string | null; round: number; phase: string | null;
     candidateDigest: string | null; planDigest: string | null; requestedModel: string | null;
+    /** El plan que nombra la reserva (`reserve --plan`): el sello lo toma sin que haya que repetirlo. */
+    planRef?: string | null;
     implementers: string[];
     createdAt: string;
     identity: string | null; physical: string | null;

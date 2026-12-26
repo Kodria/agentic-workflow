@@ -1355,7 +1355,9 @@ awm cycle reserve --run <id> --scope <id> [--kind implementation|review] [--prov
 ```
 
 The default kind is `review`, which requires `--phase`, `--role` and at least
-one `--implementer`. `--session` defaults to `CLAUDE_CODE_SESSION_ID`; pass it
+one `--implementer`. A review of the whole branch is reserved with `--scope
+branch`; only that scope, with `--phase qa`, covers a QA track at the
+[seal](#awm-cycle-seal). `--session` defaults to `CLAUDE_CODE_SESSION_ID`; pass it
 on other hosts. The output carries `dispatchId`, `header`
 (`AWM-DISPATCH/1 <dispatchId>`) and `capture` (`installed`, `missing`,
 `on-collection` or `unknown`: whether the host hook that collects the verdict is
@@ -1390,8 +1392,9 @@ a worktree`). In order:
      changes nothing), and a flow that cannot be reconstructed
      from the run record: both QA tracks, a `fidelity` review and a
      `quality-lens` (or `security`) review, by different reviewers, each reserved
-     with `--phase qa` and a `--scope` that is not a slice of the plan, in any letter case (a plan
-     without a compact manifest declares no slices);
+     with `--phase qa --scope branch`. The reservation is what says a review is of
+     the branch: one of a slice or a task (any other scope) covers neither track,
+     with a plan or without one;
    - any other admitted flow (for example `systematic-debugging`): at least one
      independent review of this commit (`review-missing` otherwise).
 
@@ -1403,6 +1406,12 @@ a worktree`). In order:
    by a later review of that same obligation. If the
    branch has a journal in progress, `awm job gate` governs instead.
 4. `awm cycle seal --run <id>`, with `--plan` if the run does not name one yet.
+   The plan of the run is what `--plan`, an earlier seal, the journal and the
+   `reserve --plan` of its reviews name: those of the `qa` phase or, when none of them
+   names a plan, those of the other phases (of each review, its latest reservation
+   that names one). Leaving `--plan` out does not drop it. Two
+   different names are refused (`plan-mismatch`), and so is a plan that is not in
+   the commit (`plan-invalid`); a new round of the review replaces the name it gave.
 
 A run that negotiated no protocol cannot be sealed. The output is
 `{"status":"sealed","level":"certified"|"limited",...}`. With a plan, seal

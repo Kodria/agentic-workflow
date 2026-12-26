@@ -89,7 +89,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
             });
             const created: DispatchRecord = {
                 schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
-                candidateDigest, planDigest, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
+                candidateDigest, planDigest, planRef: input.planRef ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
                 fingerprint: null, receiptDigest: null, result: null, findingIds: [], pending: null,
                 hostVersion: null, ends: 0, delivered: false, contextRequests: 0, reuseRefused: false,

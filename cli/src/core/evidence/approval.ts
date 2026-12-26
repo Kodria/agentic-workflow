@@ -22,7 +22,6 @@ import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
-import { declaredSliceIds } from '../plan/validate';
 import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
 import {
@@ -49,6 +48,11 @@ const MAX_PLAN_BYTES = 1024 * 1024;
 /** Las dos pistas de QA (diseño §6.1): fidelidad al plan y perspectivas de calidad. */
 const FIDELITY = ['fidelity'];
 const QUALITY_TRACK = ['quality-lens', 'security'];
+/**
+ * El alcance con el que una revisión de la fase `qa` se declara de la rama. Se acredita por lo que dice la reserva,
+ * nunca por descarte: con o sin plan, cualquier otro alcance (un slice, una tarea) no cubre ninguna pista.
+ */
+const BRANCH_SCOPE = 'branch';
 
 export const LIMITED_WARNING = 'sensors are not certified for this change: the seal is limited by the declared sensor policy';
 
@@ -111,18 +115,23 @@ function sliceOrder(current: readonly DispatchRecord[]): string | null {
     return null;
 }
 
-/** Los slices que declara el plan sellado, en minúsculas. Un plan sin manifiesto compacto no declara ninguno. */
-function planSlices(root: string, commit: string, plan: SealedPlan | null): Set<string> {
-    return new Set(declaredSliceIds(plan === null ? '' : contentAt(root, commit, plan.ref) ?? '').map((id) => id.toLowerCase()));
+/**
+ * Los planes que nombran las reservas de revisión: de cada obligación, el de la última que nombra uno. Deciden las
+ * de la fase `qa`; si ninguna nombra plan valen las de las otras fases, así que no se pierde por omitirlo en QA.
+ */
+function reservedPlans(records: readonly DispatchRecord[]): string[] {
+    const naming = (some: readonly DispatchRecord[]): string[] => latestByObligation(some.filter((record) => typeof record.planRef === 'string'))
+        .map((record) => record.planRef!);
+    const ofQa = naming(records.filter((record) => record.phase === 'qa'));
+    return ofQa.length > 0 ? ofQa : naming(records);
 }
 
 /**
  * Sin journal rigen los recibos nativos (diseño §3.2): sobre el candidato actual, las dos pistas de QA
  * (`qaTracks`) o al menos un dictamen; ninguna obligación de QA vencida, identidades distintas y ningún bloqueo.
- * Una pista la cubre una revisión de la fase `qa` cuyo alcance no es un slice.
+ * Una pista la cubre una revisión de la fase `qa` reservada con el alcance de la rama.
  */
-function nativeVerdicts(root: string, runId: string, qaTracks: boolean, slices: ReadonlySet<string>): { reasons: string[]; verdicts: SealedVerdict[] } {
-    const records = reviewsOf(root, runId);
+function nativeVerdicts(root: string, runId: string, records: readonly DispatchRecord[], qaTracks: boolean): { reasons: string[]; verdicts: SealedVerdict[] } {
     const reasons = new Set<string>();
     const current: DispatchRecord[] = [];
     for (const reserved of latestByObligation(records)) {
@@ -141,7 +150,7 @@ function nativeVerdicts(root: string, runId: string, qaTracks: boolean, slices: 
     }
     const implementers = new Set(records.flatMap((record) => record.implementers));
     if (current.some((record) => record.identity === null || implementers.has(record.identity))) reasons.add('identity-not-distinct');
-    const ofBranch = current.filter((record) => record.phase === 'qa' && !slices.has(record.scope.toLowerCase()));
+    const ofBranch = current.filter((record) => record.phase === 'qa' && record.scope === BRANCH_SCOPE);
     const fidelity = ofBranch.filter((record) => FIDELITY.includes(record.role));
     const quality = ofBranch.filter((record) => QUALITY_TRACK.includes(record.role));
     if (!qaTracks) {
@@ -210,10 +219,12 @@ function sensorsFor(root: string, runId: string, commit: string): { sensors: Sea
     return { sensors: { level: 'certified', overall: 'pass', receiptDigest: read.receipt.digest, observed: read.receipt.sensors }, reasons: [] };
 }
 
-/** El plan que la ejecución nombra: el pedido, el ya vinculado o el del journal; nunca uno inferido. */
-function planFor(root: string, openedAt: string, requested: string | undefined, bound: string | null, journal: string | null, commit: string): { plan: SealedPlan | null; reasons: string[] } {
+/**
+ * El plan que la ejecución nombra: el pedido, el ya vinculado, el del journal y los de sus reservas, que tienen
+ * que ser uno solo; nunca uno inferido. Omitir `--plan` no lo quita: un intento y el siguiente juzgan lo mismo.
+ */
+function planFor(root: string, openedAt: string, named: readonly string[], commit: string): { plan: SealedPlan | null; reasons: string[] } {
     const refused = (reason: string) => ({ plan: null, reasons: [reason] });
-    const named = [requested, bound, journal].filter((ref): ref is string => typeof ref === 'string');
     if (new Set(named).size > 1) return refused('plan-mismatch');
     const ref = named[0];
     if (ref === undefined) return { plan: null, reasons: [] };
@@ -277,10 +288,12 @@ function assess(root: string, runId: string, { base, openedAt, withoutQa }: Star
     const flow = flowFromEvents(events);
     const bound = [...events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
     const journal = journalAuthority(root);
-    const planned = planFor(root, openedAt, options.plan, bound ?? null, journal.planRef, commit);
+    const records = reviewsOf(root, runId);
+    const named = [options.plan, bound, journal.planRef, ...reservedPlans(records)].filter((ref): ref is string => typeof ref === 'string');
+    const planned = planFor(root, openedAt, named, commit);
     const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [] }
         // El registro versionado solo puede añadir: lo que relaja lo fijó la custodia al abrir.
-        : nativeVerdicts(root, runId, !withoutQa || asksForQa(flow), planSlices(root, commit, planned.plan));
+        : nativeVerdicts(root, runId, records, !withoutQa || asksForQa(flow));
     const sensors = sensorsFor(root, runId, commit);
     const policy = policyAt(root, commit);
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
@@ -290,9 +303,9 @@ function assess(root: string, runId: string, { base, openedAt, withoutQa }: Star
     if (apart.length > 0) reasons.push('disk-differs-from-commit');
     if (reasons.length > 0 || sensors.sensors === null) {
         const paths: ReasonPaths = new Map([['disk-differs-from-commit', new Set(apart)]]);
-        const named = [options.plan, bound, journal.planRef].filter((ref): ref is string => typeof ref === 'string' && PLAN_REF.test(ref));
+        const nameable = named.filter((ref) => PLAN_REF.test(ref));
         for (const reason of reasons) {
-            if (reason.startsWith('plan-')) notePaths(paths, reason, ...named);
+            if (reason.startsWith('plan-')) notePaths(paths, reason, ...nameable);
             if (reason.startsWith('sensors-')) notePaths(paths, reason, sensorPath(reason, commit));
             if (reason === 'policy-invalid') notePaths(paths, reason, POLICY_PATH);
         }

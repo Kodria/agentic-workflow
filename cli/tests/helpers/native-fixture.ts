@@ -172,10 +172,10 @@ export function accreditReviews(root: string, runId: string, round = 1): void {
 
 /** One review of the current candidate, accredited through the real reservation and settlement path. */
 export function accreditReview(root: string, runId: string, review: {
-    role: string; phase?: string; scope?: string; round?: number; implementers?: string[]; result?: 'clean' | 'changes-requested';
+    role: string; phase?: string; scope?: string; round?: number; implementers?: string[]; result?: 'clean' | 'changes-requested'; planRef?: string;
 }): void {
-    const { role, phase = 'qa', scope = 'qa', round = 1, implementers = ['parent'], result = 'clean' } = review;
-    const dispatchId = reserveDispatch(root, runId, { kind: 'review', provider: 'codex', sessionId: 'controller', scope, phase, role, implementers, round }).dispatchId;
+    const { role, phase = 'qa', scope = 'branch', round = 1, implementers = ['parent'], result = 'clean', planRef } = review;
+    const dispatchId = reserveDispatch(root, runId, { kind: 'review', provider: 'codex', sessionId: 'controller', scope, phase, role, implementers, round, planRef }).dispatchId;
     const returned = block(dispatchId, result, result === 'clean' ? [] : ['F-1']);
     settleReturn(root, runId, {
         provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
