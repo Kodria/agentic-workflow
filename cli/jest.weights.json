@@ -190,7 +190,7 @@
     "tests/core/changes/parse.test.ts": 6,
     "tests/core/changes/predicates.test.ts": 6,
     "tests/core/changes/range.test.ts": 10,
-    "tests/core/changes/receipt.test.ts": 131,
+    "tests/core/changes/receipt.test.ts": 147,
     "tests/core/changes/record-io.test.ts": 6,
     "tests/core/changes/record.test.ts": 6,
     "tests/core/changes/render-list.test.ts": 6,
