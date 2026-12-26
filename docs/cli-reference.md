@@ -1057,7 +1057,7 @@ Elsewhere the CLI also takes a program named bare only from `PATH`.
 
 | Flag | Description |
 |---|---|
-| `--fast` | Fast sensors only (tsc, lint). Kept for older per-edit hooks: like `hook-fast`, it runs nothing while the cycle is frozen. |
+| `--fast` | Sensors selected by their effective fast flag, including tests if marked fast. Kept for older per-edit hooks: like `hook-fast`, it runs nothing while the cycle is frozen. |
 | `--slow` | Slow sensors only (semgrep, mutation). |
 | `--all` | All sensors regardless of speed. |
 | `--slice` | Every selected enabled applicable sensor whose effective `closureOnly` is not true, plus any `closureOnly` sensor that opts in with a usable structured `sliceCommand` (see below). Bare `closureOnly` without `sliceCommand` is still skipped with a synthetic `skipped` reason. Makes `isFullSelection` false — **no Change Record receipt**. Combined with `--fast` means the intersection (fast ∧ (not closureOnly ∨ has sliceCommand)). `--slice` cannot be combined with `--all` or `--slow` (the CLI refuses those invocations). |
@@ -1319,7 +1319,11 @@ then holds that review to the plan it delivered:
   has to be the sealed one (`plan-mismatch`), also without `--plan`.
 
 That binding is per reservation: a new round starts clean, and only the latest
-reservation of each obligation counts. A capsule asked for without `--dispatch`
+round of each obligation counts. For branch QA, reserve each parallel quality reviewer
+with its own `--lens`, repeat that lens on its capsule and use an explicit `--round` on
+the reservation. All panel returns for that same obligation, candidate and round
+count, even with an omitted lens. A clean peer cannot clear a pending review or a
+rejection. Reserve a new round for the same lens after correction. A capsule asked for without `--dispatch`
 cannot be attributed to a review, so it binds nothing. Capsules are not required.
 
 ### The run base

@@ -177,6 +177,22 @@ describe('native seal', () => {
     expect(seal().status).toBe('rejected');
   });
 
+  test.each([true, false])('parallel panel returns cannot supersede each other (clean first: %s)', cleanFirst => {
+    review('fidelity');
+    const first = reserve('quality-lens');
+    const second = reserve('quality-lens');
+    if (cleanFirst) {
+      deliver(second);
+      expect(seal()).toEqual(rejected('verdict-pending'));
+    }
+    deliver(first, { result: 'changes-requested' });
+    if (!cleanFirst) deliver(second);
+    expect(seal()).toEqual(rejected('verdict-blocker'));
+    expect(fs.existsSync(cycleFile('approval.json'))).toBe(false);
+    review('quality-lens', {}, 2);
+    expect(seal().status).toBe('sealed');
+  });
+
   test('an open blocker prevents the seal until a later round of the same obligation is clean', () => {
     review('fidelity');
     review('quality-lens', { result: 'changes-requested' });

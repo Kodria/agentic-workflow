@@ -145,6 +145,19 @@ describe('what abandoning records and releases', () => {
         expect(ownerOf()).toMatchObject({ state: 'closed', abandoned: { checkoutLost: true } });
     });
 
+    test('the remedy follows the repository obligation, including on a repeated historical abandon', () => {
+        make({ negotiated: false });
+        const pending = openCycle(repo.root);
+        expect(pending.protocol).toBeNull();
+        const release = () => dropped(repo.root, pending.runId);
+        expect(release().next).toContain('historical');
+        expect(release()).toMatchObject({ repeated: true, next: expect.not.stringContaining('cycle open') });
+        const registry = installRegistry(repo);
+        openCycle(repo.root);
+        registry.remove();
+        expect(release().next).toContain('sealed run');
+    });
+
     test('works while the pinned pair is suspended, and on a run that was never bound', () => {
         repo = makeNativeRepo({ negotiated: true }) as NativeRepo & { registry?: ReturnType<typeof installRegistry> };
         const owner = path.join(commonCycleDir(repo.root, repo.runId), 'owner.json');

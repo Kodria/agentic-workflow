@@ -62,7 +62,7 @@ export function registerSensorsCommand(program: Command): void {
     sensors
         .command('run')
         .description('run sensors from .awm/sensors.json')
-        .option('--fast', 'run fast sensors only (tsc, lint)')
+        .option('--fast', 'run sensors marked fast, including tests marked fast')
         .option('--slow', 'run slow sensors only (semgrep, mutation)')
         .option('--all', 'run all sensors regardless of speed')
         .option('--slice', 'run every selected sensor except bare closureOnly; opted-in sliceCommand runs on slice file scope')

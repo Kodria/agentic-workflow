@@ -88,15 +88,23 @@ function reviewsOf(root: string, runId: string): DispatchRecord[] {
 }
 
 /**
- * La última reserva de cada obligación (fase, rol, perspectiva y alcance). Manda el orden en que se
- * reservó: tras reabrir, las rondas vuelven a empezar y el número solo desempata.
+ * Última ronda de cada obligación. Al reabrir pueden reiniciarse los números, por eso manda
+ * el orden de reserva. En el panel paralelo una reserva de la misma ronda y candidato nunca
+ * sustituye otra, aun si el controlador omitió la lente. Cada retorno se valida por separado.
  */
 function latestByObligation(records: readonly DispatchRecord[]): DispatchRecord[] {
-    const latest = new Map<string, DispatchRecord>();
+    const latest = new Map<string, DispatchRecord[]>();
     for (const record of [...records].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.round - b.round)) {
-        latest.set(`${record.phase ?? ''}\0${record.role}\0${record.lens ?? ''}\0${record.scope}`, record);
+        const key = `${record.phase ?? ''}\0${record.role}\0${record.lens ?? ''}\0${record.scope}`;
+        const group = latest.get(key);
+        const panel = record.phase === 'qa' && record.scope === BRANCH_SCOPE && QUALITY_TRACK.includes(record.role);
+        if (panel && group && group[0].round === record.round && group[0].candidateDigest === record.candidateDigest) {
+            group.push(record);
+        } else {
+            latest.set(key, [record]);
+        }
     }
-    return [...latest.values()];
+    return [...latest.values()].flat();
 }
 
 /** Lo que QA juzga; una revisión de slice anterior a QA es historia en cuanto el candidato avanza. */

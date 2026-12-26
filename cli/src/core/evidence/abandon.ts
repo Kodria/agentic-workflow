@@ -11,6 +11,7 @@ import { dropPointers } from '../audit/sessions';
 import { sanitized } from '../audit/store';
 import { isDirtyOutside, listWorktreeRoots } from '../changes/git';
 import { isSingleLine } from '../changes/text-safety';
+import { protocolRequired } from './protocol';
 import { sealLocked } from './approval';
 import { readApproval, readPhaseName } from './approval-record';
 
@@ -137,6 +138,12 @@ export function abandonRun(cwd: string, runId: string, reason: string, options: 
         };
         const outcome = (owner: Owner, recorded?: 'audit' | 'local'): AbandonOutcome => {
             const file = `${AUDIT_DIR}/${owner.runId}.jsonl`;
+            if (!protocolRequired(root)) {
+                return {
+                    runId, status: 'abandoned', repeated: recorded === undefined, ...(recorded === undefined ? {} : { recorded }),
+                    next: 'this run is terminal and certifies nothing. Continue with the historical Change Record rules for this repository.',
+                };
+            }
             const branch = neverBound(owner)
                 ? 'it was never bound, so a seal of another run that covers the branch stays in force; without one, the branch needs a sealed run of its own'
                 : 'its branch needs a sealed run of its own';
