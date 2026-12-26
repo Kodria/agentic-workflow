@@ -251,6 +251,8 @@ Usar las mismas entradas sintéticas en Codex, Claude Code y Cursor. Comprobar i
 
 **B3 · contrato de los prompts.** En `references/review-cycle-v1.md` definir la reserva y el bloque terminal siguientes. Los orquestadores `subagent-driven-development` y `executing-plans` conservan en la primera línea del encargo `AWM-DISPATCH/1 <dispatchId>` emitida por el CLI. Exigir en `spec-reviewer-prompt.md`, `code-quality-reviewer-prompt.md`, `requesting-code-review/code-reviewer.md`, `post-implementation-qa/SKILL.md` y `deep-review-prompt.md` que cada revisor termine con una sola línea de este formato, también cuando use Handback.
 
+**B3 · alcance de la reserva (auditoría 3, 26-12).** La revisión de QA que cubre una pista sobre toda la rama se reserva con `--phase qa --scope branch`. Ningún otro alcance la acredita: el sello responde `verdicts-missing`. Las revisiones de un slice usan el id del slice como alcance. Las reservas de QA que nombran un plan con `--plan` deben nombrar el mismo, y el sello lo usa aunque se omita el argumento.
+
 ```text
 AWM-VERDICT/1 {"dispatchId":"4aea672b-b36a-40fc-9c95-9af44685a201","result":"clean","findingIds":[]}
 ```
