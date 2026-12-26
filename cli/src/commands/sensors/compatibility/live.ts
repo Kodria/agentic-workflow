@@ -8,6 +8,7 @@ import type { CompatibilityEvidence, SensorPackV2, SensorVariant } from './types
 import path from 'path';
 import { spawnSync } from 'child_process';
 import semver from 'semver';
+import { programPath } from '../../../core/program-path';
 
 export type LiveCompatibility = {
     pack: SensorPackV2;
@@ -19,7 +20,7 @@ export type LiveCompatibilityOptions = { packSelection?: 'explicit' };
 export function pathPackageManagerVersion(tool: string, spawn: typeof spawnSync = spawnSync): string | null {
     if (!['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) return null;
     try {
-        const result = spawn(tool, ['--version'], { cwd: process.cwd(), shell: false, encoding: 'utf8', timeout: COMPATIBILITY_PROBE_TIMEOUT_MS, maxBuffer: 1024, windowsHide: true, stdio: 'pipe' });
+        const result = spawn(programPath(tool), ['--version'], { cwd: process.cwd(), shell: false, encoding: 'utf8', timeout: COMPATIBILITY_PROBE_TIMEOUT_MS, maxBuffer: 1024, windowsHide: true, stdio: 'pipe' });
         if (result.error || result.status !== 0 || result.signal || typeof result.stdout !== 'string' || result.stdout.length > 256) return null;
         return semver.valid(result.stdout.trim());
     } catch { return null; }

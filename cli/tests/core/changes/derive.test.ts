@@ -465,6 +465,13 @@ describe('deriveFields in a repository', () => {
         repo.commit({ 'docs/decisions.md': '1' }, 'docs(decisions): record it');
         expect(deriveFields(repo.root, mergeBase(repo.root, base))).toEqual({ ok: true, fields: { type: 'ci', scope: 'release', semver: 'none', breaking: false, modules: ['.github/workflows', 'docs', 'docs/plans'] } });
     });
+    test('the commits of the run record do not choose type or scope, and stay in modules', () => {
+        const base = branch();
+        repo.commit({ 'docs/awm/audit/run.jsonl': '1' }, 'chore(record): run record');
+        repo.commit({ 'docs/awm/audit/run.jsonl': '2' }, 'chore(record): complete it');
+        repo.commit({ 'cli/src/a.ts': '1' }, 'chore(deps): bump');
+        expect(deriveFields(repo.root, mergeBase(repo.root, base))).toEqual({ ok: true, fields: { type: 'chore', scope: 'deps', semver: 'none', breaking: false, modules: ['cli/src', 'docs/awm/audit'] } });
+    });
     test('R3.3 (amended) a plan-only commit still counts for semver and breaking', () => {
         const base = branch();
         repo.commit({ 'docs/plans/p.md': '1' }, 'feat(plans)!: plan a breaking change');

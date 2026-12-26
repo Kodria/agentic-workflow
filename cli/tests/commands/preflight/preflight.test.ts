@@ -2,13 +2,21 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
+import { Command } from 'commander';
 
 import { preflight } from '../../../src/commands/preflight/checks';
 import { exitCodeFor, formatReport } from '../../../src/commands/preflight';
 import { runSensors } from '../../../src/commands/sensors/run';
 import { checkCurrentness } from '../../../src/core/currentness/check';
 import { readEffectivePolicy } from '../../../src/core/model-policy/store';
+import { upsertAwmGitignore } from '../../../src/core/awm-gitignore';
+import * as programs from '../../../src/core/program-path';
 import * as setupReadiness from '../../../src/core/model-policy/setup-readiness';
+import { registerPlanCommand } from '../../../src/commands/plan';
+import { validatePlanFile } from '../../../src/core/plan/validate';
+import { claudeEntryEvent } from '../../../src/commands/hooks/claude';
+import { issueEntryReceipt } from '../../../src/core/currentness/entry';
+import { makeRequestRepo } from '../../helpers/request-fixture';
 
 // Only `execSync` (used by `resolveOnPath` to check for `gh`/`glab`) is mocked — `git
 // remote get-url origin` runs for real via `execFileSync` against real tmpdir git repos,
@@ -371,7 +379,7 @@ describe('preflight', () => {
 
         const report = await preflight(dir, { verifySensors: true, requireCurrent: true });
 
-        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true });
+        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true, requestedBy: 'preflight' });
         expect(mockCheckCurrentness).toHaveBeenCalledWith(dir);
         expect(report.checks).toEqual(expect.arrayContaining([
             expect.objectContaining({ id: 'sensors-execution', ok: true }),
@@ -398,7 +406,7 @@ describe('preflight', () => {
 
         const report = await preflight(dir, { verifySensors: true });
 
-        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true });
+        expect(mockRunSensors).toHaveBeenCalledWith({ cwd: dir, all: true, requestedBy: 'preflight' });
         expect(report.status).toBe('degraded');
         expect(check(report, 'sensors-execution')).toMatchObject({
             ok: false,
@@ -590,16 +598,29 @@ describe('preflight', () => {
         // "no esta en PATH", que antes dependian de que la maquina no lo tuviera.
         let pathDir: string;
         let originalPath: string | undefined;
+        let gitResolution: jest.SpyInstance;
         beforeEach(() => {
             pathDir = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-preflight-path-'));
             originalPath = process.env.PATH;
+            // On Windows the CLI resolves `git` over PATH itself, so under the isolated one it would not be found.
+            // Only git is resolved beforehand: `gh` and `glab` are still looked up in `pathDir` alone.
+            const resolve = programs.programPath;
+            const git = resolve('git');
+            gitResolution = jest.spyOn(programs, 'programPath').mockImplementation((name, host) => (name === 'git' ? git : resolve(name, host)));
             process.env.PATH = pathDir;
         });
         afterEach(() => {
+            gitResolution.mockRestore();
             if (originalPath === undefined) delete process.env.PATH;
             else process.env.PATH = originalPath;
             fs.rmSync(pathDir, { recursive: true, force: true });
         });
+        // With git resolved the `awm-gitignore` check runs as well: the fixture carries the block it asks for, so that
+        // these tests stay about the host.
+        function hostRepo(dir: string, remoteUrl?: string) {
+            gitRepo(dir, remoteUrl);
+            upsertAwmGitignore(dir);
+        }
         function installOnPath(tool: string) {
             const f = path.join(pathDir, tool);
             fs.writeFileSync(f, '#!/bin/sh\nexit 0\n');
@@ -608,7 +629,7 @@ describe('preflight', () => {
 
         it('reports github + gh available, and does not affect status', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@github.com:kodria/agentic-workflow.git');
+            hostRepo(dir, 'git@github.com:kodria/agentic-workflow.git');
             installOnPath('gh');
 
             const report = await preflight(dir);
@@ -622,7 +643,7 @@ describe('preflight', () => {
             // The only thing "wrong" in this fixture is the missing `glab` — proving the
             // advisory contract: it must not drag an otherwise-clean repo to `degraded`.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://gitlab.com/kodria/agentic-workflow.git');
+            hostRepo(dir, 'https://gitlab.com/kodria/agentic-workflow.git');
             // PATH aislado y vacio => glab no resuelve.
 
             const report = await preflight(dir);
@@ -647,7 +668,7 @@ describe('preflight', () => {
 
         it('handles a git repo with no origin remote configured gracefully', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir); // git init, no remote
+            hostRepo(dir); // git init, no remote
 
             const report = await preflight(dir);
 
@@ -657,7 +678,7 @@ describe('preflight', () => {
 
         it('does not overclaim support for an unrecognized host', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@bitbucket.org:kodria/agentic-workflow.git');
+            hostRepo(dir, 'git@bitbucket.org:kodria/agentic-workflow.git');
 
             const report = await preflight(dir);
 
@@ -672,7 +693,7 @@ describe('preflight', () => {
             // the actual host is unrelated. Hostname must be extracted first and matched
             // in isolation.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@github.enterprise.internal:kodria/gitlab-migration-tool.git');
+            hostRepo(dir, 'git@github.enterprise.internal:kodria/gitlab-migration-tool.git');
 
             const report = await preflight(dir);
 
@@ -685,7 +706,7 @@ describe('preflight', () => {
             // Same class of bug on the github side: "something-github-tool" is a repo
             // name, not the host.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://example.com/kodria/something-github-tool.git');
+            hostRepo(dir, 'https://example.com/kodria/something-github-tool.git');
 
             const report = await preflight(dir);
 
@@ -707,7 +728,7 @@ describe('preflight', () => {
             // separate, pre-existing design, not part of this fix). The regression this
             // test guards is that it must never again read as gitlab.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'ssh://gitlab@github.company-internal.com:22/team/repo.git');
+            hostRepo(dir, 'ssh://gitlab@github.company-internal.com:22/team/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -724,7 +745,7 @@ describe('preflight', () => {
             // token or password happens to contain "gitlab", it must not leak into the
             // matched host either.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://user:gitlab@example-host.com/org/repo.git');
+            hostRepo(dir, 'https://user:gitlab@example-host.com/org/repo.git');
 
             const report = await preflight(dir);
 
@@ -740,7 +761,7 @@ describe('preflight', () => {
             // the host-capture group excludes "@", so this fails to match at all and
             // falls through to "unrecognized" rather than misclassifying as gitlab.
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'user@github.com@gitlab.evil:org/repo.git');
+            hostRepo(dir, 'user@github.com@gitlab.evil:org/repo.git');
 
             const report = await preflight(dir);
 
@@ -751,7 +772,7 @@ describe('preflight', () => {
 
         it('still detects github.com over HTTPS', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://github.com/org/repo.git');
+            hostRepo(dir, 'https://github.com/org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -761,7 +782,7 @@ describe('preflight', () => {
 
         it('still detects github.com over SSH shorthand', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@github.com:org/repo.git');
+            hostRepo(dir, 'git@github.com:org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -771,7 +792,7 @@ describe('preflight', () => {
 
         it('still detects gitlab over HTTPS', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'https://gitlab.example.com/org/repo.git');
+            hostRepo(dir, 'https://gitlab.example.com/org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -781,7 +802,7 @@ describe('preflight', () => {
 
         it('still detects gitlab over SSH shorthand', async () => {
             const dir = make({ manifest: { pack: 'generic', sensors: { security: { enabled: false } } } });
-            gitRepo(dir, 'git@gitlab.example.com:org/repo.git');
+            hostRepo(dir, 'git@gitlab.example.com:org/repo.git');
             // PATH real: estos casos no dependen de gh/glab.
 
             const report = await preflight(dir);
@@ -1067,5 +1088,149 @@ describe('preflight', () => {
                 fs.rmSync(pathDir, { recursive: true, force: true });
             }
         });
+    });
+});
+
+describe('entry currentness in preflight and admission (VAL-01)', () => {
+    const { entryFixture } = require('../../helpers/entry-fixture');
+    let f: ReturnType<typeof import('../../helpers/entry-fixture').entryFixture>;
+    let previousSession: string | undefined;
+
+    beforeEach(() => {
+        jest.clearAllMocks();
+        mockReadEffectivePolicy.mockReturnValue({ state: 'absent' });
+        mockCheckCurrentness.mockResolvedValue({ checkedAt: '2026-12-23T00:00:00.000Z', compatibility: { status: 'not-checked' }, components: [] });
+        previousSession = process.env.CLAUDE_CODE_SESSION_ID;
+        f = entryFixture();
+    });
+    afterEach(() => {
+        if (previousSession === undefined) delete process.env.CLAUDE_CODE_SESSION_ID;
+        else process.env.CLAUDE_CODE_SESSION_ID = previousSession;
+        process.exitCode = undefined;
+        f.cleanup();
+    });
+
+    const startSession = (sessionId: string) => {
+        const outcome = claudeEntryEvent(f.event(sessionId), f.hookEnv(sessionId));
+        if (outcome.kind !== 'launch') throw new Error('expected a launch');
+        issueEntryReceipt(outcome.launch);
+        process.env.CLAUDE_CODE_SESSION_ID = sessionId;
+    };
+
+    async function admit(provider = 'claude-code'): Promise<{ state: string; entry?: string; diagnostics: Array<{ code: string }> }> {
+        const program = new Command();
+        program.exitOverride();
+        const repositoryRoot = path.resolve(__dirname, '../../../..');
+        const approved = validatePlanFile('docs/plans/2026-09-14-compact-only-bootstrap-plan.md', repositoryRoot);
+        registerPlanCommand(program, {
+            validatePlanFile: () => approved,
+            readPreferences: () => ({ defaultAgent: 'claude-code', enabledAgents: ['claude-code', 'codex'], installMethod: 'symlink', defaultScope: 'local' }),
+            listRegistries: () => [],
+        });
+        const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+        try {
+            await program.parseAsync(['node', 'awm', 'plan', 'admit', 'plan.md', '--provider', provider, '--cwd', f.root, '--execution-mode', 'interactivo', '--json']);
+            return JSON.parse(String(write.mock.calls[write.mock.calls.length - 1][0]));
+        } finally { write.mockRestore(); }
+    }
+
+    it('direct planning: direct and orchestrated entries share one static control without sensor processes', async () => {
+        startSession('session-a');
+        const direct = await preflight(f.root);
+        const orchestrated = await preflight(f.root, { requireCurrent: true });
+        const admitted = await admit();
+        expect(direct.entry).toMatchObject({ accepted: true, state: 'current' });
+        expect(orchestrated.entry).toMatchObject({ accepted: true, state: 'current' });
+        expect(admitted).toMatchObject({ state: 'admitted', entry: 'current' });
+        expect(check(direct, 'entry')).toMatchObject({ ok: true });
+
+        f.edit();
+        for (const report of [await preflight(f.root), await preflight(f.root, { requireCurrent: true })]) {
+            expect(report.entry).toMatchObject({ accepted: false, reloadRequired: true });
+            expect(report.status).toBe('degraded');
+            expect(check(report, 'entry')).toMatchObject({ ok: false });
+            expect(check(report, 'entry').advisory).not.toBe(true);
+            expect(exitCodeFor(report)).toBe(1);
+        }
+        const blocked = await admit();
+        expect(blocked).toMatchObject({ state: 'blocked', entry: 'reload-required' });
+        expect(blocked.diagnostics.map((d) => d.code)).toContain('ADMISSION_ENTRY_RELOAD_REQUIRED');
+
+        const startedSensors = mockRunSensors.mock.calls;
+        expect(startedSensors).toHaveLength(0);
+    });
+
+    it('direct planning: an unobserved session stays advisory and is never accredited', async () => {
+        process.env.CLAUDE_CODE_SESSION_ID = 'never-started';
+        const report = await preflight(f.root);
+        expect(report.entry).toMatchObject({ accepted: false, state: 'unverified' });
+        expect(check(report, 'entry')).toMatchObject({ ok: false, advisory: true });
+        expect(await admit()).toMatchObject({ state: 'admitted', entry: 'unverified' });
+
+        delete process.env.CLAUDE_CODE_SESSION_ID;
+        const outsideAgent = await preflight(f.root);
+        // Absence must never read as acceptance.
+        expect(outsideAgent.entry).toMatchObject({ accepted: false, state: 'unverified', reason: 'active-session-unobservable' });
+        expect(outsideAgent.checks.some((c) => c.id === 'entry')).toBe(false);
+        await expect(preflight(f.root, { provider: 'nope' })).rejects.toThrow(/provider/);
+        expect(mockRunSensors).not.toHaveBeenCalled();
+    });
+
+    it('direct planning: an observed stale session is evaluated whatever provider was asked for', async () => {
+        startSession('session-a');
+        for (const provider of ['codex', 'cursor', 'opencode'] as const) {
+            expect((await preflight(f.root, { provider })).entry).toMatchObject({ accepted: false, state: 'unverified', provider });
+        }
+        f.edit();
+        for (const provider of ['codex', 'cursor', 'opencode'] as const) {
+            const report = await preflight(f.root, { provider });
+            expect(report.entry).toMatchObject({ accepted: false, reloadRequired: true, provider: 'claude-code' });
+            expect(report.status).toBe('degraded');
+            expect(exitCodeFor(report)).toBe(1);
+        }
+        const blocked = await admit('codex');
+        expect(blocked).toMatchObject({ state: 'blocked', entry: 'reload-required' });
+        expect(blocked.diagnostics.map((d) => d.code)).toContain('ADMISSION_ENTRY_RELOAD_REQUIRED');
+    });
+
+    it('direct planning: a Codex thread is never accredited and still blocks when its sources changed', async () => {
+        issueEntryReceipt({ provider: 'codex', sessionId: 'thread-1', cwd: f.root });
+        process.env.CODEX_THREAD_ID = 'thread-1';
+        try {
+            const report = await preflight(f.root, { provider: 'codex' });
+            expect(report.entry).toMatchObject({ accepted: false, state: 'unverified', provider: 'codex' });
+            expect(check(report, 'entry')).toMatchObject({ ok: false, advisory: true });
+            expect(await admit('codex')).toMatchObject({ entry: 'unverified' });
+            f.edit();
+            expect((await preflight(f.root)).entry).toMatchObject({ reloadRequired: true, provider: 'codex' });
+            expect(await admit('codex')).toMatchObject({ state: 'blocked', entry: 'reload-required' });
+        } finally { delete process.env.CODEX_THREAD_ID; }
+    });
+
+    it('direct planning: a missing --cwd still reports, unverified, for a session with a receipt', async () => {
+        startSession('session-a');
+        const report = await preflight(path.join(f.base, 'missing'));
+        expect(report.entry).toMatchObject({ accepted: false, state: 'unverified', reason: 'current-state-unobservable' });
+        f.edit();
+        expect((await preflight(path.join(f.base, 'missing'))).entry).toMatchObject({ reloadRequired: true });
+    });
+});
+
+describe('preflight sensor verification keeps the cause of each request (CAC-05)', () => {
+    it('records requester, cause and process for each verification without touching the tree', async () => {
+        const repo = makeRequestRepo();
+        try {
+            mockRunSensors.mockImplementation(jest.requireActual('../../../src/commands/sensors/run').runSensors);
+
+            await preflight(repo.root, { verifySensors: true });
+            await preflight(repo.root, { verifySensors: true });
+
+            const expected = { checkId: 'unit', command: 'preflight', result: 'pass', reason: 'unknown-inputs', detail: 'no-input-contract', process: true, scope: 'full' };
+            expect(repo.records()).toMatchObject([expected, expected]);
+            expect(repo.status()).toBe('');
+        } finally {
+            mockRunSensors.mockReset();
+            repo.cleanup();
+        }
     });
 });

@@ -39,6 +39,7 @@ import os from 'os';
 import path from 'path';
 import type { AwmPreferences } from '../../src/utils/config';
 import { commitSeededRegistry } from '../helpers/commit-seeded-registry';
+import { programName } from '../helpers/program-name';
 
 describe('codex provider — isolated home E2E (Task 9)', () => {
     let tmpHome: string;
@@ -261,7 +262,7 @@ describe('codex provider — isolated home E2E (Task 9)', () => {
         const childProcess = require('child_process') as typeof import('child_process');
         const realExecFileSync = childProcess.execFileSync;
         const execSpy = jest.spyOn(childProcess, 'execFileSync').mockImplementation(((command: string, ...args: unknown[]) => {
-            if (command === 'codex') {
+            if (programName(command) === 'codex') {
                 throw Object.assign(new Error('spawnSync codex ENOENT'), { code: 'ENOENT' });
             }
             return realExecFileSync(command, ...(args as Parameters<typeof realExecFileSync> extends [unknown, ...infer R] ? R : never));

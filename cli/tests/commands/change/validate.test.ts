@@ -16,7 +16,7 @@ const realBefore = listReal();
 // The command only reads the throwaway repository: the real checkout is never touched.
 afterEach(() => expect(listReal()).toEqual(realBefore));
 
-interface Diag { code: string; message: string; field?: string }
+interface Diag { code: string; message: string; field?: string; remedy?: string }
 interface Rec { path: string; state: string; diagnostics: Diag[] }
 interface Report { state: string; records: Rec[] }
 
@@ -1163,3 +1163,5 @@ describe('registerChangeCommand: validate', () => {
         expect(printed.records[0]).toMatchObject({ path: 'docs/changes', diagnostics: [{ code: 'not-a-git-repo' }] });
     });
 });
+
+// S11 (design 6.4, PRO-01, I1): the record of a closed cycle is validated against the version QA approved.

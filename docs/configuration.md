@@ -234,13 +234,16 @@ a complete manifest to copy:
 Projects may also override `inputs` (nonempty relative globs naming what the
 sensor measures) and `closureOnly` (boolean on the sensor object, not a
 variant). Effective `inputs` come only from the pack variant or an explicit
-project override — the CLI never invents them. Without effective `inputs`, a
-sensor always executes and is never a cache hit; `awm sensors status` and
-`awm preflight` warn that it is not cacheable. Schema-2 Change Record late-path
-relaxation ([RF-4.6](cli-reference.md#sensor-receipt)) applies only when every
-sensor on the receipt had authored `inputs`. `closureOnly: true` sensors are
-skipped by `awm sensors run --slice` and must still pass on the full gate.
-Command flags, cache, and receipt shape: [CLI reference](cli-reference.md#awm-sensors-run).
+project override — the CLI never invents them. Declaring them does not make a
+result reusable: every selected sensor executes on every request, and a later
+change outside `docs/changes/` is late for a Change Record whatever a sensor
+declares. `closureOnly: true` sensors are skipped by `awm sensors run --slice`
+(unless they opt in with `sliceCommand`) and must still pass on the full gate.
+Command flags and receipt shape: [CLI reference](cli-reference.md#awm-sensors-run).
+
+On Windows, a `cmd` or `changedCmd` line that runs a script of the repository
+must be written with `.\` (for example `.\gradlew test`): sensor commands do
+not look for programs in the current directory.
 
 ```json
 {

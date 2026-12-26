@@ -46,6 +46,9 @@ describe('installHook / computeHookStatus / uninstallHook — Codex adapter', ()
                 type: 'command',
                 command: path.join(codexScriptsDir, 'session-start'),
                 statusMessage: 'Loading AWM session state',
+            }, {
+                type: 'command',
+                command: 'awm hooks entry-receipt --agent codex',
             }],
         };
     }
@@ -70,7 +73,7 @@ describe('installHook / computeHookStatus / uninstallHook — Codex adapter', ()
                 type: 'command',
                 command: path.join(tmpHome, '.awm/hooks/codex/session-start'),
                 statusMessage: 'Loading AWM session state',
-            }],
+            }, { type: 'command', command: 'awm hooks entry-receipt --agent codex' }],
         }]); // verifies R3, R3.1
         expect(fs.existsSync(path.join(codexScriptsDir, 'session-start'))).toBe(true);
     });

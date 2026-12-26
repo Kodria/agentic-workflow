@@ -1,11 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 import { randomBytes } from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { LEDGER_RESOLVE_KIND, parseLedgerEntry, parseLedgerResolveRecord } from './types';
 import type { LedgerEntry, LedgerResolveRecord, ResolvedHow } from './types';
 import { clusterEntries } from './cluster';
 import type { RecurringCluster } from './cluster';
+import { programPath } from '../program-path';
+import { writeFileAtomicDurable } from '../atomic-file';
 
 const LEDGER_DIR = path.join('.awm', 'ledger');
 
@@ -80,9 +82,45 @@ function destinationExists(destination: string): boolean {
     }
 }
 
+function unsafeLedger(problem: string): Error {
+    return new Error(`unsafe ledger directory: ${problem}. Nothing was written. The ledger only writes to a real directory inside the project: `
+        + 'replace the link with a real directory (moving its files into it) and retry.');
+}
+
+function resolvesInside(root: string, directory: string): boolean {
+    try { return isWithin(root, fs.realpathSync(directory)); } catch { return false; }
+}
+
+/**
+ * Append confinado al ledger del proyecto: `.awm` y `.awm/ledger` deben resolver
+ * dentro del proyecto, la hoja no puede ser un enlace y una línea cortada no se
+ * pega a la nueva (los lectores ya descartan la línea ilegible).
+ */
+export function appendLedgerLine(cwd: string, file: string, line: string): void {
+    const projectRoot = fs.realpathSync(cwd);
+    const awm = path.join(cwd, '.awm');
+    if (sourceExists(awm) && !resolvesInside(projectRoot, awm)) throw unsafeLedger('.awm is a symbolic link that resolves outside the project');
+    const directory = path.dirname(file);
+    if (sourceExists(directory) && fs.lstatSync(directory).isSymbolicLink()) throw unsafeLedger('.awm/ledger is a symbolic link');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    assertSafeDirectory(path.dirname(file), projectRoot, 'root');
+    if (sourceExists(file)) assertSafeLedgerSource(file, fs.realpathSync(path.dirname(file)));
+    const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o644);
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) throw new Error('unsafe ledger source');
+        const last = Buffer.alloc(1);
+        const cut = stat.size > 0 && fs.readSync(fd, last, 0, 1, stat.size - 1) === 1 && last[0] !== 0x0a;
+        // `writeFileSync` sobre el descriptor completa las escrituras parciales.
+        fs.writeFileSync(fd, `${cut ? '\n' : ''}${line}`);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
 export function detectBranch(cwd: string): string {
     try {
-        const b = execSync('git rev-parse --abbrev-ref HEAD', {
+        const b = execFileSync(programPath('git'), ['rev-parse', '--abbrev-ref', 'HEAD'], {
             cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
         }).trim();
         return b && b !== 'HEAD' ? b : '_no-branch';
@@ -99,9 +137,7 @@ export function addEntry(cwd: string, entry: LedgerEntry): void {
     const withId: LedgerEntry = entry.id ? entry : { ...entry, id: generateLedgerEntryId() };
     const parsed = parseLedgerEntry(withId, 'ledger entry');
     if (!parsed.ok) throw new Error(`invalid ledger entry: ${parsed.reason}`);
-    const p = ledgerPath(cwd, withId.branch);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, JSON.stringify(parsed.entry) + '\n', 'utf-8');
+    appendLedgerLine(cwd, ledgerPath(cwd, withId.branch), JSON.stringify(parsed.entry) + '\n');
 }
 
 /**
@@ -110,11 +146,15 @@ export function addEntry(cwd: string, entry: LedgerEntry): void {
  * untouched on disk (CQ-S5-2). First resolution wins.
  */
 export function listEntries(cwd: string, branch: string): LedgerEntry[] {
-    const p = ledgerPath(cwd, branch);
-    if (!fs.existsSync(p)) return [];
+    return entriesIn([ledgerPath(cwd, branch)]);
+}
+
+/** The same fold over several files of one branch, oldest first; a missing file adds nothing. */
+export function entriesIn(files: readonly string[]): LedgerEntry[] {
     const out: LedgerEntry[] = [];
     const indexById = new Map<string, number>();
-    for (const line of fs.readFileSync(p, 'utf-8').split('\n')) {
+    const lines = files.flatMap((file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf-8').split('\n').map((line) => ({ file, line })) : []));
+    for (const { file: p, line } of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         let raw: unknown;
@@ -154,21 +194,46 @@ export function listDeferredOpen(cwd: string, branch: string): LedgerEntry[] {
 function appendResolveRecord(cwd: string, branch: string, record: LedgerResolveRecord): void {
     const parsed = parseLedgerResolveRecord(record);
     if (!parsed.ok) throw new Error(`invalid ledger resolve record: ${parsed.reason}`);
-    const p = ledgerPath(cwd, branch);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, JSON.stringify(parsed.record) + '\n', 'utf-8');
+    appendLedgerLine(cwd, ledgerPath(cwd, branch), JSON.stringify(parsed.record) + '\n');
 }
 
-export function resolveById(cwd: string, branch: string, id: string, how: ResolvedHow, at: string = new Date().toISOString()): LedgerEntry {
+export function resolveById(cwd: string, branch: string, id: string, how: ResolvedHow, at: string = new Date().toISOString(), cause?: string): LedgerEntry {
     if (typeof id !== 'string' || id.length === 0) throw new Error('resolve requires a non-empty --id');
     const entries = listEntries(cwd, branch);
     const target = entries.find(e => e.id === id);
     if (target === undefined) throw new Error(`ledger entry not found for id "${id}"`);
     if (target.resolved !== undefined) throw new Error(`ledger entry "${id}" is already resolved`);
-    if (target.deferred === undefined) throw new Error(`ledger entry "${id}" is not deferred`);
-    const resolved = { at, how };
+    // Confirming a cause also closes a finding that was fixed without ever being deferred.
+    if (target.deferred === undefined && cause === undefined) throw new Error(`ledger entry "${id}" is not deferred`);
+    const resolved = { at, how, ...(cause === undefined ? {} : { cause }) };
     appendResolveRecord(cwd, branch, { kind: LEDGER_RESOLVE_KIND, id, resolved });
     return { ...target, resolved };
+}
+
+const STAMP_LABEL = /^\d{8}T\d{6}Z?\.jsonl$/;
+const RUN_LABEL = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jsonl$/;
+
+/** When an archive was rotated: its stamp, or for a run archive the last write it kept. */
+function rotatedAt(file: string, label: string): string {
+    return STAMP_LABEL.test(label) ? label : fs.statSync(file).mtime.toISOString().replace(/[-:]/g, '');
+}
+
+/** Archived ledger files of one branch, oldest first. Links and other shapes are refused. */
+export function archivedLedgers(cwd: string, branch: string): string[] {
+    const directory = path.join(cwd, LEDGER_DIR, 'archive');
+    const prefix = `${ledgerFilename(branch)}-`;
+    if (!sourceExists(directory)) return [];
+    const projectRoot = fs.realpathSync(cwd);
+    const archiveRoot = assertSafeDirectory(directory, projectRoot, 'archive');
+    return fs.readdirSync(archiveRoot)
+        .filter((name) => name.startsWith(prefix) && (STAMP_LABEL.test(name.slice(prefix.length)) || RUN_LABEL.test(name.slice(prefix.length))))
+        .map((name) => {
+            const file = path.join(archiveRoot, name);
+            assertSafeLedgerSource(file, archiveRoot);
+            return { file, at: rotatedAt(file, name.slice(prefix.length)) };
+        })
+        .sort((left, right) => (left.at < right.at ? -1 : left.at > right.at ? 1 : 0))
+        .map(({ file }) => file);
 }
 
 /** Explicit multi-resolve for deferred-open entries sharing a signature (never the default path). */
@@ -213,5 +278,54 @@ export function archiveLedger(cwd: string, branch: string, label: string): boole
     const dst = path.join(safeArchiveRoot, `${safe}-${safeLabel}.jsonl`);
     if (destinationExists(dst)) throw new Error(`ledger archive already exists: ${dst}`);
     fs.renameSync(src, dst);
+    return true;
+}
+
+/** The one archive a run keeps for a branch: its name is the stable key of the retro. */
+export function runArchivePath(cwd: string, branch: string, runId: string): string {
+    return path.join(cwd, LEDGER_DIR, 'archive', `${ledgerFilename(branch)}-${archiveLabel(runId)}.jsonl`);
+}
+
+/** Where later entries wait while they join the run archive. */
+export function runPendingPath(cwd: string, branch: string, runId: string): string {
+    return path.join(cwd, LEDGER_DIR, `${ledgerFilename(branch)}-${archiveLabel(runId)}.pending`);
+}
+
+const endedLine = (text: string): string => (text === '' || text.endsWith('\n') ? text : `${text}\n`);
+
+/** Appends the set-aside entries to the archive, unless it already ends with them, and drops them. */
+function addToArchive(archive: string, pending: string): void {
+    const kept = endedLine(destinationExists(archive) ? fs.readFileSync(archive, 'utf8') : '');
+    const added = endedLine(fs.readFileSync(pending, 'utf8'));
+    if (!`\n${kept}`.endsWith(`\n${added}`)) writeFileAtomicDurable(archive, `${kept}${added}`);
+    fs.unlinkSync(pending);
+}
+
+/**
+ * Brings the run archive up to date with the branch ledger. The first time it is a rename; later
+ * entries are first set aside, so a line written meanwhile stays in the ledger, and then appended.
+ * Repeating it after any interruption adds nothing twice. Returns whether the run has an archive.
+ */
+export function archiveRunLedger(cwd: string, branch: string, runId: string): boolean {
+    const destination = runArchivePath(cwd, branch, runId);
+    const pending = runPendingPath(cwd, branch, runId);
+    if (!destinationExists(destination) && !sourceExists(pending)) return archiveLedger(cwd, branch, runId);
+    const projectRoot = fs.realpathSync(cwd);
+    const ledgerRoot = assertSafeDirectory(path.join(projectRoot, LEDGER_DIR), projectRoot, 'root');
+    const archive = path.join(ledgerRoot, 'archive', path.basename(destination));
+    if (!sourceExists(path.dirname(archive))) fs.mkdirSync(path.dirname(archive));
+    const archiveRoot = assertSafeDirectory(path.dirname(archive), ledgerRoot, 'archive');
+    if (destinationExists(archive)) assertSafeLedgerSource(archive, archiveRoot);
+    const merge = (): void => {
+        assertSafeLedgerSource(pending, ledgerRoot);
+        addToArchive(archive, pending);
+    };
+    if (sourceExists(pending)) merge();
+    const active = ledgerPath(cwd, branch);
+    if (sourceExists(active)) {
+        assertSafeLedgerSource(active, ledgerRoot);
+        fs.renameSync(active, pending);
+        merge();
+    }
     return true;
 }

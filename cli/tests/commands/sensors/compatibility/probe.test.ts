@@ -2,6 +2,7 @@ import { runCompatibilityProbe } from '../../../../src/commands/sensors/compatib
 import { pathPackageManagerVersion } from '../../../../src/commands/sensors/compatibility/live';
 import { COMPATIBILITY_PROBE_TIMEOUT_MS } from '../../../../src/commands/sensors/compatibility/timeout';
 import type { ExecResult } from '../../../../src/commands/sensors/exec';
+import { programName } from '../../../helpers/program-name';
 
 const execResult = (overrides: Partial<ExecResult> = {}): ExecResult => ({
     code: 0,
@@ -52,8 +53,9 @@ describe('runCompatibilityProbe', () => {
             status: 0, error: undefined, signal: null, stdout: '10.9.2\n', stderr: '',
         });
         expect(pathPackageManagerVersion('npm', spawn)).toBe('10.9.2');
+        expect(programName(spawn.mock.calls[0][0])).toBe('npm');
         expect(spawn).toHaveBeenCalledWith(
-            'npm',
+            expect.any(String),
             ['--version'],
             expect.objectContaining({
                 timeout: COMPATIBILITY_PROBE_TIMEOUT_MS,

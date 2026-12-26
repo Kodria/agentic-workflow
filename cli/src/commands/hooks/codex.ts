@@ -11,7 +11,37 @@ import crypto from 'crypto';
 import { getHookConfig } from '../../providers';
 import { isDeadAwmHookEntry, backupManagedFile, syncExecutable, readStrictJson, checkExecutable } from './shared';
 import { writeFileAtomic } from '../../core/atomic-file';
+import { isSessionId, type HostEventOutcome } from '../../core/currentness/entry';
 import type { InstallOptions, InstallResult, UninstallResult, HookStatus, CheckResult } from './shared';
+
+/** Command the SessionStart group runs beside the bootstrap script (ENT-02). Silent on stdout. */
+export const CODEX_ENTRY_COMMAND = 'awm hooks entry-receipt --agent codex';
+
+/**
+ * Codex `SessionStart` -> launch. `session_id` is the thread id that Codex exports to shell
+ * commands as CODEX_THREAD_ID (a root thread and its session share one id); subagents get
+ * SubagentStart instead. The same hook fires for CLI and App Server threads. Resume, compact and
+ * fork keep an earlier delivery, so they never count as a new reading.
+ * Codex runs this hook with the first turn, after it read its instructions, so the receipt only
+ * ever detects later changes: a Codex session is never `current` (design §3.1).
+ */
+export function codexEntryEvent(raw: unknown): HostEventOutcome {
+    const event = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    if (event.hook_event_name !== 'SessionStart' || !isSessionId(event.session_id) || typeof event.source !== 'string'
+        || typeof event.cwd !== 'string' || !path.isAbsolute(event.cwd)) {
+        return { kind: 'rejected', reason: 'not a Codex SessionStart event' };
+    }
+    const transcript = event.transcript_path ?? undefined;
+    if (transcript !== undefined && (typeof transcript !== 'string' || !path.isAbsolute(transcript)
+        || !path.basename(transcript).includes(event.session_id))) {
+        return { kind: 'rejected', reason: 'transcript_path does not belong to this session' };
+    }
+    if (event.source !== 'startup' && event.source !== 'clear') return { kind: 'preserved', reason: `${event.source} keeps the session identity` };
+    return {
+        kind: 'launch',
+        launch: { provider: 'codex', sessionId: event.session_id, cwd: event.cwd, ...(transcript === undefined ? {} : { transcriptPath: transcript }) },
+    };
+}
 
 function codexMatcher(): string {
     const config = getHookConfig('codex');
@@ -28,6 +58,9 @@ export function awmCodexEntry(scriptsDir: string): object {
             type: 'command',
             command: path.join(scriptsDir, 'session-start'),
             statusMessage: 'Loading AWM session state',
+        }, {
+            type: 'command',
+            command: CODEX_ENTRY_COMMAND,
         }],
     };
 }
@@ -145,6 +178,17 @@ function checkCodexSettingsEntry(settingsPath: string, scriptsDir: string, match
     return { ok: true, detail: settingsPath };
 }
 
+function checkCodexEntryCapture(settingsPath: string, scriptsDir: string, matcher: string, eventName: string): CheckResult {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+        const entries: any[] = parsed?.hooks?.[eventName] ?? [];
+        if (entries.some((entry) => entry?.matcher === matcher
+            && (entry?.hooks ?? []).some((hook: any) => typeof hook?.command === 'string' && hook.command.includes(scriptsDir))
+            && entry.hooks.some((hook: any) => hook?.command === CODEX_ENTRY_COMMAND))) return { ok: true, detail: settingsPath };
+    } catch { /* missing or invalid hooks.json cannot capture the session start */ }
+    return { ok: false, detail: 'AWM session receipt hook is missing; rerun awm hooks install --agent codex' };
+}
+
 function hashFile(file: string): string {
     return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
@@ -181,7 +225,9 @@ export function computeCodexHookStatus(agent: 'codex'): HookStatus {
     const sessionStartScript = checkExecutable(scriptPath);
     const settingsEntry = checkCodexSettingsEntry(config.settingsPath, config.scriptsDir, config.matcher, config.eventName);
 
-    const allOk = sessionStartScript.ok && settingsEntry.ok;
+    const entryCapture = checkCodexEntryCapture(config.settingsPath, config.scriptsDir, config.matcher, config.eventName);
+
+    const allOk = sessionStartScript.ok && settingsEntry.ok && entryCapture.ok;
     const settingsOnlyMissing = !settingsEntry.ok && sessionStartScript.ok;
 
     // Trust only makes sense once the AWM entry is actually present in
@@ -203,7 +249,7 @@ export function computeCodexHookStatus(agent: 'codex'): HookStatus {
     return {
         overall,
         trust,
-        checks: { sessionStartScript, settingsEntry },
+        checks: { sessionStartScript, settingsEntry, entryCapture },
     };
 }
 
@@ -245,6 +291,21 @@ export function uninstallCodexHook(agent: 'codex'): UninstallResult {
     writeFileAtomic(config.settingsPath, JSON.stringify(nextConfig, null, 2) + '\n');
 
     return { status: 'uninstalled', backupPath };
+}
+
+/**
+ * Adds the receipt command to an installed AWM SessionStart group that lacks it (used by resync,
+ * so `awm update` reaches installations older than the command). No AWM group, no change.
+ */
+export function mergeCodexEntryCommand(config: { settingsPath: string; scriptsDir: string }): void {
+    let current: Record<string, any>;
+    try { current = readStrictJson(config.settingsPath); } catch { return; }
+    const entries: any[] = Array.isArray(current?.hooks?.SessionStart) ? current.hooks.SessionStart : [];
+    const group = entries.find((entry) => isAwmCodexEntry(entry, config.scriptsDir));
+    if (!group || group.hooks.some((hook: any) => hook?.command === CODEX_ENTRY_COMMAND)) return;
+    group.hooks.push({ type: 'command', command: CODEX_ENTRY_COMMAND });
+    backupManagedFile(config.settingsPath);
+    writeFileAtomic(config.settingsPath, JSON.stringify(current, null, 2) + '\n');
 }
 
 /** Refresh the Codex hook's script file in place (used by resync). Assumes the caller has verified the settings entry is already present. */

@@ -32,14 +32,18 @@ export type AdmissionReport = {
      * `generation-bound`: a launched, owned generation may reuse its pre-launch sensor pass.
      * `r8-registry-opt-out`: a content registry with every sensor deliberately disabled was
      * admitted on a preserved `not-certified` verdict; its release proof lives in CI (R8).
+     * `declared-limited`: protocol v1 work under a versioned opt-out or native-gate declaration.
+     * It authorizes the operation; it certifies nothing.
      */
-    sensorEvidence?: 'generation-bound' | 'r8-registry-opt-out';
+    sensorEvidence?: 'generation-bound' | 'r8-registry-opt-out' | 'declared-limited';
     /**
      * Estado del CLI propio frente a npm: REPORTADO, nunca bloqueante. `currentness`
      * es el veredicto sobre los contratos consumidos (los registries); esto es
      * información para el operador, del mismo rango que el aviso de update.
      */
     cliCurrentness?: 'current' | 'stale' | 'unverifiable' | 'not-checked';
+    /** Entry currentness of the calling session; only `current` accredits it (ENT-02). */
+    entry?: 'current' | 'reload-required' | 'unverified';
     capabilityResolution?: ProviderExecutionResolution; forecast?: DispatchForecast; diagnostics: PlanDiagnostic[];
     routingForecast?: RoutingForecast;
 };
@@ -55,14 +59,16 @@ export type AdmissionInput = {
     /** Supervisor replacement must empirically re-run sensors before a new generation. */
     freshSensorsRequired?: boolean;
     currentness?: CurrentnessReport; sensors?: RunOutput;
-    /** Set by the command boundary only when the sensor project root is a content registry (R8). */
-    sensorClosurePolicy?: 'r8-registry-opt-out';
+    /** Set by the command boundary only: a content registry (R8), or a verified declared limitation of protocol v1. */
+    sensorClosurePolicy?: 'r8-registry-opt-out' | 'declared-limited';
     /** Exact registry components reached from validated plan-source provenance. */
     consumedRegistryComponents?: readonly string[];
     /** No registry may be ignored until source-to-contract provenance is complete. */
     provenance?: 'proven' | 'unknown';
     /** Registry manifest compatibility is distinct from remote currentness. */
     compatibilityDiagnostics?: PlanDiagnostic[];
+    /** A cycle of this checkout is suspended: nothing is admitted, whatever the other gates say. */
+    protocolDiagnostics?: PlanDiagnostic[];
     /** Read-only journal observation supplied by the command boundary. */
     journalState?: JournalState | null;
     journalCorrupt?: boolean;
@@ -229,7 +235,8 @@ export function sanitizeAdmissionReport(report: unknown): AdmissionReport {
     const value = report as Record<string, unknown>;
     if ((value.state !== 'admitted' && value.state !== 'blocked') || !PLAN_STATES.has(value.planState as AdmissionReport['planState']) || !JOURNALS.has(value.journal as AdmissionReport['journal']) || !CURRENTNESS.has(value.currentness as AdmissionReport['currentness']) || !SENSORS.has(value.sensors as AdmissionReport['sensors']) || !validDiagnostics(value.diagnostics)) invalidAdmission();
     if (value.cliCurrentness !== undefined && !CLI_CURRENTNESS.has(value.cliCurrentness as string)) invalidAdmission();
-    if (value.sensorEvidence !== undefined && value.sensorEvidence !== 'generation-bound' && value.sensorEvidence !== 'r8-registry-opt-out') invalidAdmission();
+    if (value.entry !== undefined && value.entry !== 'current' && value.entry !== 'reload-required' && value.entry !== 'unverified') invalidAdmission();
+    if (value.sensorEvidence !== undefined && value.sensorEvidence !== 'generation-bound' && value.sensorEvidence !== 'r8-registry-opt-out' && value.sensorEvidence !== 'declared-limited') invalidAdmission();
     if (value.planDigest !== undefined && (typeof value.planDigest !== 'string' || !/^[a-f0-9]{64}$/.test(value.planDigest))) invalidAdmission();
     if (value.executionMode !== undefined && value.executionMode !== 'interactivo' && value.executionMode !== 'desatendido') invalidAdmission();
     if (value.provider !== undefined && !isAgentTarget(value.provider)) invalidAdmission();
@@ -264,6 +271,7 @@ export async function admitPlan(input: AdmissionInput): Promise<AdmissionReport>
     const manifestMode = (plan.manifest as unknown as { executionMode?: unknown }).executionMode;
     const mode = input.executionMode ?? (manifestMode === 'desatendido' ? 'desatendido' : 'interactivo');
     if (mode !== 'interactivo' && mode !== 'desatendido') return blocked(input, [diagnostic('ADMISSION_EXECUTION_MODE_INVALID', 'Execution mode must be interactivo or desatendido.')], { planDigest: plan.planDigest, provider, executionMode: 'interactivo' });
+    if (input.protocolDiagnostics?.length) return blocked(input, input.protocolDiagnostics, { planDigest: plan.planDigest, provider, executionMode: mode });
     let cliCurrentness: AdmissionReport['cliCurrentness'] = 'not-checked';
     if (input.requireCurrent) {
         if (input.provenance !== 'proven') return blocked(input, [diagnostic('ADMISSION_CURRENTNESS_PROVENANCE_REQUIRED', 'Consumed registry contracts cannot be proven from validated plan sources.')], { planDigest: plan.planDigest, provider, executionMode: mode, currentness: 'unverifiable' });
@@ -279,9 +287,12 @@ export async function admitPlan(input: AdmissionInput): Promise<AdmissionReport>
         if (!input.sensors) return blocked(input, [diagnostic('ADMISSION_SENSORS_REQUIRED', 'Sensor evidence was required but not supplied.')], { planDigest: plan.planDigest, provider, executionMode: mode, currentness: input.requireCurrent ? 'current' : 'not-checked', cliCurrentness });
         const sensors = sensorVerdict(input.sensors);
         const registryOptOut = sensors === 'not-certified' && input.sensorClosurePolicy === 'r8-registry-opt-out' && input.sensors.mode === 'opt-out';
-        if (sensors !== 'pass' && !registryOptOut) return blocked(input, [diagnostic('ADMISSION_SENSORS_BLOCKED', sensorBlockedMessage(input.sensors, sensors))], { planDigest: plan.planDigest, provider, executionMode: mode, currentness: input.requireCurrent ? 'current' : 'not-checked', cliCurrentness, sensors });
+        const declared = sensors === 'not-certified' && input.sensorClosurePolicy === 'declared-limited'
+            && (input.sensors.mode === 'opt-out' || input.sensors.mode === 'native-gate');
+        if (sensors !== 'pass' && !registryOptOut && !declared) return blocked(input, [diagnostic('ADMISSION_SENSORS_BLOCKED', sensorBlockedMessage(input.sensors, sensors))], { planDigest: plan.planDigest, provider, executionMode: mode, currentness: input.requireCurrent ? 'current' : 'not-checked', cliCurrentness, sensors });
         sensorsReported = sensors;
         if (registryOptOut) sensorEvidence = { sensorEvidence: 'r8-registry-opt-out' };
+        if (declared) sensorEvidence = { sensorEvidence: 'declared-limited' };
     }
     if (mode === 'desatendido') {
         // The durable controller (journal + awm watch + jobs) is opt-in, as it

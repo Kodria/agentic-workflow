@@ -16,6 +16,7 @@ import path from 'path';
 import { archiveUnusedWatch, watchJournalStatus } from './archive-unused';
 import { readJournal } from '../../core/journal/store';
 import { computeFingerprint } from '../../core/journal/fingerprint';
+import { programPath } from '../../core/program-path';
 
 function refuseIfDurableCustodySuspended(): never | void {
     if (!isDurableCustodySuspended()) return;
@@ -27,7 +28,7 @@ function currentBranch(cwd: string): string {
     // stdio explicito (ver EXEC_STDIO en journal/process.ts): evita el relay
     // default de execFileSync del stderr de git hacia el stderr del llamante,
     // que EPIPE-crashea si ese fd es un pipe roto.
-    const b = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
+    const b = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
     if (b.length === 0) throw new Error('no hay rama actual (HEAD detached): el journal es por rama');
     return b;
 }

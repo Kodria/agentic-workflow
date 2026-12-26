@@ -109,6 +109,26 @@ After a substantial content update, inspect state with `awm doctor`. Re-run
 `awm init` only when its idempotent reconciliation is needed; do not use it as
 a substitute for updating the CLI.
 
+### Upgrading to the quality cycle release
+
+This applies when you upgrade from a CLI without `awm cycle`.
+
+- **Migrate the edit hook.** Run `awm update` (or `awm sensors install`) with
+  the new CLI. If an `awm update` run is what upgraded the CLI, run it a second
+  time: the first run was still the old code. Until the hook moves from
+  `awm sensors run --fast` to `awm sensors hook-fast`, it exits non-zero on
+  every edit while a quality cycle is frozen, because it omits the sensors.
+- **Sensor results are no longer reused.** Every selected sensor executes on
+  every request, so a repeated full gate costs what the first one did.
+- **Documentation commits after verification now count.** Outside a quality
+  cycle, any change outside `docs/changes/` after the verified commit makes a
+  Change Record stale: run `awm sensors run`, then `awm change new <slug>
+  --refresh`.
+- **A Context Kernel marker quoted in code no longer counts.** One whose only
+  mention is inside a code fence or inline code is reported missing. Indented and
+  inline markers count as before.
+- **A run that is never sealed cannot be abandoned yet.** No command does it.
+
 ## Synchronize project extensions
 
 The committed `.awm/profile.json` declares project extensions independently of
@@ -155,6 +175,9 @@ preflight row as follows:
 | Valid v1 index and markers | pass / `ready` | selective eligible |
 | Absent | advisory / `ready` | legacy full context |
 | Partial or invalid | failure / `degraded` | repair before unattended handoff |
+
+A marker or rule anchor counts only as a whole line outside code fences, with
+no indentation or other text. One that shares its line is reported as invalid.
 
 `awm update` and `awm preflight` never rewrite project-owned `AGENTS.md`,
 `CONSTITUTION.md`, `CLAUDE.md`, `.awm/context/index.json`, or context cards.

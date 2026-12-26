@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Bump } from './core';
 import { release, ReleaseIO, ReleaseOpts } from './orchestrator';
+import { programPath } from '../core/program-path';
 
 export function parseArgs(argv: string[]): ReleaseOpts {
   const opts: ReleaseOpts = { dryRun: false, force: null, push: true, branch: 'main', cliDir: '' };
@@ -38,7 +39,7 @@ function realIO(repoRoot: string, cliDir: string): ReleaseIO {
   const npmrcPath = path.join(cliDir, '.npmrc');
   return {
     run(cmd, args, o) {
-      return execFileSync(cmd, args, { cwd: o?.cwd ?? repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return execFileSync(programPath(cmd), args, { cwd: o?.cwd ?? repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     },
     readPackageVersion: () => JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version,
     writePackageVersion: (v) => {

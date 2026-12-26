@@ -4,7 +4,7 @@ import path from 'path';
 import { Command } from 'commander';
 import childProcess from 'child_process';
 import { cloneRepo, importCommits, makeRepo, nonRepoDir, posixOnly, type TestRepo } from '../../core/changes/helpers';
-import { registerChangeCommand, runChangeNew, type NewOpts } from '../../../src/commands/change';
+import { registerChangeCommand, runChangeNew, runChangeValidate, type NewOpts } from '../../../src/commands/change';
 import { initJournal, readJournal, writeJournal } from '../../../src/core/journal/store';
 import * as ledgerStore from '../../../src/core/ledger/store';
 import { buildReceipt, writeReceipt, type SensorReceipt } from '../../../src/core/changes/receipt';
@@ -13,6 +13,7 @@ import * as renderModule from '../../../src/core/changes/render';
 import { validateRecordShape } from '../../../src/core/changes/validate-shape';
 import { MAX_RECORD_BYTES, PENDING_MARKER, type DerivedFields, type Verification } from '../../../src/core/changes/types';
 import type { CommandResult } from '../../../src/core/command-result';
+import { programName } from '../../helpers/program-name';
 
 const REAL_CHANGES_DIR = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'changes');
 const listReal = (): string[] | null => { try { return fs.readdirSync(REAL_CHANGES_DIR).sort(); } catch { return null; } };
@@ -22,7 +23,7 @@ let repo: TestRepo;
 const now = () => new Date('2026-10-17T12:00:00.000Z');
 const pass = { overall: 'pass' as const, sensors: [{ name: 'lint', status: 'pass' as const, errors: [] }] };
 const RECEIPT_TIME = '2026-10-17T11:00:00.000Z';
-const REMEDY = 'commit your work, then run full-gate awm sensors run (cache may reuse unchanged sensors)';
+const REMEDY = 'commit your work, then run full-gate awm sensors run';
 const REMEDY_SPLIT = 'split the change into smaller ones';
 const REMEDY_SENSORS = 'reduce the sensors listed in .awm/sensors.json (the sensor receipt makes the record too large)';
 
@@ -413,7 +414,7 @@ describe('awm change new: HEAD is pinned before the derivation', () => {
         let fired = false;
         return jest.spyOn(childProcess, 'execFileSync').mockImplementation(((...args: Parameters<typeof real>) => {
             const git = Array.isArray(args[1]) ? (args[1] as string[]) : [];
-            const hit = !fired && args[0] === 'git' && git.includes(sub);
+            const hit = !fired && programName(args[0]) === 'git' && git.includes(sub);
             if (hit) fired = true;
             if (hit && when === 'before') act();
             const out = real(...args);
@@ -840,6 +841,76 @@ describe('awm change new: base and derivation diagnostics (R3.1, R3.2, R3.5)', (
     });
 });
 
+describe('a Change Record the delivery base delivered', () => {
+    freshRepo();
+    const own = 'docs/changes/2026-10-17-change-record.md';
+    const read = (rel = own): string => fs.readFileSync(path.join(repo.root, rel), 'utf8');
+    const commit = (message: string): void => { repo.git('add', '-A'); repo.git('commit', '-q', '-m', message); };
+    const validate = (): CommandResult => runChangeValidate(repo.root, undefined, {});
+    /** The record of the branch, filled and committed. */
+    const recorded = (): void => {
+        created();
+        fs.writeFileSync(path.join(repo.root, own), read().split(PENDING_MARKER).join('written'));
+        commit('docs(changes): record');
+    };
+    const squash = (): void => { repo.git('branch', '-f', 'main', repo.git('commit-tree', 'HEAD^{tree}', '-p', 'main', '-m', 'feat: squashed')); };
+    /** A commit of the base alone, with these files. */
+    const onBase = (files: Record<string, string>): void => {
+        repo.git('checkout', '-q', 'main');
+        repo.commit(files, 'docs: on the base');
+        repo.git('checkout', '-q', 'feat/x');
+    };
+    const restore = `git checkout refs/heads/main -- ${own}`;
+
+    test('cannot be removed by the branch that had it, and names why it is not the record of new work', () => {
+        recorded();
+        squash();
+        for (const remove of [() => fs.rmSync(path.join(repo.root, own)), () => commit('docs: drop the record')]) {
+            remove();
+            const checked = validate();
+            expect(checked).toMatchObject({ code: 2 });
+            expect(checked.stdout).toContain('delivered-record-changed');
+            expect(checked.stdout).toContain('removed');
+            expect(checked.stdout).toContain(restore);
+        }
+        repo.git('checkout', '-q', 'main', '--', own);
+        commit('docs: restore the record');
+        expect(validate().stdout).toContain(`record-missing: ${'this branch adds no Change Record'}`);
+        expect(validate().stdout).toContain(`${own} is already delivered on the delivery base`);
+    });
+    test('that only shares its name with the branch\'s own is kept by renaming the own one, and one never held is no removal', () => {
+        recorded();
+        onBase({ [own]: read().split('written').join('another branch'), 'docs/changes/2026-10-01-elsewhere.md': 'delivered by others' });
+        receiptForHead();
+        for (const refused of [validate(), run('change-record', { refresh: true })]) {
+            expect(refused).toMatchObject({ code: 2 });
+            const said = refused.stdout + refused.stderr;
+            expect(said).toContain('delivered-record-changed');
+            expect(said).toContain(`git mv ${own} docs/changes/`);
+            expect(said).not.toContain('git checkout');
+            expect(said).not.toContain('elsewhere');
+        }
+        // The way out it names keeps both.
+        const renamed = 'docs/changes/2026-10-17-mine.md';
+        repo.git('mv', own, renamed);
+        fs.writeFileSync(path.join(repo.root, renamed), read(renamed).replace('2026-10-17-change-record', '2026-10-17-mine'));
+        commit('docs: rename the record');
+        const checked = validate();
+        expect(checked).toMatchObject({ code: 0 });
+        expect(checked.stdout).toContain(renamed);
+        expect(checked.stdout).not.toContain('elsewhere');
+    });
+    test('edited on the base after its delivery is still restored, not renamed', () => {
+        recorded();
+        squash();
+        onBase({ [own]: read().split('written').join('corrected on the base') });
+        const checked = validate();
+        expect(checked).toMatchObject({ code: 2 });
+        expect(checked.stdout).toContain(restore);
+        expect(checked.stdout).not.toContain('git mv');
+    });
+});
+
 describe('awm change new --refresh (R3.11)', () => {
     freshRepo();
     function buildRecordCommitted(mutate: (text: string) => string): string {
@@ -867,6 +938,12 @@ describe('awm change new --refresh (R3.11)', () => {
         expect((fm.verification as Verification).commit).toBe(repo.git('rev-parse', 'HEAD'));
         expect(fm.modules).toEqual(['cli/src', 'cli/src/core']);
         expect(fm).toMatchObject({ type: 'feat', scope: 'changes', semver: 'minor' });
+    });
+    test('a record the delivery base took since, by squash, is history and is not rewritten', () => {
+        const edited = recordCommitted();
+        repo.git('branch', '-f', 'main', repo.git('commit-tree', 'HEAD~1^{tree}', '-p', 'main', '-m', 'feat: squashed'));
+        expectFailure(run('change-record', { refresh: true }), 'record-delivered', 'record this change under its own name with `awm change new <slug>`');
+        expect(read()).toBe(edited);
     });
     test('every byte outside the derived keys and verification is unchanged', () => {
         const edited = recordCommitted();
@@ -1136,3 +1213,5 @@ describe('registerChangeCommand', () => {
         expect(err).toHaveBeenCalledWith(expect.stringMatching(/^[a-z-]+: /));
     });
 });
+
+// S11 (design 6.4, PRO-01, PRO-02): after the seal the record describes the closed cycle, and nothing is run again.

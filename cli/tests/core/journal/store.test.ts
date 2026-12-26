@@ -3,6 +3,17 @@ import path from 'path';
 import os from 'os';
 import { initJournal, readJournal, writeJournal, appendEvent } from '../../../src/core/journal/store';
 import { statePath, journalDir, requestsDir, acksDir, logsDir, exportDir, eventsPath } from '../../../src/core/journal/paths';
+import { runExecWrapper } from '../../../src/commands/job/exec-wrapper';
+import { computeFingerprint } from '../../../src/core/journal/fingerprint';
+import { consumePendingRequests } from '../../../src/commands/watch/apply';
+import { emitRequest } from '../../../src/core/journal/requests';
+import { gateCheckResult } from '../../../src/commands/job/gate';
+import { observeEvent } from '../../../src/core/audit/binding';
+import { recordLocalFacts } from '../../../src/core/audit/events';
+import { readRun } from '../../../src/core/audit/read';
+import { accountUsage } from '../../../src/core/audit/usage';
+import { makeNativeRepo, type NativeRepo } from '../../helpers/native-fixture';
+import { programName } from '../../helpers/program-name';
 
 describe('journal store', () => {
     let repo: string;
@@ -179,5 +190,171 @@ describe('journal store', () => {
         const read = readJournal(repo, 'legacy3').state!;
         expect(read.tracks).toBeUndefined();
         expect(read.trackContext).toBeUndefined();
+    });
+});
+
+describe('usage accounting and capture overhead (LED-03, OBS-04)', () => {
+    let repo: NativeRepo;
+    let saved: Record<string, string | undefined>;
+    beforeEach(() => {
+        repo = makeNativeRepo();
+        saved = { AWM_RUN_ID: process.env.AWM_RUN_ID, CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID };
+        delete process.env.CLAUDE_CODE_SESSION_ID;
+        delete process.env.AWM_RUN_ID;
+    });
+    afterEach(() => {
+        for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+        repo.cleanup();
+    });
+
+    let sequence = 0;
+    const usage = (data: Record<string, unknown>) => observeEvent(repo.root, repo.runId, { type: 'usage', operationId: `usage-${sequence++}`, data: { source: 'host', ...data } });
+    const account = () => accountUsage(readRun(repo.root, repo.runId).events);
+    const events = (type: string) => readRun(repo.root, repo.runId).events.filter((event) => event.type === type);
+
+    test('accounting: an aggregate does not repeat its children, parallel time is a union and unknown tokens stay unknown', () => {
+        usage({ callId: 'role-1', level: 'role', inputTokens: 100, calls: 2 });
+        usage({ callId: 'call-1', parentId: 'role-1', level: 'call', inputTokens: 60, outputTokens: 5, calls: 1, startedMs: 0, endedMs: 100, clock: 'host' });
+        usage({ callId: 'call-2', parentId: 'role-1', level: 'call', inputTokens: 40, calls: 1, startedMs: 50, endedMs: 200, clock: 'host' });
+        // The same call reported again is one call.
+        usage({ callId: 'call-2', parentId: 'role-1', level: 'call', inputTokens: 40, calls: 1, startedMs: 50, endedMs: 200, clock: 'host' });
+        const totals = account();
+        expect(totals.inputTokens).toEqual({ total: 100, known: 100, unknown: 0 });
+        expect(totals.calls.total).toBe(2);
+        // Only one child exposes output tokens: the sum of the others is not zero, it is unknown.
+        expect(totals.outputTokens).toEqual({ total: null, known: 5, unknown: 1 });
+        expect(totals.busyMs.total).toBe(250);
+        expect(totals.elapsedMs).toBe(200);
+        usage({ callId: 'call-3', level: 'call', inputTokens: 1, calls: 1, durationMs: 10 });
+        expect(account().elapsedMs).toBeNull();
+        usage({ callId: 'call-3', level: 'call', inputTokens: 2, calls: 1, durationMs: 10 });
+        expect(account().inputTokens).toEqual({ total: null, known: 100, unknown: 1 });
+        expect(account().conflicts).toBe(1);
+    });
+
+    /** Every process started and every connection opened while `action` runs. */
+    async function launchedBy(action: () => unknown): Promise<{ processes: string[]; connections: number }> {
+        const childProcess = require('child_process');
+        const net = require('net');
+        const processes: string[] = [];
+        const spies = (['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork'] as const).map((name) => {
+            const real = childProcess[name];
+            return jest.spyOn(childProcess, name).mockImplementation((...args: unknown[]) => {
+                // `exec` and `execSync` take a command line; the others take the program, whose path may hold spaces.
+                processes.push(programName(name === 'exec' || name === 'execSync' ? String(args[0]).split(' ')[0] : args[0]));
+                return real.apply(childProcess, args);
+            });
+        });
+        const connect = jest.spyOn(net.Socket.prototype, 'connect');
+        const fetch = jest.spyOn(globalThis, 'fetch');
+        try {
+            await action();
+            return { processes, connections: connect.mock.calls.length + fetch.mock.calls.length };
+        } finally { for (const spy of [...spies, connect, fetch]) spy.mockRestore(); }
+    }
+    /** Git is how the writer reads branch and commit; the rest would be a new step or a provider call. */
+    const beyondGit = (launched: { processes: string[] }) => launched.processes.filter((name) => name !== 'git');
+
+    test('capture overhead: a job and a gate record their time with an injected clock and add no process or connection', async () => {
+        const marker = path.join(repo.root, 'executions');
+        const script = `require('fs').appendFileSync(${JSON.stringify(marker)}, 'x'); process.exit(3)`;
+        const job = (jobId: string) => runExecWrapper({ logsRoot: path.join(repo.home, 'logs'), repoRoot: repo.root, cwd: '.', jobId, nonce: 'n1', argv: [process.execPath, '-e', script] });
+        // The same job with nothing to record it in is what the run would do without capture.
+        const without = await launchedBy(() => job('job-0'));
+        process.env.AWM_RUN_ID = repo.runId;
+        let result: { exitCode: number } | undefined;
+        const captured = await launchedBy(async () => { result = await job('job-1'); });
+        expect(result!.exitCode).toBe(3);
+        expect(fs.readFileSync(marker, 'utf8')).toBe('xx');
+        expect(beyondGit(without).length).toBeGreaterThan(0);
+        expect(beyondGit(captured)).toEqual(beyondGit(without));
+        expect([without.connections, captured.connections]).toEqual([0, 0]);
+        const [check] = events('check.result');
+        expect(check).toMatchObject({ origin: 'cli', data: { result: 'fail', exitCode: 3 } });
+        expect(check.data.durationMs).toEqual(expect.any(Number));
+        expect(check.data.captureMs).toEqual(expect.any(Number));
+
+        let now = 1000;
+        const clock = () => (now += 7);
+        let recorded: boolean | undefined;
+        const gate = await launchedBy(() => {
+            recorded = recordLocalFacts(repo.root, (captureMs) => [gateCheckResult({ pass: true, reasons: [] }, 'gate-1', captureMs())], { clock });
+        });
+        expect(recorded).toBe(true);
+        expect(beyondGit(gate)).toEqual([]);
+        expect(gate.connections).toBe(0);
+        expect(events('check.result')[1].data).toMatchObject({ result: 'pass', captureMs: 7 });
+    });
+
+    test('accounting: an aggregate keeps its own duration, and a role missing calls has no total', () => {
+        usage({ callId: 'role-1', level: 'role', calls: 2, durationMs: 500, startedMs: 100, endedMs: 600, clock: 'host' });
+        usage({ callId: 'call-1', parentId: 'role-1', level: 'call', inputTokens: 60, calls: 1 });
+        // The second call never arrived: what is there is not the role's total.
+        expect(account().inputTokens).toEqual({ total: null, known: 60, unknown: 1 });
+        usage({ callId: 'call-2', parentId: 'role-1', level: 'call', inputTokens: 40, calls: 1 });
+        expect(account().inputTokens).toEqual({ total: 100, known: 100, unknown: 0 });
+        expect(account().busyMs.total).toBe(500);
+        expect(account().elapsedMs).toBe(500);
+        // The role later claims far more calls than are recorded: two accounts of it, so no total.
+        usage({ callId: 'role-1', level: 'role', calls: 300 });
+        expect(account().inputTokens).toEqual({ total: null, known: 100, unknown: 1 });
+    });
+
+    test('a job that declares the run record as an input sees it change, and records nothing into it', async () => {
+        process.env.AWM_RUN_ID = repo.runId;
+        const record = `docs/awm/audit/${repo.runId}.jsonl`;
+        const whole = () => computeFingerprint(repo.root, ['npm', 'test'], [], '.').fingerprint;
+        const declared = () => computeFingerprint(repo.root, ['npm', 'test'], ['docs/awm'], '.').fingerprint;
+        const before = [whole(), declared()];
+        observeEvent(repo.root, repo.runId, { type: 'usage', operationId: 'declared-input', data: { source: 'host', calls: 1 } });
+        expect(whole()).toBe(before[0]);
+        expect(declared()).not.toBe(before[1]);
+
+        initJournal(repo.root, 'main');
+        emitRequest(repo.root, 'main', { kind: 'job-request', generationToken: 'g1', idempotencyKey: 'j1', payload: {
+            argv: ['npm', 'test'], paths: [record], cwd: '.', fingerprint: 'f', commandDigest: 'c',
+        } });
+        expect(consumePendingRequests(repo.root, 'main', 'g1')).toMatchObject({ applied: 1 });
+        const recorded = events('check.result').length;
+        const warnings = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+            const result = await runExecWrapper({ logsRoot: path.join(repo.home, 'logs'), repoRoot: repo.root, cwd: '.', jobId: 'job-4', nonce: 'n1', argv: [process.execPath, '-e', 'process.exit(0)'] });
+            expect(result.exitCode).toBe(0);
+            expect(warnings.mock.calls.map((call) => String(call[0])).join('')).toContain('not recorded');
+        } finally { warnings.mockRestore(); }
+        expect(events('check.result')).toHaveLength(recorded);
+    });
+
+    test('recording a fact does not make the job evidence stale; an unattributed edit of the record does', async () => {
+        process.env.AWM_RUN_ID = repo.runId;
+        const fingerprint = () => computeFingerprint(repo.root, ['npm', 'test'], [], '.').fingerprint;
+        const before = fingerprint();
+        const result = await runExecWrapper({ logsRoot: path.join(repo.home, 'logs'), repoRoot: repo.root, cwd: '.', jobId: 'job-3', nonce: 'n1', argv: [process.execPath, '-e', 'process.exit(0)'] });
+        expect(result.exitCode).toBe(0);
+        expect(events('check.result')).toHaveLength(1);
+        expect(fingerprint()).toBe(before);
+        fs.appendFileSync(path.join(repo.root, 'docs', 'awm', 'audit', `${repo.runId}.jsonl`), 'edited by hand\n');
+        expect(fingerprint()).not.toBe(before);
+    });
+
+    test('a journal verdict applied by the supervisor is recorded as the declaration it is', () => {
+        process.env.AWM_RUN_ID = repo.runId;
+        initJournal(repo.root, 'main');
+        const request = (idempotencyKey: string, kind: 'register-entity' | 'verdict', payload: Record<string, unknown>) =>
+            emitRequest(repo.root, 'main', { kind, generationToken: 'g1', idempotencyKey, payload });
+        request('e1', 'register-entity', { entity: 'task', taskId: 'T1', title: 't', verificationPlan: [], reviewObligations: [{ id: 'o1', kind: 'spec' }] });
+        request('v1', 'verdict', { verdictId: 'verdict-1', obligationId: 'o1', fingerprint: 'fp', cwd: '.', argv: ['a'], paths: ['b'], result: 'fail', detail: 'PRIVATE-DETAIL' });
+        expect(consumePendingRequests(repo.root, 'main', 'g1')).toMatchObject({ applied: 2 });
+        const [ended] = events('review.end');
+        expect(ended).toMatchObject({ origin: 'agent', data: { outcome: 'changes-requested' } });
+        expect(JSON.stringify(ended)).not.toContain('PRIVATE-DETAIL');
+    });
+
+    test('a failing sink changes neither the job result nor the gate', async () => {
+        process.env.AWM_RUN_ID = '00000000-0000-4000-8000-000000000000';
+        const result = await runExecWrapper({ logsRoot: path.join(repo.home, 'logs'), repoRoot: repo.root, cwd: '.', jobId: 'job-2', nonce: 'n1', argv: [process.execPath, '-e', 'process.exit(0)'] });
+        expect(result.exitCode).toBe(0);
+        expect(recordLocalFacts(repo.root, (captureMs) => [gateCheckResult({ pass: true, reasons: [] }, 'gate-2', captureMs())])).toBe(false);
+        expect(events('check.result')).toEqual([]);
     });
 });

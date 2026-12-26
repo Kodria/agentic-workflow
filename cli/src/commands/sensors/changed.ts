@@ -2,6 +2,7 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { isWindowsNative } from '../../core/paths';
+import { programPath } from '../../core/program-path';
 
 /**
  * Resolving "what changed" for `awm sensors run --changed`.
@@ -31,7 +32,7 @@ export type ChangedFiles = {
 };
 
 function git(args: string[], cwd: string): string {
-    return execFileSync('git', args, {
+    return execFileSync(programPath('git'), args, {
         cwd,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],

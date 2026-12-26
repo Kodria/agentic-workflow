@@ -58,6 +58,17 @@ describe('runCommand — exit codes and output', () => {
         }
     });
 
+    itPosix('adds nothing about the current directory to the environment outside Windows', async () => {
+        const saved = process.env.NoDefaultCurrentDirectoryInExePath;
+        try {
+            delete process.env.NoDefaultCurrentDirectoryInExePath;
+            const result = await runCommand('printf %s "${NoDefaultCurrentDirectoryInExePath-unset}"', { timeout: 5_000, cwd: os.tmpdir() });
+            expect(result).toMatchObject({ code: 0, stdout: 'unset' });
+        } finally {
+            if (saved !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = saved;
+        }
+    });
+
     it('records bounded execution evidence on timeout (R3.2,R3.4,R7.1)', async () => {
         const result = await executePrepared(sensor({ timeoutMs: 25, timeoutSource: 'project' }));
 

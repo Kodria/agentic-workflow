@@ -18,7 +18,8 @@ import { compareSemver } from './versioning';
 function isNewer(a: string, b: string): boolean {
     try { return compareSemver(a, b) > 0; } catch { return false; }
 }
-import { awmHome } from './paths';
+import { awmHome, isWindowsNative } from './paths';
+import { programLaunch } from './program-path';
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 const REGISTRY_URL = `https://registry.npmjs.org/${CLI_PACKAGE_NAME}/latest`;
@@ -112,6 +113,12 @@ export interface SelfUpdateDeps {
     fetchImpl?: typeof fetch;
 }
 
+/** `npm` through the shell. On Windows it is resolved first, so a checkout cannot supply an `npm.cmd`. */
+function runInstaller(cmd: string, args: string[]): { status: number | null } {
+    const launch = programLaunch(cmd, args);
+    return spawnSync(launch.file, launch.args, { stdio: 'inherit', shell: !isWindowsNative(), ...launch.options });
+}
+
 /** Capa 2 — en `awm update`: detecta, pregunta (si hay a quién), ejecuta npm i -g; degrada a aviso. */
 export async function offerSelfUpdate(deps: SelfUpdateDeps = {}): Promise<void> {
     if (process.env.AWM_NO_UPDATE_CHECK) return;
@@ -135,8 +142,7 @@ export async function offerSelfUpdate(deps: SelfUpdateDeps = {}): Promise<void> 
         console.log(pc.dim(`  To update later: npm i -g ${CLI_PACKAGE_NAME}`));
         return;
     }
-    const runner = deps.runner ?? ((cmd: string, args: string[]) =>
-        spawnSync(cmd, args, { stdio: 'inherit', shell: true }));
+    const runner = deps.runner ?? runInstaller;
     const r = runner('npm', ['i', '-g', `${CLI_PACKAGE_NAME}@latest`]);
     if (r.status === 0) {
         console.log(pc.green(`  ✓ CLI updated to v${latest} (takes effect from the next command)`));

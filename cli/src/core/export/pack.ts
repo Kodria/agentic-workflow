@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { ZipFn, ZipResult } from './types';
+import { programPath } from '../program-path';
 
 // stdio explicito: sin esto, spawnSync relayea el stderr del `zip` hijo hacia
 // el stderr del proceso llamante (default `inheritStderr` de Node cuando no
@@ -32,7 +33,7 @@ function assertNoSymlinks(dir: string): void {
 
 /** Capa 1: binario `zip` del sistema. ENOENT → missing (capa 2: carpeta). */
 export const defaultZip: ZipFn = (cwd, zipName, folderName): ZipResult => {
-    const r = spawnSync('zip', ['-r', '-q', zipName, folderName], { cwd, stdio: EXEC_STDIO });
+    const r = spawnSync(programPath('zip'), ['-r', '-q', zipName, folderName], { cwd, stdio: EXEC_STDIO });
     if (r.error && (r.error as NodeJS.ErrnoException).code === 'ENOENT') {
         return { ok: false, missing: true };
     }

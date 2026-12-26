@@ -5,13 +5,14 @@ import crypto from 'crypto';
 import { requestJob } from './request';
 import { emitHeartbeat } from './heartbeat';
 import { queryPs, queryList, queryShow } from './query';
-import { computeGate, FingerprintNow } from './gate';
+import { computeGate, gateCheckResult, FingerprintNow } from './gate';
+import { recordLocalFacts } from '../../core/audit/events';
 import { reconcileJobs } from './reconcile';
 import { planReap, executeReap } from './reap';
 import { buildExport, BaselineMetrics } from './export';
 import { runExecWrapper } from './exec-wrapper';
 import { ackFor, emitRequest, listPendingRequests } from '../../core/journal/requests';
-import { computeFingerprint } from '../../core/journal/fingerprint';
+import { computeFingerprint, reviewArgv } from '../../core/journal/fingerprint';
 import { EXEC_STDIO } from '../../core/journal/process';
 import { ABSENT_JOURNAL_DETAIL, journalPresence, readJournal } from '../../core/journal/store';
 import { exportDir, logsDir } from '../../core/journal/paths';
@@ -24,12 +25,13 @@ import { parseJsonNoDuplicate } from '../../core/plan/json';
 import fs from 'fs';
 import { observeNativeRoutingChild } from '../../core/model-policy/native-routing-observe';
 import { secureFs } from '../../core/secure-fs/native-bridge';
+import { programPath } from '../../core/program-path';
 
 function branchOf(cwd: string): string {
     // stdio explicito (ver EXEC_STDIO en journal/process.ts): evita el relay
     // default de execFileSync del stderr de git hacia el stderr del llamante,
     // que EPIPE-crashea si ese fd es un pipe roto.
-    const b = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
+    const b = execFileSync(programPath('git'), ['branch', '--show-current'], { cwd, encoding: 'utf8', stdio: EXEC_STDIO }).trim();
     if (b.length === 0) throw new Error('no hay rama actual (HEAD detached): el journal es por rama');
     return b;
 }
@@ -136,8 +138,8 @@ export function registerJobCommand(program: Command): void {
             const repo = process.cwd();
             const branch = branchOf(repo);
             assertAuthenticatedCwd(repo, branch);
-            const reviewArgv = ['awm-review', opts.obligation];
-            const reviewFingerprint = computeFingerprint(repo, reviewArgv, [], '.');
+            const argv = reviewArgv(opts.obligation);
+            const reviewFingerprint = computeFingerprint(repo, argv, [], '.');
             // Determinista a partir de los MISMOS inputs que idempotencyKey, INCLUYENDO
             // generation en ambos (alineado — bug post-624a4c0: idempotencyKey se habia
             // quedado sin generation mientras verdictId si la incluia, lo que hacia que
@@ -154,7 +156,7 @@ export function registerJobCommand(program: Command): void {
                 idempotencyKey: crypto.createHash('sha256').update(`verdict:${opts.generation}:${opts.obligation}:${opts.result}:${opts.detail}:${reviewFingerprint.fingerprint}`).digest('hex'),
                 payload: {
                     verdictId, obligationId: opts.obligation, result: opts.result, detail: opts.detail,
-                    fingerprint: reviewFingerprint.fingerprint, argv: reviewArgv, paths: [], cwd: '.',
+                    fingerprint: reviewFingerprint.fingerprint, argv, paths: [], cwd: '.',
                 },
             });
             process.stdout.write(JSON.stringify({ verdictId }, null, 2) + '\n');
@@ -330,6 +332,7 @@ export function registerJobCommand(program: Command): void {
                 catch (e) { process.stderr.write(`${(e as Error).message}\n`); process.exit(1); }
             }
             const g = computeGate(r.state, r.corrupt, realFingerprintNow(repo), r.absent);
+            recordLocalFacts(repo, (captureMs) => [gateCheckResult(g, crypto.randomUUID(), captureMs())]);
             process.stdout.write(JSON.stringify(g, null, 2) + '\n');
             if (!g.pass) process.exit(1);   // falla cerrado (R3.2)
         });

@@ -162,6 +162,24 @@ export function repoRoot(cwd: string): string | null {
     return out ? path.resolve(out) : null;
 }
 
+/** The git directory shared by every worktree of the repository (linked worktrees included), absolute; null outside a repository. */
+export function commonGitDir(cwd: string): string | null {
+    const out = runGit(cwd, ['rev-parse', '--git-common-dir'])?.replace(/\r?\n$/, '');
+    return out ? path.resolve(cwd, out) : null;
+}
+
+/** Roots of the main checkout and of every worktree git has registered; null on failure. Paths are verbatim (untrusted). */
+export function listWorktreeRoots(cwd: string): string[] | null {
+    const out = runGit(cwd, ['worktree', 'list', '--porcelain']);
+    return out === null ? null : out.split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length));
+}
+
+/** Checked-out branch name; null when HEAD is detached or git fails. */
+export function currentBranch(cwd: string): string | null {
+    const out = runGit(cwd, ['symbolic-ref', '--quiet', 'HEAD'])?.trim();
+    return out?.startsWith('refs/heads/') ? out.slice('refs/heads/'.length) : null;
+}
+
 /** Full id of the commit a safe ref names; null for an unsafe ref, no such commit or a git failure. Only `rev-parse`. */
 export function commitSha(root: string, ref: string): string | null {
     if (!isSafeRef(ref)) return null;

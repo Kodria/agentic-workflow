@@ -1,5 +1,6 @@
 import { adapterFor } from '../../../src/core/journal/adapter';
 import { spawnStructured } from '../../../src/core/journal/process';
+import { programName } from '../../helpers/program-name';
 
 describe('ControllerAdapter', () => {
     test('adapterFor resuelve codex y claude-code; provider desconocido lanza (R4.8)', () => {  // verifies R4.8
@@ -51,7 +52,7 @@ describe('ControllerAdapter', () => {
                 const err: any = new Error('no matches found'); err.status = 1; throw err;
             });
             expect(a.safeToReplace(ref)).toBe('indeterminate');
-            const calledBinaries = execSpy.mock.calls.map((call) => call[0]);
+            const calledBinaries = execSpy.mock.calls.map((call) => programName(call[0]));
             expect(calledBinaries).not.toContain('ps');
             expect(calledBinaries).not.toContain('pgrep');
             execSpy.mockRestore();

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { isFullSelection } from '../../../src/core/changes/receipt';
 
 const mockRunStructuredCommand = jest.fn();
@@ -172,5 +173,51 @@ describe('runSensors --slice and isFullSelection (RF-2.6, RF-5.10)', () => {
             .commands.find((c: { name: () => string }) => c.name() === 'run');
         const opts = run.options.map((o: { long?: string; short?: string }) => o.long).filter(Boolean);
         expect(opts).toEqual(expect.arrayContaining(['--slice', '--no-cache']));
+    });
+
+    // QA runs the complete set for each obligation: a partial variant never substitutes (QA-04, VAL-11).
+    describe('full vs slice, under an open audit run', () => {
+        let runId: string;
+        const git = (...args: string[]) => execFileSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { cwd: project, stdio: 'pipe' });
+        const records = () => require('../../../src/core/audit/read').readRun(project, runId).events
+            .filter((event: any) => event.type === 'check.result').map((event: any) => event.data);
+
+        beforeEach(() => {
+            git('init', '-q', '-b', 'main');
+            git('add', '-A');
+            git('commit', '-qm', 'init');
+            const binding = require('../../../src/core/audit/binding');
+            runId = binding.openRun(project, require('../../helpers/audit-fixture').openOptions()).runId;
+            binding.bindRun(project, runId, '.');
+            process.env.AWM_RUN_ID = runId;
+        });
+        afterEach(() => { delete process.env.AWM_RUN_ID; });
+
+        it('the full request after a slice launches every control again and only it is recorded as complete', async () => {
+            const { runSensors } = load();
+            await runSensors({ cwd: project, slice: true });
+            const spawns = () => mockRunStructuredCommand.mock.calls.filter(([command]: any[]) => !command.args.includes("--version")).length;
+            const sliceSpawns = spawns();
+
+            await runSensors({ cwd: project, all: true });
+
+            expect(sliceSpawns).toBe(2);
+            expect(spawns() - sliceSpawns).toBe(3);
+            expect(records().map((r: any) => [r.scope, r.checkId, r.process, r.reason])).toEqual([
+                ['slice', 'lint', true, 'unknown-inputs'],
+                ['slice', 'mutation', false, 'deferred'],
+                ['slice', 'test', true, 'unknown-inputs'],
+                ['full', 'lint', true, 'unknown-inputs'],
+                ['full', 'mutation', true, 'unknown-inputs'],
+                ['full', 'test', true, 'unknown-inputs'],
+            ]);
+        });
+
+        it.each([[{ fast: true }, 'unknown'], [{ changed: true }, 'changed']])('a partial request %j is recorded as %s, never as complete', async (opts, scope) => {
+            await load().runSensors({ cwd: project, ...opts });
+
+            expect(records().length).toBeGreaterThan(0);
+            expect(records().every((r: any) => r.scope === scope)).toBe(true);
+        });
     });
 });

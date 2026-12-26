@@ -1,385 +1,314 @@
+// No sensor result is ever reused (CAC-01, amendment 24-12-2026). There is no result cache: every
+// request runs its control and declares, through the one rule in core/evidence/eligibility, why.
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import {
-    canCacheRawResult,
-    computeSensorFingerprint,
-    readResultCache,
-    toCacheRaw,
-    writeResultCache,
-    type ResultCacheRecord,
-} from '../../../src/commands/sensors/result-cache';
-import type { SensorResult } from '../../../src/commands/sensors/types';
-import { applyBaseline, interpretResult } from '../../../src/commands/sensors/result';
+import { execFileSync } from 'child_process';
+import { Command } from 'commander';
 import { fingerprint as findingFingerprint } from '../../../src/commands/sensors/baseline';
-import { exited, ok, spawnFailed } from './exec-fixtures';
+import { applyBaseline, interpretResult } from '../../../src/commands/sensors/result';
+import { decideReuse, type ReuseSubject } from '../../../src/core/evidence/eligibility';
 
-function prepared(overrides: Record<string, unknown> = {}) {
-    return {
-        name: 'lint',
-        formatter: 'eslint-llm',
-        timeoutMs: 30_000,
-        timeoutSource: 'project' as const,
-        requestedScope: 'full' as const,
-        effectiveScope: 'full' as const,
+const mockRunStructuredCommand = jest.fn();
+const mockRunCommand = jest.fn();
+jest.mock('../../../src/commands/sensors/exec', () => ({
+    runCommand: (...args: unknown[]) => mockRunCommand(...args),
+    runStructuredCommand: (...args: unknown[]) => mockRunStructuredCommand(...args),
+}));
+
+const { ok, exited, timedOut, spawnFailed } = require('./exec-fixtures');
+
+const NOT_ENUMERABLE = { reusable: false, reason: 'unknown-inputs', detail: 'inputs-not-enumerable' };
+const NO_CONTRACT = { reusable: false, reason: 'unknown-inputs', detail: 'no-input-contract' };
+const DEFERRED = { reusable: false, reason: 'deferred' };
+
+const finding = JSON.stringify([{
+    filePath: 'src/a.ts',
+    messages: [{ line: 1, column: 1, message: 'no-x', ruleId: 'no-x', severity: 2 }],
+}]);
+
+function git(cwd: string, args: string[]): string {
+    return execFileSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], {
+        cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+}
+
+describe('never reused (CAC-01, VAL-05)', () => {
+    const version = '10.0.0';
+    const ENV_KEYS = ['HOME', 'AWM_HOME'] as const;
+    const saved: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
+    let project: string;
+    let home: string;
+
+    const packFile = () => path.join(home, '.awm', 'registries', 'baseline', 'sensor-packs', 'js-ts', 'pack.json');
+    const manifestFile = () => path.join(project, '.awm', 'sensors.json');
+    const runsDir = () => path.join(project, '.awm', 'sensors', 'runs');
+    const listRuns = () => (fs.existsSync(runsDir()) ? fs.readdirSync(runsDir()).sort() : []);
+    const editManifest = (edit: (manifest: any) => void) => {
+        const manifest = JSON.parse(fs.readFileSync(manifestFile(), 'utf8'));
+        edit(manifest);
+        fs.writeFileSync(manifestFile(), JSON.stringify(manifest));
+    };
+    const load = () => require('../../../src/commands/sensors/run');
+    const run = async (opts: Record<string, unknown> = {}) => load().runSensors({ cwd: project, ...opts });
+    const byName = (output: { sensors: Array<{ name: string }> }) =>
+        Object.fromEntries(output.sensors.map((s) => [s.name, s])) as Record<string, any>;
+    /** Real sensor executions of one executable; compatibility `--version` probes do not count. */
+    const spawns = (executable: string) => mockRunStructuredCommand.mock.calls.filter(([command]) =>
+        command.executable === executable && !(command.args.length === 1 && command.args[0] === '--version')).length;
+
+    beforeEach(() => {
+        jest.resetModules();
+        mockRunStructuredCommand.mockReset().mockResolvedValue(ok());
+        mockRunCommand.mockReset().mockResolvedValue(ok());
+        for (const key of ENV_KEYS) saved[key] = process.env[key];
+        project = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-never-reused-'));
+        home = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-never-reused-home-'));
+        process.env.HOME = home;
+        process.env.AWM_HOME = path.join(home, '.awm');
+        const registry = path.dirname(packFile());
+        fs.mkdirSync(registry, { recursive: true });
+        fs.writeFileSync(path.join(registry, 'eslint.config.awm.mjs'), 'export default []');
+        fs.writeFileSync(path.join(process.env.AWM_HOME, 'registries.json'), JSON.stringify([{ name: 'baseline', remote: 'https://example.test/baseline.git' }]));
+        fs.writeFileSync(path.join(project, 'package.json'), JSON.stringify({ scripts: { lint: 'eslint .' }, devDependencies: { eslint: '^10.0.0' } }));
+        fs.mkdirSync(path.join(project, 'node_modules', 'eslint'), { recursive: true });
+        fs.writeFileSync(path.join(project, 'node_modules', 'eslint', 'package.json'), JSON.stringify({ version }));
+        fs.mkdirSync(path.join(project, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export const a = 1;\n');
+        const variant = (id: string, executable: string, extra: Record<string, unknown>) => ({
+            id, priority: 1, certifiedRange: '>=10 <11',
+            requirements: { tool: 'eslint', toolRange: '>=10 <11', runtime: 'node', runtimeRange: '>=0' },
+            assets: ['eslint.config.awm.mjs'], formatter: 'eslint-llm',
+            probe: { kind: 'package-script-present', script: 'lint' },
+            command: { executable, resolution: 'node-modules-bin', args: ['.'] },
+            ...extra,
+        });
+        const detector = (sensor: string) => ({ description: sensor, detectors: [{ sensor }], remedy: { summary: 'fix', command: 'awm sensors init' } });
+        fs.writeFileSync(packFile(), JSON.stringify({
+            schemaVersion: 2, name: 'js-ts', description: 'fixture', detects: ['package.json'],
+            coverage: { schemaVersion: 1, classes: { lint: detector('lint'), loose: detector('loose') } },
+            sensors: {
+                lint: { fast: true, applicability: { allFiles: ['package.json'] }, variants: [variant('eslint-10', 'live-eslint', { inputs: ['src/**/*.ts'] })] },
+                loose: { fast: true, applicability: { allFiles: ['package.json'] }, variants: [variant('loose-1', 'live-loose', {})] },
+            },
+        }));
+        const entry = (variantId: string, extra: Record<string, unknown> = {}) => ({
+            enabled: true, fast: true, variantId,
+            command: { executable: 'stale', resolution: 'node-modules-bin', args: ['.'] },
+            assets: ['eslint.config.awm.mjs'],
+            initializedCompatibility: {
+                state: 'certified', reason: 'range-and-probe', variantId,
+                toolVersion: version, runtimeVersion: process.versions.node, certifiedRange: '>=10 <11', evidence: [],
+            },
+            ...extra,
+        });
+        fs.mkdirSync(path.join(project, '.awm'), { recursive: true });
+        fs.writeFileSync(manifestFile(), JSON.stringify({
+            schemaVersion: 2, pack: 'js-ts', registryRoot: path.join(home, '.awm', 'registries', 'baseline'),
+            sensors: { lint: entry('eslint-10', { inputs: ['src/**/*.ts'] }), loose: entry('loose-1') },
+        }));
+        git(project, ['init', '-q', '-b', 'main']);
+        git(project, ['add', '-A']);
+        git(project, ['commit', '-qm', 'init']);
+    });
+
+    afterEach(() => {
+        for (const key of ENV_KEYS) {
+            if (saved[key] === undefined) delete process.env[key];
+            else process.env[key] = saved[key];
+        }
+        fs.rmSync(project, { recursive: true, force: true });
+        fs.rmSync(home, { recursive: true, force: true });
+    });
+
+    it('repeating an unchanged request runs it again and declares the cause', async () => {
+        const first = byName(await run());
+        const second = byName(await run());
+
+        expect(spawns('live-eslint')).toBe(2);
+        expect(spawns('live-loose')).toBe(2);
+        for (const results of [first, second]) {
+            expect(results.lint).toMatchObject({ status: 'pass' });
+            expect(results.lint.reuse).toEqual(NOT_ENUMERABLE);
+            expect(results.loose.reuse).toEqual(NO_CONTRACT);
+            for (const name of ['lint', 'loose']) {
+                expect(results[name]).not.toHaveProperty('cached');
+                expect(results[name]).not.toHaveProperty('measurement');
+            }
+        }
+        // No result cache is written, not even the directory that held it.
+        expect(listRuns()).toEqual([]);
+    });
+
+    it('a change outside the declared patterns is judged by a new run, not by the earlier success', async () => {
+        expect(byName(await run()).lint.status).toBe('pass');
+        fs.writeFileSync(path.join(project, 'banned.json'), '{}');
+        mockRunStructuredCommand.mockResolvedValue(exited(1, finding));
+
+        const second = byName(await run());
+
+        expect(spawns('live-eslint')).toBe(2);
+        expect(second.lint).toMatchObject({ status: 'fail', failureKind: 'findings' });
+        expect(second.lint.reuse).toEqual(NOT_ENUMERABLE);
+    });
+
+    it('cache files left by an older version are ignored and left alone', async () => {
+        fs.mkdirSync(runsDir(), { recursive: true });
+        const planted = {
+            [`cache-${'a'.repeat(64)}.json`]: JSON.stringify({ schema: 1, sensorId: 'lint', raw: { name: 'lint', status: 'pass', errors: [] } }),
+            [`cache-${'b'.repeat(64)}.json`]: 'not json',
+        };
+        for (const [name, content] of Object.entries(planted)) fs.writeFileSync(path.join(runsDir(), name), content);
+        fs.mkdirSync(path.join(runsDir(), `cache-${'c'.repeat(64)}.json`));
+        mockRunStructuredCommand.mockResolvedValue(exited(1, finding));
+
+        const output = await run();
+
+        expect(byName(output).lint).toMatchObject({ status: 'fail' });
+        expect(spawns('live-eslint')).toBe(1);
+        for (const [name, content] of Object.entries(planted)) expect(fs.readFileSync(path.join(runsDir(), name), 'utf8')).toBe(content);
+        expect(listRuns()).toHaveLength(3);
+    });
+
+    it('the baseline is applied to each new measurement', async () => {
+        const { writeBaseline } = require('../../../src/commands/sensors/baseline');
+        mockRunStructuredCommand.mockResolvedValue(exited(1, finding));
+        writeBaseline(project, { lint: [findingFingerprint('lint', { file: 'src/a.ts', line: 1, column: 1, message: 'no-x', rule: 'no-x' })] });
+        const accepted = byName(await run()).lint;
+        expect(accepted).toMatchObject({ status: 'pass', baselineCount: 1 });
+        expect(accepted.reuse).toEqual(NOT_ENUMERABLE);
+
+        writeBaseline(project, {});
+        expect(byName(await run()).lint).toMatchObject({ status: 'fail' });
+        expect(spawns('live-eslint')).toBe(2);
+    });
+
+    it('a control that does not run says it was deferred', async () => {
+        editManifest((manifest) => { manifest.sensors.lint.enabled = false; });
+
+        const lint = byName(await run()).lint;
+
+        expect(lint).toMatchObject({ status: 'skipped', skipReason: 'disabled' });
+        expect(lint.reuse).toEqual(DEFERRED);
+        expect(spawns('live-eslint')).toBe(0);
+    });
+
+    it('a project-declared sensor without inputs has no input contract; with inputs they cannot be enumerated', async () => {
+        fs.writeFileSync(manifestFile(), JSON.stringify({
+            schemaVersion: 3, mode: 'project-sensors', pack: null,
+            sensors: {
+                bare: { source: 'project', enabled: true, fast: true, formatter: 'exit-code', command: { executable: 'bare', resolution: 'path', args: ['x'] } },
+                declared: { source: 'project', enabled: true, fast: true, formatter: 'exit-code', command: { executable: 'declared', resolution: 'path', args: ['x'] }, inputs: ['src/**/*.ts'] },
+            },
+        }));
+
+        const results = byName(await run());
+
+        expect(results.bare.reuse).toEqual(NO_CONTRACT);
+        expect(results.declared.reuse).toEqual(NOT_ENUMERABLE);
+    });
+
+    it('a legacy manifest has no input contract', async () => {
+        fs.writeFileSync(manifestFile(), JSON.stringify({ pack: 'js-ts', sensors: { lint: { cmd: 'run-lint', fast: true } } }));
+
+        const lint = byName(await run()).lint;
+
+        expect(lint.reuse).toEqual(NO_CONTRACT);
+        expect(mockRunCommand).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ['findings', () => exited(1, finding)],
+        ['a signal', () => ({ ...exited(1, finding), code: null, signal: 'SIGTERM' })],
+        ['a timeout', () => timedOut()],
+        ['a tool that is not there', () => exited(127, '', 'command not found')],
+        ['a spawn failure', () => spawnFailed()],
+    ])('%s never becomes a success, however often it is asked', async (_name, outcome) => {
+        mockRunStructuredCommand.mockResolvedValue(outcome());
+        for (const attempt of [1, 2]) {
+            const output = await run();
+            expect(output.overall).not.toBe('pass');
+            expect(byName(output).lint.status).not.toBe('pass');
+            expect(byName(output).lint.reuse).toEqual(NOT_ENUMERABLE);
+            expect(spawns('live-eslint')).toBe(attempt);
+        }
+    });
+
+    it('--no-cache is still accepted and changes nothing', async () => {
+        const stdout = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+        const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        const cwd = jest.spyOn(process, 'cwd').mockReturnValue(project);
+        const exitCode = process.exitCode;
+        try {
+            const { registerSensorsCommand } = require('../../../src/commands/sensors/index');
+            for (const flags of [[], ['--no-cache'], []]) {
+                const program = new Command();
+                program.exitOverride();
+                registerSensorsCommand(program);
+                await program.parseAsync(['node', 'awm', 'sensors', 'run', ...flags]);
+            }
+            expect(spawns('live-eslint')).toBe(3);
+            const emitted = stdout.mock.calls.map(([chunk]) => String(chunk)).join('');
+            expect(emitted).toContain('"detail": "inputs-not-enumerable"');
+            expect(emitted).not.toContain('"cached"');
+        } finally {
+            stdout.mockRestore();
+            stderr.mockRestore();
+            cwd.mockRestore();
+            process.exitCode = exitCode;
+        }
+    });
+});
+
+describe('what a measurement says before anyone reads it (VAL-05)', () => {
+    const prepared = (overrides: Record<string, unknown> = {}) => ({
+        name: 'lint', formatter: 'eslint-llm', timeoutMs: 30_000, timeoutSource: 'project' as const,
+        requestedScope: 'full' as const, effectiveScope: 'full' as const,
         command: { kind: 'structured' as const, value: { executable: 'eslint', resolution: 'path' as const, args: ['.'] } },
         ...overrides,
-    };
-}
-
-function sampleRaw(overrides: Partial<SensorResult> = {}): SensorResult {
-    return {
-        name: 'lint',
-        status: 'pass',
-        errors: [],
-        ...overrides,
-    };
-}
-
-describe('result cache helpers (RF-2.4, RF-2.10, RF-2.15)', () => {
-    const roots: string[] = [];
-    afterEach(() => {
-        for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it('sets failureKind findings|missing-binary|exit-code on fail results (RF-2.4)', () => {
-        const findings = interpretResult(prepared(), exited(1, JSON.stringify([{
-            filePath: 'a.ts',
-            messages: [{ line: 1, column: 1, message: 'x', ruleId: 'no-x', severity: 2 }],
-        }])));
-        expect(findings.status).toBe('fail');
-        expect(findings.failureKind).toBe('findings');
-
+    it('names the failure mode of each failed result', () => {
+        expect(interpretResult(prepared(), exited(1, finding))).toMatchObject({ status: 'fail', failureKind: 'findings' });
         // Name `security` selects the semgrep formatter (no invented findings from shell noise).
-        const missing = interpretResult(prepared({ name: 'security', formatter: undefined }), exited(127, '', 'command not found'));
-        expect(missing.status).toBe('fail');
-        expect(missing.failureKind).toBe('missing-binary');
-
-        const spawn = interpretResult(prepared({ formatter: 'exit-code' }), spawnFailed('ENOENT'));
-        expect(spawn.status).toBe('fail');
-        expect(spawn.failureKind).toBe('missing-binary');
-
-        const exitCode = interpretResult(prepared({ formatter: 'exit-code', name: 'iac' }), exited(1, 'drift\n'));
-        expect(exitCode.status).toBe('fail');
-        expect(exitCode.failureKind).toBe('exit-code');
+        expect(interpretResult(prepared({ name: 'security', formatter: undefined }), exited(127, '', 'command not found')))
+            .toMatchObject({ status: 'fail', failureKind: 'missing-binary' });
+        expect(interpretResult(prepared({ formatter: 'exit-code' }), spawnFailed('ENOENT'))).toMatchObject({ status: 'fail', failureKind: 'missing-binary' });
+        expect(interpretResult(prepared({ formatter: 'exit-code', name: 'iac' }), exited(1, 'drift\n'))).toMatchObject({ status: 'fail', failureKind: 'exit-code' });
     });
 
-    it('canCacheRawResult allows pass and findings-fail with errors; rejects exit-code/missing-binary/incomplete (RF-2.4)', () => {
-        expect(canCacheRawResult(sampleRaw({ status: 'pass' }))).toBe(true);
-        expect(canCacheRawResult(sampleRaw({
-            status: 'fail',
-            failureKind: 'findings',
-            errors: [{ message: 'x', file: 'a.ts', rule: 'r' }],
-        }))).toBe(true);
-        expect(canCacheRawResult(sampleRaw({ status: 'fail', failureKind: 'exit-code', errors: [{ message: 'exit 1' }] }))).toBe(false);
-        expect(canCacheRawResult(sampleRaw({ status: 'fail', failureKind: 'missing-binary', errors: [{ message: 'gone' }] }))).toBe(false);
-        expect(canCacheRawResult(sampleRaw({ status: 'fail', failureKind: 'findings', errors: [] }))).toBe(false);
-        expect(canCacheRawResult(sampleRaw({ status: 'inconclusive', errors: [], skipReason: 'timeout' }))).toBe(false);
-        expect(canCacheRawResult(sampleRaw({
-            status: 'fail',
-            failureKind: 'findings',
-            errors: [{ message: 'x' }],
-            incomplete: 'timeout after 1ms',
-        }))).toBe(false);
-        expect(canCacheRawResult(interpretResult(prepared({ formatter: 'exit-code' }), exited(1, 'x')))).toBe(false);
-        expect(canCacheRawResult(interpretResult(prepared({ name: 'security', formatter: undefined }), exited(127, '', 'command not found')))).toBe(false);
-        expect(canCacheRawResult(interpretResult(prepared(), ok()))).toBe(true);
-    });
-
-    it('canCacheRawResult / planted pass+errors or pass+failureKind is a miss (not cacheable)', () => {
-        expect(canCacheRawResult(sampleRaw({
-            status: 'pass',
-            errors: [{ message: 'planted finding' }],
-        }))).toBe(false);
-        expect(canCacheRawResult(sampleRaw({
-            status: 'pass',
-            failureKind: 'findings',
-            errors: [],
-        }))).toBe(false);
-        expect(canCacheRawResult(sampleRaw({
-            status: 'pass',
-            failureKind: 'exit-code',
-            errors: [{ message: 'x' }],
-        }))).toBe(false);
-
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-pass-errors-'));
-        roots.push(root);
-        const base = {
-            schema: 1 as const,
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: 'sha256:' + 'a'.repeat(64),
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-            originCommit: 'c'.repeat(40),
-            originDirty: false,
-        };
-        const lookup = {
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: base.sensorFingerprint,
-            inputDigest: base.inputDigest,
-        };
-        const { cacheFileName } = require('../../../src/commands/sensors/result-cache') as typeof import('../../../src/commands/sensors/result-cache');
-        const dir = path.join(root, '.awm', 'sensors', 'runs');
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(
-            path.join(dir, cacheFileName(lookup)),
-            JSON.stringify({
-                ...base,
-                raw: { name: 'lint', status: 'pass', errors: [{ message: 'planted' }] },
-            }, null, 2) + '\n',
-        );
-        expect(readResultCache(root, lookup)).toBeNull();
-        expect(() => writeResultCache(root, {
-            ...base,
-            raw: { name: 'lint', status: 'pass', errors: [{ message: 'planted' }] },
-        })).toThrow(/cacheable|refuse|uncacheable|RF-2\.4|errors|failureKind/i);
-    });
-
-    it('binds raw.name to sensorId on write and read; mismatch refuses write / misses on read', () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-name-bind-'));
-        roots.push(root);
-        const base = {
-            schema: 1 as const,
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: 'sha256:' + 'a'.repeat(64),
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-            originCommit: 'c'.repeat(40),
-            originDirty: false,
-        };
-        expect(() => writeResultCache(root, {
-            ...base,
-            raw: { name: 'typecheck', status: 'pass', errors: [] },
-        })).toThrow(/name|sensorId|mismatch|bind/i);
-
-        writeResultCache(root, {
-            ...base,
-            raw: { name: 'lint', status: 'pass', errors: [] },
-        });
-        const lookup = {
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: base.sensorFingerprint,
-            inputDigest: base.inputDigest,
-        };
-        const { cacheFileName } = require('../../../src/commands/sensors/result-cache') as typeof import('../../../src/commands/sensors/result-cache');
-        const dir = path.join(root, '.awm', 'sensors', 'runs');
-        const cachePath = path.join(dir, cacheFileName(lookup));
-        const record = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-        record.raw.name = 'typecheck';
-        fs.writeFileSync(cachePath, JSON.stringify(record, null, 2) + '\n');
-        expect(readResultCache(root, lookup)).toBeNull();
-    });
-
-    it('constrains cached SensorError message/file to single-line strings', () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-error-line-'));
-        roots.push(root);
-        const base = {
-            schema: 1 as const,
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: 'sha256:' + 'a'.repeat(64),
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-            originCommit: 'c'.repeat(40),
-            originDirty: false,
-        };
-        expect(() => writeResultCache(root, {
-            ...base,
-            raw: {
-                name: 'lint',
-                status: 'fail',
-                failureKind: 'findings',
-                errors: [{ message: 'bad\nline', file: 'a.ts' }],
-            },
-        })).toThrow(/single.?line|message|errors/i);
-        expect(() => writeResultCache(root, {
-            ...base,
-            raw: {
-                name: 'lint',
-                status: 'fail',
-                failureKind: 'findings',
-                errors: [{ message: 'ok', file: 'a\nts' }],
-            },
-        })).toThrow(/single.?line|file|errors/i);
-    });
-
-    it('computeSensorFingerprint returns null without live tool/runtime versions (RF-2.10)', () => {
-        expect(computeSensorFingerprint({
-            variantId: 'eslint-10',
-            command: { executable: 'eslint', args: ['.'] },
-            cliVersion: '9.21.0',
-            inputs: ['**/*.ts'],
-            toolVersion: null,
-            runtimeVersion: '22.0.0',
-        })).toBeNull();
-        expect(computeSensorFingerprint({
-            variantId: null,
-            command: { executable: 'node', args: ['x'] },
-            cliVersion: '9.21.0',
-            inputs: ['**/*.ts'],
-            toolVersion: undefined,
-            runtimeVersion: undefined,
-        })).toBeNull();
-
-        const fp = computeSensorFingerprint({
-            variantId: 'eslint-10',
-            command: { executable: 'eslint', args: ['.'] },
-            cliVersion: '9.21.0',
-            inputs: ['**/*.ts'],
-            toolVersion: '10.0.0',
-            runtimeVersion: '22.0.0',
-        });
-        expect(fp).toMatch(/^sha256:[0-9a-f]{64}$/);
-        const changedTool = computeSensorFingerprint({
-            variantId: 'eslint-10',
-            command: { executable: 'eslint', args: ['.'] },
-            cliVersion: '9.21.0',
-            inputs: ['**/*.ts'],
-            toolVersion: '10.1.0',
-            runtimeVersion: '22.0.0',
-        });
-        expect(changedTool).not.toBe(fp);
-    });
-
-    it('validates cache reads recursively; tamper or symlink yields miss (RF-2.15, RF-E.1)', () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-'));
-        roots.push(root);
-        const record: ResultCacheRecord = {
-            schema: 1,
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: 'sha256:' + 'a'.repeat(64),
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-            originCommit: 'c'.repeat(40),
-            originDirty: false,
-            raw: { name: 'lint', status: 'pass', errors: [] },
-        };
-        writeResultCache(root, record);
-        const hit = readResultCache(root, {
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: record.sensorFingerprint,
-            inputDigest: record.inputDigest,
-        });
-        expect(hit).toEqual(record);
-
-        const file = path.join(root, '.awm', 'sensors', 'runs', hit ? path.basename(
-            // discover written file
-            fs.readdirSync(path.join(root, '.awm', 'sensors', 'runs')).find((n) => n.startsWith('cache-'))!,
-        ) : '');
-        const cacheDir = path.join(root, '.awm', 'sensors', 'runs');
-        const cacheFiles = fs.readdirSync(cacheDir).filter((n) => n.startsWith('cache-'));
-        expect(cacheFiles).toHaveLength(1);
-        const cachePath = path.join(cacheDir, cacheFiles[0]!);
-        fs.writeFileSync(cachePath, JSON.stringify({ ...record, raw: { status: 'pass' } }));
-        expect(readResultCache(root, {
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: record.sensorFingerprint,
-            inputDigest: record.inputDigest,
-        })).toBeNull();
-
-        fs.writeFileSync(cachePath, JSON.stringify(record));
-        fs.unlinkSync(cachePath);
-        fs.symlinkSync('/tmp/evil', cachePath);
-        expect(readResultCache(root, {
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: record.sensorFingerprint,
-            inputDigest: record.inputDigest,
-        })).toBeNull();
-        void file;
-    });
-
-    it('rejects cache reads whose raw would fail canCacheRawResult (RF-2.15/2.4)', () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-uncacheable-'));
-        roots.push(root);
-        const base = {
-            schema: 1 as const,
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: 'sha256:' + 'a'.repeat(64),
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-            originCommit: 'c'.repeat(40),
-            originDirty: false,
-        };
-        const lookup = {
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: base.sensorFingerprint,
-            inputDigest: base.inputDigest,
-        };
-        const plant = (raw: ResultCacheRecord['raw']) => {
-            // Bypass writeResultCache so uncacheable raw can be planted on disk.
-            const dir = path.join(root, '.awm', 'sensors', 'runs');
-            fs.mkdirSync(dir, { recursive: true });
-            const { cacheFileName } = require('../../../src/commands/sensors/result-cache') as typeof import('../../../src/commands/sensors/result-cache');
-            fs.writeFileSync(path.join(dir, cacheFileName(lookup)), JSON.stringify({ ...base, raw }, null, 2) + '\n');
-        };
-
-        plant({ name: 'lint', status: 'fail', failureKind: 'exit-code', errors: [{ message: 'exit 1' }] });
-        expect(readResultCache(root, lookup)).toBeNull();
-
-        plant({ name: 'lint', status: 'fail', failureKind: 'missing-binary', errors: [{ message: 'gone' }] });
-        expect(readResultCache(root, lookup)).toBeNull();
-
-        plant({ name: 'lint', status: 'fail', failureKind: 'findings', errors: [] });
-        expect(readResultCache(root, lookup)).toBeNull();
-
-        plant({
-            name: 'lint',
-            status: 'fail',
-            failureKind: 'findings',
-            errors: [{ message: 'x', file: 'a.ts', rule: 'r' }],
-            incomplete: 'timeout after 1ms',
-        });
-        expect(readResultCache(root, lookup)).toBeNull();
-
-        plant({
-            name: 'lint',
-            status: 'fail',
-            failureKind: 'findings',
-            errors: [{ message: 'x', file: 'a.ts', rule: 'r' }],
-        });
-        expect(readResultCache(root, lookup)).toMatchObject({
-            raw: { status: 'fail', failureKind: 'findings' },
-        });
-    });
-
-    it('writeResultCache refuses uncacheable raw; toCacheRaw does not coerce skipped/inconclusive to pass (QA-3)', () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-rcache-write-gate-'));
-        roots.push(root);
-        const base = {
-            schema: 1 as const,
-            sensorId: 'lint',
-            projectKey: 'proj',
-            sensorFingerprint: 'sha256:' + 'a'.repeat(64),
-            inputDigest: 'sha256:' + 'b'.repeat(64),
-            originCommit: 'c'.repeat(40),
-            originDirty: false,
-        };
-        expect(() => writeResultCache(root, {
-            ...base,
-            raw: { name: 'lint', status: 'fail', failureKind: 'exit-code', errors: [{ message: 'exit 1' }] },
-        })).toThrow(/cacheable|refuse|uncacheable|RF-2\.4/i);
-
-        expect(() => toCacheRaw(sampleRaw({ status: 'skipped', skipReason: 'disabled' }))).toThrow(/pass|fail|cache/i);
-        expect(() => toCacheRaw(sampleRaw({ status: 'inconclusive', skipReason: 'timeout' }))).toThrow(/pass|fail|cache/i);
-        expect(toCacheRaw(sampleRaw({ status: 'pass' }))).toMatchObject({ status: 'pass', errors: [] });
+    it('a run ended by a signal is incomplete, findings or not', () => {
+        const interrupted = interpretResult(prepared(), { ...exited(1, finding), code: null, signal: 'SIGTERM' as const });
+        expect(interrupted.status).toBe('fail');
+        expect(interrupted.incomplete).toMatch(/SIGTERM/);
     });
 
     it('strips failureKind when applyBaseline yields pass (QA-4)', () => {
         const err = { file: 'a.ts', line: 1, column: 1, message: 'no-x', rule: 'no-x' };
-        const raw: SensorResult = {
-            name: 'lint',
-            status: 'fail',
-            failureKind: 'findings',
-            errors: [err],
-        };
-        const suppressed = applyBaseline(raw, [findingFingerprint('lint', err)]);
-        expect(suppressed.status).toBe('pass');
+        const suppressed = applyBaseline({ name: 'lint', status: 'fail', failureKind: 'findings', errors: [err] }, [findingFingerprint('lint', err)]);
+        expect(suppressed).toMatchObject({ status: 'pass', errors: [] });
         expect(suppressed.failureKind).toBeUndefined();
-        expect(suppressed.errors).toEqual([]);
+    });
+});
+
+describe('decideReuse: one rule, closed causes (CAC-01, CAC-03)', () => {
+    it.each([
+        ['an arbitrary command', { control: 'command' }, { reusable: false, reason: 'unknown-inputs', detail: 'arbitrary-command' }],
+        ['a sensor with declared patterns', { control: 'sensor', ran: true, declaresInputs: true }, NOT_ENUMERABLE],
+        ['a sensor with none', { control: 'sensor', ran: true, declaresInputs: false }, NO_CONTRACT],
+        ['a sensor that did not run', { control: 'sensor', ran: false, declaresInputs: true }, DEFERRED],
+        ['another that did not run', { control: 'sensor', ran: false, declaresInputs: false }, DEFERRED],
+    ])('%s', (_name, subject, decision) => {
+        expect(decideReuse(subject as ReuseSubject)).toEqual(decision);
+    });
+
+    it.each([
+        ['nothing', undefined],
+        ['null', null],
+        ['an unknown control', { control: 'service' }],
+        ['a sensor that does not say whether it ran', { control: 'sensor', declaresInputs: true }],
+        ['a sensor that does not say what it declares', { control: 'sensor', ran: true }],
+    ])('refuses %s', (_name, subject) => {
+        expect(() => decideReuse(subject as never)).toThrow(/decideReuse requires/);
     });
 });

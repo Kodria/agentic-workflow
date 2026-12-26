@@ -2,7 +2,16 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { bad, expectLinearScaling, branchOff, makeHiddenSubmodule, cloneRepo, makeRepo, nonRepoDir as plainDir, spyOnGit, withEnv, type TestRepo } from './helpers';
-import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes } from '../../../src/core/changes/git';
+import crypto from 'crypto';
+import { appendRunEvents, bindRun, closeRun, openRun } from '../../../src/core/audit/binding';
+import { ownAuditDelta } from '../../../src/core/audit/read';
+import { computeCandidateContentDigest } from '../../../src/core/evidence/mechanical-run';
+import { check, makeAuditRepo, openOptions, type AuditRepo } from '../../helpers/audit-fixture';
+import { LOG_SAFETY_ARGS, isSafeRef, isSafeRevision, resolveBaseCommit, mergeBase, isAncestor, changedFiles, addedFilesUnder, isCommittedClean, isDirtyOutside, repoRoot, headSha, identityFromUrl, repoIdentity, runGit, trimSlashes, commonGitDir, currentBranch, listWorktreeRoots } from '../../../src/core/changes/git';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { makeSealedRepo, type SealedRepo } from '../../helpers/native-fixture';
+import { approvalDigest, type Approval } from '../../../src/core/evidence/approval-record';
+import { captureWorktree } from '../../../src/core/evidence/worktree-manifest';
 
 const ANY_DIR = os.tmpdir();
 const NOT_STRINGS = [undefined, null, 7, {}, ['main'], true];
@@ -505,5 +514,350 @@ describe('git functions in a repository', () => {
             expect(isDirtyOutside(repo.root, ['docs/changes'])).toBe(false);
             expect(isDirtyOutside(repo.root, [])).toBe(true);
         });
+    });
+});
+
+describe('worktree identity helpers for audit custody', () => {
+    let repo: TestRepo; let parent: string;
+    beforeEach(() => { repo = makeRepo(); parent = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'awm-linked-'))); });
+    afterEach(() => { fs.rmSync(parent, { recursive: true, force: true }); repo.cleanup(); });
+
+    test('a linked worktree shares the common dir, is listed, and a detached HEAD has no branch', () => {
+        const linked = path.join(parent, 'wt');
+        repo.git('worktree', 'add', '-q', '-b', 'feat/x', linked);
+        fs.mkdirSync(path.join(linked, 'sub'));
+        expect(commonGitDir(repo.root)).toBe(path.join(repo.root, '.git'));
+        expect(commonGitDir(path.join(linked, 'sub'))).toBe(path.join(repo.root, '.git'));
+        expect(listWorktreeRoots(repo.root)?.map((dir) => fs.realpathSync.native(dir)).sort()).toEqual([repo.root, fs.realpathSync.native(linked)].sort());
+        expect(currentBranch(linked)).toBe('feat/x');
+        repo.git('-C', linked, 'checkout', '-q', '--detach');
+        expect(currentBranch(linked)).toBeNull();
+        expect(commonGitDir(parent)).toBeNull();
+        expect(listWorktreeRoots(parent)).toBeNull();
+    });
+
+    test('the audit file is ordinary repository content: it counts as dirty, no directory is excluded', () => {
+        fs.mkdirSync(path.join(repo.root, 'docs', 'awm', 'audit'), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, 'docs', 'awm', 'audit', 'x.jsonl'), '{}\n');
+        expect(isDirtyOutside(repo.root, [])).toBe(true);
+    });
+});
+
+// S9 (design 9): only the delta the writer of the current run can attribute to itself stops counting as a change.
+describe('the appends of the current run are not a change of the tree', () => {
+    let repo: AuditRepo;
+    let runId: string;
+    const begin = (): string => {
+        const opened = openRun(repo.root, openOptions()).runId;
+        bindRun(repo.root, opened, '.');
+        repo.git('add', '-A');
+        repo.git('commit', '-q', '-m', 'docs: audit');
+        return opened;
+    };
+    beforeEach(() => { repo = makeAuditRepo(); runId = begin(); });
+    afterEach(() => { repo.cleanup(); });
+
+    const file = (id = runId): string => path.join(repo.root, 'docs', 'awm', 'audit', `${id}.jsonl`);
+    const relative = (id = runId): string => `docs/awm/audit/${id}.jsonl`;
+    const write = (name: string, content: string): void => {
+        fs.mkdirSync(path.dirname(path.join(repo.root, name)), { recursive: true });
+        fs.writeFileSync(path.join(repo.root, name), content);
+    };
+    const append = (): unknown => appendRunEvents(repo.root, runId, 'cli', [check(crypto.randomUUID())]);
+    const dirty = (): boolean => {
+        const own = ownAuditDelta(repo.root);
+        return isDirtyOutside(repo.root, own === null ? [] : [own]);
+    };
+
+    it('discounts the file of the run that holds this checkout while it is what the writer wrote', () => {
+        append();
+        expect(ownAuditDelta(repo.root)).toBe(relative());
+        expect(isDirtyOutside(repo.root, [])).toBe(true);
+        expect(dirty()).toBe(false);
+    });
+
+    it('keeps a foreign change next to it', () => {
+        append();
+        write('src/other.ts', 'export const other = 1;\n');
+        expect(dirty()).toBe(true);
+    });
+
+    it('discounts nothing once a line was edited by hand', () => {
+        append();
+        fs.appendFileSync(file(), '{"foreign":true}\n');
+        expect(ownAuditDelta(repo.root)).toBeNull();
+        expect(dirty()).toBe(true);
+    });
+
+    it('discounts nothing when the committed or staged content is not the writer content', () => {
+        const written = fs.readFileSync(file(), 'utf8');
+        fs.appendFileSync(file(), '{"foreign":true}\n');
+        repo.git('add', '-A');
+        fs.writeFileSync(file(), written);
+        expect(ownAuditDelta(repo.root)).toBeNull();
+        repo.git('commit', '-q', '-m', 'docs: tampered');
+        expect(ownAuditDelta(repo.root)).toBeNull();
+    });
+
+    it('never discounts the file of another run', () => {
+        const earlier = runId;
+        closeRun(repo.root, earlier);
+        runId = begin();
+        append();
+        expect(ownAuditDelta(repo.root)).toBe(relative());
+        fs.appendFileSync(file(earlier), '{"foreign":true}\n');
+        expect(dirty()).toBe(true);
+    });
+
+    it('a mechanical candidate digest ignores those appends and nothing else', () => {
+        write('src/app.ts', 'export const app = 1;\n');
+        const before = computeCandidateContentDigest(repo.root);
+        append();
+        expect(computeCandidateContentDigest(repo.root)).toBe(before);
+        write('src/app.ts', 'export const app = 2;\n');
+        expect(computeCandidateContentDigest(repo.root)).not.toBe(before);
+    });
+});
+
+const posixTest = process.platform === 'win32' ? it.skip : it;
+
+// S9 (VAL-13): around the seal nothing but the closed inventory counts as the same delivery.
+/** What a case-insensitive file system does after a rename: the old spelling still opens, the listing shows the new one. */
+function listedInUpperCase(directory: string, name: string): jest.SpyInstance {
+    const real = fs.readdirSync as (...a: unknown[]) => unknown[];
+    return jest.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+        const names = real(target, ...rest);
+        return path.resolve(String(target)) === path.resolve(directory) ? names.map((entry) => (entry === name ? name.toUpperCase() : entry)) : names;
+    }) as never);
+}
+
+describe('bypass delta: what already existed at the seal, and what the project ignores', () => {
+    let repo: SealedRepo;
+    afterEach(() => { repo.cleanup(); });
+    const delivery = () => verifyDelivery(repo.root, repo.runId);
+
+    it('admits files the sealed rules ignore, and files that were already there', () => {
+        repo = makeSealedRepo({
+            files: { '.gitignore': 'coverage/\n*.log\n' },
+            beforeSeal: (built) => {
+                built.put('.git/info/exclude', 'local/\n');
+                built.put('local/notes.txt', 'mine\n');
+            },
+        });
+
+        repo.put('coverage/lcov.info', 'x\n');
+        repo.put('src/debug.log', 'x\n');
+        repo.put('logs/run.log', 'x\n');
+
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+        repo.put('logs/run.sh', 'x\n');
+        expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    // A directory listed as untracked only for what it held is not an ignored directory.
+    it.each([
+        ['beside an ignored log', 'src/gen/evil.js'],
+        ['beside locally ignored settings', '.claude/settings.json'],
+        ['in a new folder under them', '.claude/hooks/start.js'],
+        ['under a directory only a local file ignores', 'local/more.txt'],
+    ])('stops at a new file %s', (_name, file) => {
+        repo = makeSealedRepo({
+            files: { '.gitignore': '*.log\n' },
+            beforeSeal: (built) => {
+                built.put('.git/info/exclude', '**/.claude/settings.local.json\nlocal/\n');
+                built.put('src/gen/build.log', 'x\n');
+                built.put('.claude/settings.local.json', '{}\n');
+                built.put('local/notes.txt', 'mine\n');
+            },
+        });
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+
+        repo.put(file, 'x\n');
+
+        expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    // Git re-includes a file under `out/**`: the directory is not ignored, only what matches in it.
+    it.each([['was already there at the seal', true], ['only appears afterwards', false]])(
+        'judges file by file a directory that %s and that only a content pattern covers', (_name, sealed) => {
+            repo = makeSealedRepo({
+                files: { '.gitignore': 'out/**\n!out/keep.js\n**/cache/**\ndist/\n' },
+                beforeSeal: (built) => {
+                    if (sealed) built.put('out/build.js', 'x\n');
+                    built.put('dist/app.js', 'x\n');
+                },
+            });
+            repo.put('out/other.js', 'x\n');
+            repo.put('pkg/cache/a.bin', 'x\n');
+            repo.put('dist/more.js', 'x\n');
+            expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+
+            repo.put('out/keep.js', 'x\n');
+
+            expect(delivery().reasons).toEqual(['technical-change']);
+        });
+
+    it('names the paths behind each reason, a bounded number of them, and what to do', () => {
+        repo = makeSealedRepo();
+        repo.put('docs/awm/workflow.json', '{}\n');
+        for (let index = 10; index < 24; index++) repo.put(`src/new-${index}.ts`, 'x\n');
+
+        const { details } = delivery();
+
+        const technical = details.find(({ reason }) => reason === 'technical-change')!;
+        expect(technical.paths).toHaveLength(10);
+        expect(technical.paths[0]).toBe('docs/awm/workflow.json');
+        expect(technical.omitted).toBe(5);
+        expect(technical.next).toContain(`awm cycle reopen --run ${repo.runId}`);
+        expect(details.map(({ reason }) => reason)).toEqual(delivery().reasons);
+    });
+
+    it('hands check-ignore its paths on stdin and never reads a failure as nothing ignored', () => {
+        repo = makeSealedRepo({ files: { '.gitignore': '*.log\n' } });
+        repo.put('run.log', 'x\n');
+        // A name Git would take for pathspec magic; Windows cannot hold it.
+        if (process.platform !== 'win32') repo.put(':odd.log', 'x\n');
+        const spy = spyOnGit();
+        try {
+            expect(delivery()).toMatchObject({ canDeliver: true });
+            const asked = spy.calls.filter((args) => args.includes('check-ignore'));
+            expect(asked.length).toBeGreaterThan(0);
+            for (const args of asked) expect(args.slice(args.indexOf('check-ignore'))).toEqual(['check-ignore', '--no-index', '--stdin', '-z']);
+        } finally { spy.restore(); }
+
+        const failing = spyOnGit((args) => { if (args.includes('check-ignore')) throw Object.assign(new Error('spawn'), { code: 'E2BIG' }); });
+        try {
+            expect(delivery().reasons).toEqual(['git-unavailable']);
+        } finally { failing.restore(); }
+    });
+
+    it.each([['a file', 'src', 'app.ts'], ['a folder', '.', 'src']])('stops at %s renamed only in case', (_name, parent, name) => {
+        repo = makeSealedRepo();
+        expect(delivery()).toMatchObject({ canDeliver: true });
+        const spy = listedInUpperCase(path.join(repo.root, parent), name);
+        try {
+            expect(delivery().reasons).toEqual(['forbidden-change']);
+        } finally { spy.mockRestore(); }
+    });
+
+    // Absent from the sealed checkout, so nothing was recorded for it: appearing under another case is still a change.
+    it('does not skip a file that appears after the seal under another case', () => {
+        repo = makeSealedRepo({
+            beforeSeal: (built) => {
+                built.git('update-index', '--skip-worktree', 'src/app.ts');
+                fs.rmSync(path.join(built.root, 'src', 'app.ts'));
+            },
+        });
+        repo.put('src/app.ts', 'export const app = 2;\n');
+        const spy = listedInUpperCase(path.join(repo.root, 'src'), 'app.ts');
+        try {
+            const { reasons, details } = delivery();
+            expect(reasons).toEqual(['forbidden-change']);
+            expect(details[0]).toMatchObject({ paths: ['src/app.ts'], next: expect.stringContaining('differs only in case') });
+        } finally { spy.mockRestore(); }
+    });
+
+    posixTest('stops at an executable bit removed after the seal', () => {
+        repo = makeSealedRepo({
+            files: { 'bin/run.sh': '#!/bin/sh\n' },
+            beforeSeal: (built) => {
+                fs.chmodSync(path.join(built.root, 'bin/run.sh'), 0o755);
+                built.git('update-index', '--chmod=+x', 'bin/run.sh');
+                built.git('commit', '-q', '-m', 'chore: executable');
+            },
+        });
+        expect(delivery()).toMatchObject({ canDeliver: true });
+
+        fs.chmodSync(path.join(repo.root, 'bin/run.sh'), 0o644);
+
+        expect(delivery().reasons).toEqual(['forbidden-change']);
+    });
+
+    /** A sealed candidate whose `bin/run.sh` is executable on disk and in the commit. */
+    const sealedExecutable = (beforeSeal: (built: ReturnType<typeof makeSealedRepo>) => void = () => undefined) => makeSealedRepo({
+        files: { 'bin/run.sh': '#!/bin/sh\n' },
+        beforeSeal: (built) => {
+            fs.chmodSync(path.join(built.root, 'bin/run.sh'), 0o755);
+            built.git('update-index', '--chmod=+x', 'bin/run.sh');
+            built.git('commit', '-q', '-m', 'chore: executable');
+            beforeSeal(built);
+        },
+    });
+
+    // Git records the owner's execute bit: group and others alone do not keep a file executable.
+    posixTest('stops at the owner losing the execute permission while others keep it', () => {
+        repo = sealedExecutable();
+
+        fs.chmodSync(path.join(repo.root, 'bin/run.sh'), 0o655);
+
+        expect(delivery().reasons).toEqual(['forbidden-change']);
+    });
+
+    posixTest('stops at a file left out before the seal that comes back without its execute permission', () => {
+        repo = sealedExecutable((built) => {
+            built.git('update-index', '--skip-worktree', 'bin/run.sh');
+            fs.rmSync(path.join(built.root, 'bin/run.sh'));
+        });
+        expect(delivery()).toMatchObject({ canDeliver: true });
+
+        fs.writeFileSync(path.join(repo.root, 'bin/run.sh'), '#!/bin/sh\n', { mode: 0o644 });
+
+        expect(delivery().reasons).toEqual(['forbidden-change']);
+    });
+
+    it('admits a tracked file that the checkout left out before the seal', () => {
+        repo = makeSealedRepo({
+            beforeSeal: (built) => {
+                built.git('update-index', '--skip-worktree', 'src/app.ts');
+                fs.rmSync(path.join(built.root, 'src/app.ts'));
+            },
+        });
+
+        expect(delivery()).toMatchObject({ canDeliver: true, reasons: [] });
+    });
+
+    it('seals the candidate that remains after the authorized removal of design artifacts', () => {
+        const design = ['.stitch/designs/home.html', '.stitch/designs/home.png'];
+        repo = makeSealedRepo({
+            files: Object.fromEntries(design.map((file) => [file, 'x\n'])),
+            beforeSeal: (built) => {
+                built.git('rm', '-q', ...design);
+                built.git('commit', '-q', '-m', 'chore: remove the integrated screen artifacts');
+            },
+        });
+
+        expect(delivery()).toMatchObject({ approved: true, canDeliver: true, commit: repo.git('rev-parse', 'HEAD') });
+        repo.put(design[0], 'back\n');
+        expect(delivery().reasons).toEqual(['technical-change']);
+    });
+
+    // The manifest is what the disk is compared with: one that describes the edit would deliver it.
+    it('does not believe a worktree manifest rewritten to describe an edit made after the seal', () => {
+        repo = makeSealedRepo();
+        const manifest = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'worktree.json');
+        repo.put('src/app.ts', 'export const app = 2;\n');
+        expect(delivery().reasons).toEqual(['technical-change']);
+
+        fs.writeFileSync(manifest, `${JSON.stringify(captureWorktree(repo.root, repo.git('rev-parse', 'HEAD'), `docs/awm/audit/${repo.runId}.jsonl`))}\n`);
+
+        expect(delivery()).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-lost'] });
+    });
+
+    it('refuses the seal of another checkout and one whose policy digest is not the sealed one', () => {
+        repo = makeSealedRepo();
+        const approvalFile = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'approval.json');
+        const original = fs.readFileSync(approvalFile, 'utf8');
+        const altered = (change: Partial<Approval>): void => {
+            const { digest: _sealed, ...body } = { ...JSON.parse(original) as Approval, ...change };
+            fs.writeFileSync(approvalFile, `${JSON.stringify({ ...body, digest: approvalDigest(body) })}\n`);
+        };
+
+        altered({ rootDigest: `sha256:${'0'.repeat(64)}` });
+        expect(delivery()).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-foreign-checkout'] });
+        altered({ policyDigest: `sha256:${'0'.repeat(64)}` });
+        expect(delivery()).toMatchObject({ approved: true, canDeliver: false, reasons: ['policy-changed'] });
+        fs.writeFileSync(approvalFile, original);
+        fs.rmSync(path.join(path.dirname(approvalFile), 'worktree.json'));
+        expect(delivery()).toMatchObject({ approved: false, canDeliver: false, reasons: ['seal-lost'] });
     });
 });

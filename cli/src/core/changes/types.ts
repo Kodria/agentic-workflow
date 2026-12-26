@@ -54,4 +54,5 @@ export interface ChangeRecord extends DerivedFields {
     provenance?: { agent?: string; model?: string; session?: string; started_at?: string; finished_at?: string };
 }
 
-export interface Diagnostic { code: string; message: string; field?: string }
+/** `remedy` es el paso siguiente de una negativa del ciclo: va entero, sin el recorte de `message`. */
+export interface Diagnostic { code: string; message: string; field?: string; remedy?: string }

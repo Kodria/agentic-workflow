@@ -5,6 +5,7 @@ import { parseJsonNoDuplicate } from './json';
 import type { CompactPlanManifest, CompactPlanV2, PlanSlice, PlanValidationReport } from './types';
 import { isObservableInode } from '../fs-identity';
 import { executionPlanDigest } from './identity';
+import { checkAuthoring } from './authoring';
 
 const START = '<!-- AWM:COMPACT-SLICES:START v1 -->';
 const END = '<!-- AWM:COMPACT-SLICES:END v1 -->';
@@ -180,7 +181,8 @@ function refs(value: unknown, known: Set<string>): boolean { return allStrings(v
 function uniqueRefs(value: unknown, known: Set<string>): boolean { return refs(value, known) && new Set(value as string[]).size === (value as string[]).length; }
 function unsafeCommand(value: string): boolean { return /[\0\r\n]|[`$]|\$\(|\$\{|[;&|<>*?\[\]{}()]/.test(value); }
 function normalizeLineEndings(text: string): string { return text.replace(/\r\n?/g, '\n'); }
-function withoutFencedCode(text: string): string {
+/** El mismo texto, línea por línea, con los bloques de código en blanco: ahí no hay estructura. */
+export function withoutFencedCode(text: string): string {
     let fence: { character: string; length: number } | undefined;
     return text.split('\n').map((line) => {
         const marker = /^(?: {0,3})(`{3,}|~{3,})/.exec(line)?.[1];
@@ -293,12 +295,15 @@ function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanVal
     const usedSources = new Set(slices.flatMap((slice) => slice.sources)); const usedCommands = new Set([...slices.flatMap((slice) => [...slice.redCommands, ...slice.greenCommands]), ...(raw.closureCommands as string[])]); if (Array.from(sourceIds).some((id) => !usedSources.has(id)) || Array.from(commandIds).some((id) => !usedCommands.has(id)) || !refs(raw.closureCommands, commandIds)) return diagnostic('PLAN_ORPHAN', 'sources and commands must be referenced');
     if (raw.requirements.length === 0 || raw.sources.length === 0 || raw.commands.length === 0 || raw.slices.length === 0 || raw.closureCommands.length === 0) return diagnostic('PLAN_SHAPE', 'manifest collections must be nonempty');
     const markdown = checkMarkdown(text, slices); if (markdown) return markdown;
+    const authoring = checkAuthoring(text, raw as unknown as CompactPlanManifest | CompactPlanV2);
+    if (authoring.state === 'invalid') return { state: 'invalid', diagnostics: [authoring.diagnostic] };
     const report: PlanValidationReport = {
         state: 'valid', schema: raw.schema,
         planDigest: crypto.createHash('sha256').update(text, 'utf8').digest('hex'),
         executionDigest: executionPlanDigest(text),
         manifest: raw as unknown as CompactPlanManifest | CompactPlanV2, executionMode: executionModeFromValidatedText(text),
         ...(dispatchMode ? { dispatchMode } : {}),
+        ...(authoring.state === 'valid' ? { authoring: authoring.version } : {}),
     };
     freezeJson(report);
     verifiedValidReports.add(report);

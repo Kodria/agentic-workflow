@@ -16,6 +16,7 @@ export type ContextIndexV1 = {
 };
 
 export type ContextKernelInspection =
-    | { state: 'legacy' }
+    /** Full context stays in use; `remedy` tells how to migrate. AWM never writes it. */
+    | { state: 'legacy'; remedy: string }
     | { state: 'valid'; schema: 1; index: ContextIndexV1; fixedBytes: number }
     | { state: 'invalid'; detail: string; remedy: string };

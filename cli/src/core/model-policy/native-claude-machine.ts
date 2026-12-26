@@ -1,5 +1,6 @@
 import { createHmac } from 'crypto';
 import { spawn } from 'child_process';
+import { programPath } from '../program-path';
 
 export type ClaudeAuthFacts = { provenance: 'claude-auth-status'; accountState: 'identified' | 'unverified'; accountScopeDigest: string | null; inferenceDispatched: false };
 export type ClaudeAuthQuery = { command: string; args: string[]; timeoutMs: number; key: Buffer };
@@ -12,7 +13,7 @@ export function queryClaudeAuthStatus(input: ClaudeAuthQuery): Promise<ClaudeAut
         || !Number.isInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30000
         || !Buffer.isBuffer(input.key) || input.key.length !== 32) throw new Error('Claude auth query is invalid');
     return new Promise((resolve, reject) => {
-        const child = spawn(input.command, input.args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+        const child = spawn(programPath(input.command), input.args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false });
         let settled = false;
         let buffer = '';
         const finish = (error?: Error, facts?: ClaudeAuthFacts): void => {

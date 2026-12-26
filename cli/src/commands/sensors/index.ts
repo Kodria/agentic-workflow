@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import pc from 'picocolors';
 import { log } from '@clack/prompts';
-import { runSensors, findManifestDir } from './run';
+import { runSensors, findManifestDir, isFrozenOmission } from './run';
 import { computeSensorStatus } from './status';
 import { installSensorHook } from './install';
 import {
@@ -18,6 +18,8 @@ import { exitCodeForVerdict } from './verdict';
 import { applySensorBootstrap, planSensorBootstrap, type BootstrapMode } from './bootstrap';
 import { describeUnresolved } from './unresolved';
 import { captureReceiptPrecondition, finalizeRunReceipt, isFullSelection } from '../../core/changes/receipt';
+import { bindReceiptToRun, canBindReceipt } from '../../core/evidence/approval';
+import { boundRunsAt } from '../../core/audit/read';
 
 /** RF-3.1: non-blocking advisory on stderr only — never stdout (I1: clack log.info
  *  writes stdout and would corrupt `sensors run` JSON). Never changes exit/overall. */
@@ -60,21 +62,25 @@ export function registerSensorsCommand(program: Command): void {
     sensors
         .command('run')
         .description('run sensors from .awm/sensors.json')
-        .option('--fast', 'run fast sensors only (tsc, lint)')
+        .option('--fast', 'run sensors marked fast, including tests marked fast')
         .option('--slow', 'run slow sensors only (semgrep, mutation)')
         .option('--all', 'run all sensors regardless of speed')
         .option('--slice', 'run every selected sensor except bare closureOnly; opted-in sliceCommand runs on slice file scope')
         .option('--changed', 'scope sensors that support it to the files changed vs --base')
         .option('--base <ref>', 'comparison point for --changed (default: HEAD); with --slice + sliceCommand, the slice-start SHA')
-        .option('--no-cache', 'ignore fingerprint result cache and execute every selected sensor')
+        .option('--no-cache', 'accepted for compatibility: results are never reused, every selected sensor always executes')
         .action(async (opts) => {
             // R2.2b: the receipt belongs to the manifest that runs (the one `runSensors` resolves from this cwd), not to the cwd.
             const pre = isFullSelection(opts) ? captureReceiptPrecondition(findManifestDir(process.cwd()) ?? process.cwd()) : null;
+            // Whether the sensors are about to see the commit itself; what `git status` hides unbinds the receipt.
+            let faithful = false;
+            let unbound = 'the disk differed from HEAD before the run';
+            try { faithful = pre?.eligible === true && canBindReceipt(pre.root, pre.commit); }
+            // Unknown is not faithful: the receipt stays unbound, and the reason is the real one.
+            catch (error) { unbound = `could not compare the disk with HEAD: ${(error as Error).message}`; }
             const output = await runSensors({
                 fast: opts.fast, slow: opts.slow, all: opts.all, slice: opts.slice,
                 changed: opts.changed, base: opts.base,
-                // RF-2.11: only this CLI action enables the cache (unless --no-cache).
-                useCache: opts.cache !== false,
             });
             // Emit the verdict ALWAYS — an empty `sensors` with overall:'not_certified'
             // must be visible, never a silent exit-0 that reads as "clean".
@@ -83,6 +89,14 @@ export function registerSensorsCommand(program: Command): void {
             if (pre) {
                 const note = finalizeRunReceipt(pre, output);
                 if (note) process.stderr.write(note);
+                // The receipt is keyed by commit; this ties it to the run it was produced under.
+                // A side effect too: unbound, the seal rejects the receipt, but the verdict stands.
+                else if (pre.eligible) {
+                    try {
+                        if (faithful) bindReceiptToRun(pre.root, pre.commit);
+                        else if (boundRunsAt(pre.root).length > 0) throw new Error(unbound);
+                    } catch (error) { process.stderr.write(`awm: receipt not bound to the run: ${(error as Error).message}\n`); }
+                }
             }
             maybeAdviseTestBaselineRefresh(
                 output.sensors,
@@ -166,7 +180,13 @@ export function registerSensorsCommand(program: Command): void {
         .description('snapshot current findings as accepted — sensors then fail only on NEW ones')
         .action(async () => {
             const manifestDir = findManifestDir(process.cwd());
-            const output = await runSensors({ all: true, ignoreBaseline: true });
+            const output = await runSensors({ all: true, ignoreBaseline: true, requestedBy: 'baseline' });
+            // Nothing ran: an empty snapshot would silently discard the accepted findings.
+            if (isFrozenOmission(output)) {
+                log.error(`Baseline left unchanged: no sensor was launched (${output.reason})`);
+                process.exitCode = 1;
+                return;
+            }
             const baseline = buildBaseline(output.sensors.map(s => ({ name: s.name, errors: s.errors })));
             const writeDir = manifestDir ?? process.cwd();
             writeBaseline(writeDir, baseline);
@@ -194,13 +214,23 @@ export function registerSensorsCommand(program: Command): void {
             for (const [name, gap] of Object.entries(status.uninitialized ?? {})) {
                 console.log(`  ${pc.yellow('–')}  ${name.padEnd(12)} not initialized: ${gap.state}/${gap.reason}`);
             }
-            // RF-3.4: enabled sensors without effective inputs are not cacheable.
-            // Non-blocking — same attribution pattern as uninitialized; does not exit.
+            // Advisories are non-blocking — same attribution pattern as uninitialized; no exit.
             for (const warning of status.warnings ?? []) {
                 console.log(`  ${pc.yellow('⚠')}  ${warning.sensor.padEnd(12)} ${warning.detail}`);
             }
             console.log('');
             if (status.overall !== 'READY') process.exit(1);
+        });
+
+    sensors
+        .command('hook-fast')
+        .description('run fast sensors after an edit (PostToolUse hook); omitted once the quality cycle is sealed')
+        .action(async () => {
+            const output = await runSensors({ fast: true, requestedBy: 'hook' });
+            process.stdout.write(JSON.stringify(output) + '\n');
+            maybeAdviseTestBaselineRefresh(output.sensors, findManifestDir(process.cwd()) ?? process.cwd());
+            // A deliberate omission is not a host error on every edit; its output still never says pass.
+            process.exitCode = isFrozenOmission(output) ? 0 : exitCodeForVerdict(output.overall);
         });
 
     sensors
@@ -211,7 +241,9 @@ export function registerSensorsCommand(program: Command): void {
             if (result.status === 'already-installed') {
                 log.info('PostToolUse hook already installed.');
             } else {
-                log.success('PostToolUse hook installed in ~/.claude/settings.json');
+                log.success(result.status === 'migrated'
+                    ? 'PostToolUse hook updated to `awm sensors hook-fast` in ~/.claude/settings.json'
+                    : 'PostToolUse hook installed in ~/.claude/settings.json');
                 if (result.backupPath) log.info(`  Backup: ${result.backupPath}`);
             }
         });

@@ -365,6 +365,10 @@ function hookTrustCheck(agent: AgentTarget): ProviderCheck | null {
     if (status.overall === 'NOT_INSTALLED') {
         return { id: 'hook.trust', state: 'absent', remediationCode: 'awm-init' };
     }
+    // A degraded hook is broken however trusted its script is; a stale script keeps its own state.
+    if (status.overall === 'DEGRADED' && status.trust !== 'stale') {
+        return { id: 'hook.trust', state: 'broken', remediationCode: 'awm-init' };
+    }
     if (status.trust) {
         // Codex: 'pending-trust' | 'healthy' | 'stale'; Cursor: 'pending-first-run' | …
         return {

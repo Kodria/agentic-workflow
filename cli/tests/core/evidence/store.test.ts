@@ -4,6 +4,18 @@ import path from 'path';
 import { cycleEvidenceFixture } from '../../helpers/evidence-fixtures';
 import { writeCycleEvidence } from '../../../src/core/evidence/store';
 import { posixOnly } from '../../helpers/platform';
+import { assessReturn, messageDigest, parseNativeReturn } from '../../../src/core/evidence/native-verdict';
+import { childIdentity } from '../../../src/core/evidence/dispatch-record';
+import { sealCycle } from '../../../src/core/evidence/approval';
+import { verifyDelivery } from '../../../src/core/evidence/delivery';
+import { captureCursorStop } from '../../../src/core/evidence/cursor-verdict';
+import { consumeVerdict, reserveDispatch } from '../../../src/core/evidence/dispatch-store';
+import { settleReturn, type ReturnObservation } from '../../../src/core/evidence/settlement';
+import * as auditStore from '../../../src/core/audit/store';
+import { accreditReviews, block as verdictBlock, makeNativeRepo, receiptsAt, reserve, runCli, tempConfig, verdictOf, type NativeRepo } from '../../helpers/native-fixture';
+import { auditLines } from '../../helpers/audit-fixture';
+import { field, makeCapsuleRepo, PLAN, type CapsuleRepo } from '../../helpers/capsule-fixture';
+import type { Capsule } from '../../../src/core/evidence/capsule';
 
 describe('cycle evidence store', () => {
   let root: string;
@@ -25,5 +37,495 @@ describe('cycle evidence store', () => {
     expect(() => writeCycleEvidence(root, cycleEvidenceFixture())).toThrow(/symlink/);
     expect(fs.readdirSync(outside)).toEqual([]);
     fs.rmSync(outside, { recursive: true, force: true });
+  });
+});
+
+describe('native verdict envelope (design 3.2)', () => {
+  const id = '3f1c2b9a-7d4e-4c1a-9b2f-0a1b2c3d4e5f';
+  const block = (verdict: unknown = { dispatchId: id, result: 'clean', findingIds: [] }) => `AWM-VERDICT/1 ${JSON.stringify(verdict)}`;
+
+  test('separates the terminal line from the role body before reading it', () => {
+    const parsed = parseNativeReturn(`verdict: compliant\n${block()}\n`);
+    expect(parsed).toMatchObject({ kind: 'verdict', body: 'verdict: compliant', verdict: { dispatchId: id, result: 'clean', findingIds: [] } });
+  });
+
+  test('keeps a QA JSON body valid JSON', () => {
+    const report = JSON.stringify({ findings: [], ledgerEntries: [], summary: 'ok' });
+    const parsed = parseNativeReturn(`${report}\n${block()}`);
+    expect(parsed.kind).toBe('verdict');
+    expect(JSON.parse(parsed.body)).toEqual(JSON.parse(report));
+    expect(assessReturn(`${report}\n${block()}`).issue).toBeNull();
+  });
+
+  test('a plain claim is not a verdict', () => {
+    expect(parseNativeReturn('The review is clean, everything passes.').kind).toBe('none');
+    expect(parseNativeReturn(`I will end with AWM-VERDICT/1 once done`).kind).toBe('none');
+  });
+
+  test.each([
+    ['two blocks', `${block()}\n${block()}`],
+    ['text after the block', `${block()}\nthanks`],
+    ['truncated JSON', `AWM-VERDICT/1 {"dispatchId":"${id}","result":"cle`],
+    ['unknown key', block({ dispatchId: id, result: 'clean', findingIds: [], note: 'x' })],
+    ['missing key', block({ dispatchId: id, result: 'clean' })],
+    ['duplicate key', `AWM-VERDICT/1 {"dispatchId":"${id}","result":"changes-requested","result":"clean","findingIds":[]}`],
+    ['over 4096 bytes', `AWM-VERDICT/1 {"dispatchId":"${id}","result":"clean",${' '.repeat(4096)}"findingIds":[]}`],
+    ['indented block', `  ${block()}`],
+    ['clean with findings', block({ dispatchId: id, result: 'clean', findingIds: ['F1'] })],
+    ['changes without findings', block({ dispatchId: id, result: 'changes-requested', findingIds: [] })],
+    ['33 findings', block({ dispatchId: id, result: 'changes-requested', findingIds: Array.from({ length: 33 }, (_, i) => `F${i}`) })],
+    ['repeated finding', block({ dispatchId: id, result: 'changes-requested', findingIds: ['F1', 'F1'] })],
+    ['finding with spaces', block({ dispatchId: id, result: 'changes-requested', findingIds: ['a secret phrase'] })],
+    ['unknown result', block({ dispatchId: id, result: 'approved', findingIds: [] })],
+    ['foreign dispatch id form', block({ dispatchId: 'other', result: 'clean', findingIds: [] })],
+  ])('rejects %s', (_name, message) => {
+    expect(parseNativeReturn(message).kind).toBe('invalid');
+  });
+
+  test.each([
+    ['spec issues', 'verdict: issues\n- missing — R1 — a.ts:1 — gap', 'clean', 'contradiction'],
+    ['quality totals', 'verdict: approved\ntotals: 0 critical / 1 important / 0 minor', 'clean', 'contradiction'],
+    ['QA important finding', JSON.stringify({ findings: [{ id: 'A1', severity: 'important' }] }), 'clean', 'contradiction'],
+    ['fenced QA blocker', `\`\`\`json\n${JSON.stringify({ findings: [{ id: 'A1', severity: 'blocker' }] })}\n\`\`\``, 'clean', 'contradiction'],
+    ['broken QA JSON', '{"findings": [', 'clean', 'contradiction'],
+    ['approved but changes', 'verdict: compliant', 'changes-requested', 'contradiction'],
+    ['needs context', 'status: NEEDS_CONTEXT\nmissing-source: x\nreason: y', 'clean', 'needs-context'],
+    ['minor observations only', 'verdict: approved\ntotals: 0 critical / 0 important / 2 minor', 'clean', null],
+    ['QA minor only', JSON.stringify({ findings: [{ id: 'A1', severity: 'minor' }] }), 'clean', null],
+  ])('contrasts the body: %s', (_name, body, result, issue) => {
+    const findingIds = result === 'clean' ? [] : ['F1'];
+    expect(assessReturn(`${body}\n${block({ dispatchId: id, result, findingIds })}`).issue).toBe(issue);
+  });
+
+  test('a NEEDS_CONTEXT response without a block stays a three-line request, never a verdict', () => {
+    const assessed = assessReturn('status: NEEDS_CONTEXT\nmissing-source: x\nreason: y');
+    expect(assessed).toMatchObject({ kind: 'none', issue: 'needs-context' });
+  });
+});
+
+describe('untrusted return messages', () => {
+  const id = '3f1c2b9a-7d4e-4c1a-9b2f-0a1b2c3d4e5f';
+  const elapsed = (work: () => void) => {
+    const started = process.hrtime.bigint();
+    work();
+    return Number((process.hrtime.bigint() - started) / 1_000_000n);
+  };
+
+  test('stays linear on the whitespace runs a reviewer can choose', () => {
+    const gap = ' '.repeat(200_000);
+    const messages = [`a${gap}a`, `a${gap}a\n${verdictBlock(id)}`, `${'\n'.repeat(200_000)}a`];
+    expect(elapsed(() => { for (const message of messages) { assessReturn(message); messageDigest(message); } })).toBeLessThan(2000);
+  }, 120_000);
+
+  test('digests an oversized message only up to its bound, and still tells sizes apart', () => {
+    const head = 'a'.repeat(1024 * 1024);
+    expect(messageDigest(`${head}one`)).toBe(messageDigest(`${head}two`));
+    expect(messageDigest(`${head}one`)).not.toBe(messageDigest(`${head}three`));
+  });
+});
+
+describe('receipt publication (design 3.2)', () => {
+  let repo: NativeRepo;
+  beforeEach(() => { repo = makeNativeRepo(); });
+  afterEach(() => { jest.restoreAllMocks(); repo.cleanup(); });
+
+  const reserve = () => reserveDispatch(repo.root, repo.runId, {
+    kind: 'review', provider: 'codex', sessionId: 'controller', scope: 'S5', phase: 'build', role: 'code-quality', implementers: ['parent'],
+  }).dispatchId;
+  const observation = (dispatchId: string): ReturnObservation => ({
+    provider: 'codex', sessionId: 'controller', dispatchId, identity: childIdentity('codex', dispatchId), physical: null,
+    source: 'codex-thread-read', returned: assessReturn(verdictBlock(dispatchId)), fingerprint: messageDigest(verdictBlock(dispatchId)),
+    conflict: false, interrupted: false,
+  });
+  /** The receipt is out and the process dies before the record is saved. */
+  const publishThenFailToSave = (dispatchId: string) => {
+    const save = auditStore.replaceFile;
+    const spy = jest.spyOn(auditStore, 'replaceFile').mockImplementation((file, content) => {
+      if (file.endsWith(`dispatch-${dispatchId}.json`)) throw new Error('no space left on device');
+      return save(file, content);
+    });
+    expect(() => settleReturn(repo.root, repo.runId, observation(dispatchId))).toThrow();
+    spy.mockRestore();
+    expect(receiptsAt(repo.root, repo.runId)).toContain(`${dispatchId}.json`);
+  };
+  const receipt = (dispatchId: string) => path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts', `${dispatchId}.json`);
+
+  test('adopts its own orphan receipt on redelivery, and refuses one that says something else', () => {
+    const own = reserve();
+    publishThenFailToSave(own);
+    const published = fs.readFileSync(receipt(own), 'utf8');
+    expect(settleReturn(repo.root, repo.runId, observation(own))).toMatchObject({ status: 'accredited', acceptedAsVerdict: true });
+    expect(fs.readFileSync(receipt(own), 'utf8')).toBe(published);
+    expect(consumeVerdict(repo.root, repo.runId, own).acceptedAsVerdict).toBe(true);
+
+    const undated = reserve();
+    publishThenFailToSave(undated);
+    fs.writeFileSync(receipt(undated), fs.readFileSync(receipt(undated), 'utf8').replace(/"receivedAt":"[^"]*"/, '"receivedAt":"whenever"'));
+    expect(settleReturn(repo.root, repo.runId, observation(undated))).toMatchObject({ status: 'invalidated', reason: 'conflicting-receipt' });
+
+    const forged = reserve();
+    publishThenFailToSave(forged);
+    fs.writeFileSync(receipt(forged), fs.readFileSync(receipt(forged), 'utf8').replace('"result":"clean"', '"result":"changes-requested"'));
+    expect(settleReturn(repo.root, repo.runId, observation(forged))).toMatchObject({ status: 'invalidated', reason: 'conflicting-receipt', acceptedAsVerdict: false });
+    expect(receiptsAt(repo.root, repo.runId)).toEqual([`${own}.json`]);
+  });
+});
+
+// VAL-03, native route without a journal: the review carries the S5 header and its receipt is
+// produced by the same installed hook entry, never written by the test.
+describe('stale verdict (VAL-03)', () => {
+  const SESSION = 'b1946ac9-2492-4d7e-8f5a-7c9d0e1f2a3b';
+  let repo: CapsuleRepo;
+  let configDir: string;
+  let previousConfig: string | undefined;
+  let counter = 0;
+
+  beforeEach(() => {
+    repo = makeCapsuleRepo();
+    configDir = tempConfig('awm-capsule-config-');
+    previousConfig = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    repo.write('src/feature.ts', "import { dep } from './dep';\nexport const feature = dep + 1;\n");
+  });
+  afterEach(() => {
+    if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfig;
+    fs.rmSync(configDir, { recursive: true, force: true });
+    repo.cleanup();
+  });
+
+  const childFile = (agent: string) => path.join(configDir, 'projects', 'p', SESSION, 'subagents', `agent-${agent}.jsonl`);
+  const nextAgent = () => `a${(counter++).toString(16).padStart(8, '0')}`;
+
+  function hook(event: 'start' | 'stop', agent: string, extra: Record<string, unknown> = {}) {
+    const payload = {
+      session_id: SESSION, agent_id: agent, agent_type: 'general-purpose', hook_event_name: event === 'start' ? 'SubagentStart' : 'SubagentStop',
+      cwd: repo.root, transcript_path: path.join(configDir, 'projects', 'p', `${SESSION}.jsonl`), ...extra,
+    };
+    const result = runCli(['model-policy', 'hook-event', '--event', event, '--cwd', repo.root], repo.root, JSON.stringify(payload), { CLAUDE_CONFIG_DIR: configDir });
+    expect(result.status).toBe(0);
+  }
+
+  /** The child of one dispatch: its prompt opens with the header, and it ends with `message`. */
+  function answer(prompt: string, message: string, agent = nextAgent()): string {
+    const file = childFile(agent);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const line = (role: 'user' | 'assistant', content: unknown) => JSON.stringify({
+      type: role, isSidechain: true, agentId: agent, sessionId: SESSION, timestamp: new Date().toISOString(),
+      message: role === 'user' ? { role, content } : { id: 'msg_1', role, model: 'claude-sonnet-4-6', content, stop_reason: 'end_turn' },
+    });
+    hook('start', agent);
+    fs.writeFileSync(file, `${line('user', prompt)}\n${line('assistant', [{ type: 'text', text: message }])}\n`);
+    hook('stop', agent, { agent_transcript_path: file, stop_hook_active: false, last_assistant_message: message });
+    return agent;
+  }
+
+  const capsule = (args: string[]): Capsule => {
+    const result = runCli(['cycle', 'capsule', '--run', repo.runId, '--slice', 'S1', '--plan', PLAN, '--context', 'none', ...args], repo.root,
+      undefined, { CLAUDE_CODE_SESSION_ID: SESSION });
+    if (result.status !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout) as Capsule;
+  };
+  const reviewOf = (role: string, implementer = 'parent') =>
+    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'review', '--scope', 'S1', '--phase', 'build', '--role', role, '--implementer', implementer]);
+  const seen = (dispatchId: string) => verdictOf(repo.root, repo.runId, dispatchId);
+  const accepted = (dispatchId: string) => ({ accepted: seen(dispatchId).acceptedAsVerdict });
+
+  it('rejects the four native negatives and accepts a current result of each role', () => {
+    const implementation = reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+    const brief = capsule(['--role', 'implementer', '--dispatch', implementation.dispatchId]);
+    expect(brief.header).toBe(`AWM-DISPATCH/1 ${implementation.dispatchId}`);
+    const implementer = answer(`${brief.header}\n${brief.capsule}`, 'status: DONE');
+
+    const absentReview = reviewOf('specification', implementation.dispatchId);
+    const absent = accepted(absentReview.dispatchId);
+
+    // Self-reported: a receipt file and a declared review end, both written by the agent.
+    const claimed = reviewOf('code-quality', implementation.dispatchId);
+    const forged = path.join(repo.root, '.awm', 'evidence', 'cycles', repo.runId, 'verdicts', `${claimed.dispatchId}.json`);
+    fs.mkdirSync(path.dirname(forged), { recursive: true });
+    fs.writeFileSync(forged, JSON.stringify({ schema: 'awm-verdict-receipt/v1', runId: repo.runId, dispatchId: claimed.dispatchId, result: 'clean', findingIds: [] }));
+    const selfReported = accepted(claimed.dispatchId);
+
+    const own = reviewOf('code-quality', implementation.dispatchId);
+    answer(`${own.header}\nReview.`, verdictBlock(own.dispatchId), implementer);
+    const fromImplementer = accepted(own.dispatchId);
+
+    const results = (['specification', 'code-quality'] as const).map((role) => {
+      const review = reviewOf(role, implementation.dispatchId);
+      const built = capsule(['--role', role, '--dispatch', review.dispatchId]);
+      expect(built.header).toBe(`AWM-DISPATCH/1 ${review.dispatchId}`);
+      expect(built.candidate).toBe(review.candidateDigest);
+      expect(built.capsule).not.toContain('AWM-VERDICT');
+      answer(`${built.header}\n${built.capsule}`, `verdict: ${role === 'specification' ? 'compliant' : 'approved'}\n${verdictBlock(review.dispatchId)}`);
+      expect(seen(review.dispatchId)).toMatchObject({ status: 'accredited', acceptedAsVerdict: true, result: 'clean' });
+      return review;
+    });
+
+    // Staged only, HEAD unmoved: every earlier receipt stops serving.
+    const head = repo.git('rev-parse', 'HEAD');
+    repo.write('src/dep.ts', 'export const dep = 3;\n');
+    repo.git('add', 'src/dep.ts');
+    expect(repo.git('rev-parse', 'HEAD')).toBe(head);
+    const stale = accepted(results[0].dispatchId);
+    expect(accepted(results[1].dispatchId).accepted).toBe(false);
+
+    expect([absent, selfReported, fromImplementer, stale].map((r) => r.accepted)).toEqual([false, false, false, false]);
+    expect(() => capsule(['--role', 'specification', '--dispatch', results[0].dispatchId])).toThrow(/stale|candidate/);
+    expect(() => capsule(['--role', 'code-quality', '--dispatch', absentReview.dispatchId])).toThrow(/role|candidate/);
+  });
+
+  // S9 (B3): the seal consumes what the real host adapters captured, without a journal.
+  it('seals from a Claude return with a delayed transcript and a Cursor IDE return with an abbreviated summary', () => {
+    repo.write('.awm/sensors.json', JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    repo.git('add', '-f', '.awm/sensors.json');
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'feat: candidate');
+
+    // Claude: the stop event carries the final message before the transcript has it.
+    const claude = reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'review', '--scope', 'branch', '--phase', 'qa', '--role', 'fidelity', '--implementer', 'parent']);
+    const agent = nextAgent();
+    fs.mkdirSync(path.dirname(childFile(agent)), { recursive: true });
+    hook('start', agent);
+    fs.writeFileSync(childFile(agent), `${JSON.stringify({
+      type: 'user', isSidechain: true, agentId: agent, sessionId: SESSION, timestamp: new Date().toISOString(),
+      message: { role: 'user', content: `${claude.header}\nReview.` },
+    })}\n`);
+    hook('stop', agent, { agent_transcript_path: childFile(agent), stop_hook_active: false, last_assistant_message: verdictBlock(claude.dispatchId) });
+
+    // Cursor IDE: the summary is abbreviated and the literal end reaches the transcript after the stop.
+    const CONVERSATION = '5f0c2a7e-1b7d-4a53-9d0c-2f4b8e6a1c90';
+    const quality = reserve(repo.root, repo.runId, 'cursor', CONVERSATION, ['--kind', 'review', '--scope', 'branch', '--phase', 'qa', '--role', 'quality-lens', '--implementer', 'parent']);
+    const project = path.join(repo.home, '.cursor', 'projects', 'repo', 'agent-transcripts', CONVERSATION);
+    fs.mkdirSync(path.join(project, 'subagents'), { recursive: true });
+    fs.writeFileSync(path.join(project, `${CONVERSATION}.jsonl`), '');
+    const child = path.join(project, 'subagents', 'child.jsonl');
+    const line = (role: string, text: string) => `${JSON.stringify({ role, message: { content: [{ type: 'text', text }] } })}\n`;
+    fs.writeFileSync(child, line('user', `<user_query>\n${quality.header}\nReview.\n</user_query>`));
+    captureCursorStop({ cwds: [repo.root], home: repo.home, value: {
+      hook_event_name: 'subagentStop', conversation_id: CONVERSATION, task: `${quality.header}\nReview.`, status: 'completed',
+      summary: 'Reviewed the slice.', agent_transcript_path: child, transcript_path: path.join(project, `${CONVERSATION}.jsonl`),
+      cursor_version: '2.4.0', workspace_roots: [repo.root],
+    } });
+    expect(seen(quality.dispatchId)).toMatchObject({ status: 'pending' });
+    fs.appendFileSync(child, line('assistant', `Approved.\n${verdictBlock(quality.dispatchId)}`));
+
+    const outcome = sealCycle(repo.root, repo.runId);
+
+    if (outcome.status !== 'sealed') throw new Error(outcome.reasons.join(', '));
+    expect(outcome.approval.verdicts.map((verdict) => verdict.dispatchId).sort()).toEqual([claude.dispatchId, quality.dispatchId].sort());
+  });
+
+  it('keeps a result of an earlier candidate out of the second projection', () => {
+    const report = path.join(configDir, 'report.md');
+    fs.writeFileSync(report, 'status: DONE\n');
+    const first = capsule(['--role', 'specification', '--report', report]);
+    expect(field(first.capsule, 'evidence')).toContain('report.md');
+    const head = repo.git('rev-parse', 'HEAD');
+    repo.write('src/feature.ts', 'export const feature = 9;\n');
+    repo.git('add', 'src/feature.ts');
+    const second = capsule(['--role', 'specification', '--report', report]);
+    expect(repo.git('rev-parse', 'HEAD')).toBe(head);
+    expect(second.candidate).not.toBe(first.candidate);
+    expect(second.key).not.toBe(first.key);
+    expect(field(second.capsule, 'evidence')).not.toContain('report.md');
+    expect(field(second.capsule, 'evidence')).toContain('report excluded: produced for another candidate');
+    expect(capsule(['--role', 'specification']).reused).toBe(true);
+  });
+
+  it('serves one NEEDS_CONTEXT batch and then widens, recording only ids and decisions', () => {
+    const quality = ['--role', 'code-quality'];
+    expect(capsule(quality).fallback).toBe('selective');
+    const first = capsule([...quality, '--retrieve', 'SRC-DEP', '--retrieve', 'CTX-RELEASE-001', '--retrieve', PLAN]);
+    expect(first.fallback).toBe('selective');
+    expect(first.capsule).toContain('retrieved:\nSRC-DEP | src/dep.ts | export const dep\nCTX-RELEASE-001 | docs/awm/context/releases.md | awm-context:CTX-RELEASE-001');
+    expect(field(first.capsule, 'retrieval history')).toBe([
+      '',
+      'SRC-DEP | src/dep.ts | needs-context | resolved',
+      'CTX-RELEASE-001 | docs/awm/context/releases.md | needs-context | resolved',
+      `${PLAN} | ${PLAN} | needs-context | denied`,
+    ].join('\n'));
+    expect(first.sources.join('\n')).not.toContain(PLAN);
+    // Neither the record of the run nor another role's receipts are reachable by asking.
+    const second = capsule([...quality, '--retrieve', `docs/awm/audit/${repo.runId}.jsonl`, '--retrieve', 'SRC-ABSENT']);
+    expect(second.fallback).toBe('full-context: second-context-request');
+    expect(field(second.capsule, 'retrieval history')).toContain('SRC-DEP | src/dep.ts | needs-context | resolved');
+    expect(field(second.capsule, 'retrieval history')).toContain('needs-context | denied');
+    expect(field(second.capsule, 'retrieval history')).toContain('SRC-ABSENT | unknown | needs-context | not-found');
+    expect(capsule(quality).fallback).toBe('full-context: second-context-request');
+
+    const lens = runCli(['cycle', 'capsule', '--run', repo.runId, '--branch', '--role', 'quality-lens', '--plan', PLAN, '--context', 'none', '--retrieve', 'SRC-DESIGN', '--retrieve', 'EJE-01'], repo.root);
+    expect((JSON.parse(lens.stdout) as Capsule).capsule).not.toContain('only what each role may read');
+
+    const contexts = auditLines(repo.root, repo.runId).filter((event) => event.type === 'context') as Array<{ origin: string; data: Record<string, unknown> }>;
+    expect(contexts.every((event) => event.origin === 'cli')).toBe(true);
+    expect(contexts.map((event) => [event.data.policy, event.data.reason ?? null, event.data.reused])).toEqual(expect.arrayContaining([
+      ['selective', null, false], ['selective', 'needs-context', true], ['second-context-request', 'needs-context', true],
+    ]));
+    const recorded = JSON.stringify(contexts);
+    expect(recorded).toContain('SRC-DEP');
+    expect(recorded).not.toContain('only what each role may read');
+    expect(recorded).not.toContain('releases.md');
+  });
+
+  const branchCapsule = (args: string[]): Capsule => {
+    const result = runCli(['cycle', 'capsule', '--run', repo.runId, '--branch', '--plan', PLAN, '--context', 'none', ...args], repo.root,
+      undefined, { CLAUDE_CODE_SESSION_ID: SESSION });
+    if (result.status !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout) as Capsule;
+  };
+  const review = (args: string[]) =>
+    reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'review', '--phase', 'build', '--implementer', 'parent', ...args]);
+  const retrieval = (dispatchId: string, ref: string) => capsule(['--role', 'code-quality', '--dispatch', dispatchId, '--retrieve', ref]);
+
+  it('gives a new reviewer its own retrieval batch once the previous one reached a verdict', () => {
+    const first = review(['--scope', 'S1', '--role', 'code-quality']);
+    expect(retrieval(first.dispatchId, 'SRC-DEP').fallback).toBe('selective');
+    answer(`${first.header}\nReview.`, `verdict: approved\n${verdictBlock(first.dispatchId)}`);
+    expect(seen(first.dispatchId).acceptedAsVerdict).toBe(true);
+
+    const next = review(['--scope', 'S1', '--role', 'code-quality']);
+    const own = retrieval(next.dispatchId, 'SRC-DESIGN');
+    expect(own.fallback).toBe('selective');
+    expect(field(own.capsule, 'retrieval history')).not.toContain('SRC-DEP');
+    // The resend of a reviewer that has not concluded is still its own: the second batch widens.
+    const resend = review(['--scope', 'S1', '--role', 'code-quality']);
+    expect(retrieval(resend.dispatchId, 'CTX-RELEASE-001').fallback).toBe('full-context: second-context-request');
+  });
+
+  it('counts natively observed requests of the current invocation only', () => {
+    const asks = 'status: NEEDS_CONTEXT\nmissing-source: SRC-DEP\nreason: unclear';
+    const first = review(['--scope', 'S1', '--role', 'code-quality']);
+    answer(`${first.header}\nReview.`, asks);
+    const resend = review(['--scope', 'S1', '--role', 'code-quality']);
+    answer(`${resend.header}\nReview.`, `verdict: approved\n${verdictBlock(resend.dispatchId)}`);
+    const later = review(['--scope', 'S1', '--role', 'code-quality']);
+    answer(`${later.header}\nReview.`, asks);
+    expect(capsule(['--role', 'code-quality', '--dispatch', later.dispatchId]).fallback).toBe('selective');
+  });
+
+  const commitAll = (message: string): string => {
+    repo.git('add', 'src');
+    repo.git('commit', '-q', '-m', message);
+    return repo.git('rev-parse', 'HEAD');
+  };
+  const reserveImplementation = () => reserve(repo.root, repo.runId, 'claude-code', SESSION, ['--kind', 'implementation', '--scope', 'S1']);
+
+  it.each([
+    ['an implementer capsule', () => { capsule(['--role', 'implementer']); }],
+    ['an implementation reservation', () => { reserveImplementation(); }],
+  ])('never narrows a slice to a HEAD that %s only saw after the work was committed', (_, firstDelivery) => {
+    commitAll('the slice work');
+    firstDelivery();
+    for (const role of ['code-quality', 'specification']) {
+      const built = capsule(['--role', role]);
+      expect(field(built.capsule, 'surfaces')).toContain('src/feature.ts');
+      expect(built.fallback).not.toBe('selective');
+    }
+  });
+
+  it('starts a slice diff at the base the controller declared before the work', () => {
+    const start = commitAll('earlier slice');
+    capsule(['--role', 'implementer', '--base', start]);
+    repo.write('src/dep.ts', 'export const dep = 2;\n');
+    commitAll('this slice');
+    const slice = capsule(['--role', 'code-quality']);
+    expect(field(slice.capsule, 'evidence')).toContain(`base: ${start}`);
+    expect(field(slice.capsule, 'surfaces')).toContain('src/dep.ts');
+    expect(field(slice.capsule, 'surfaces')).not.toContain('src/feature.ts');
+    expect(slice.fallback).toBe('selective');
+    // The branch scope still starts at the base of the run.
+    expect(field(branchCapsule(['--role', 'quality-lens']).capsule, 'surfaces')).toContain('src/feature.ts');
+  });
+
+  it('never narrows a branch QA capsule to a base later than the one the seal certifies from', () => {
+    const first = field(branchCapsule(['--role', 'quality-lens']).capsule, 'evidence').match(/base: ([0-9a-f]{40})/)![1];
+    const later = commitAll('the work');
+    for (const role of ['fidelity', 'quality-lens']) {
+      expect(() => branchCapsule(['--role', role, '--base', later])).toThrow('--base');
+      expect(field(branchCapsule(['--role', role, '--base', first]).capsule, 'evidence')).toContain(`base: ${first}`);
+    }
+    // A slice role still starts where the controller says.
+    expect(field(capsule(['--role', 'code-quality', '--base', later]).capsule, 'evidence')).toContain(`base: ${later}`);
+  });
+
+  it('does not record a base declared once the slice was already under review', () => {
+    const done = commitAll('implemented by the controller');
+    review(['--scope', 'S1', '--role', 'code-quality']);
+    capsule(['--role', 'implementer', '--base', done]);
+    expect(field(capsule(['--role', 'code-quality']).capsule, 'surfaces')).toContain('src/feature.ts');
+  });
+
+  it('never calls an empty diff selective for a role that reviews it', () => {
+    const done = commitAll('the slice work');
+    const empty = capsule(['--role', 'code-quality', '--base', done]);
+    expect(field(empty.capsule, 'surfaces')).toBe('none');
+    expect(empty.fallback).toBe('full-context: malformed-or-missing-evidence');
+    // An implementer has no diff to review.
+    expect(capsule(['--role', 'implementer', '--base', done]).fallback).toBe('selective');
+  });
+
+  it('lets the quality lens repair a security review', () => {
+    const security = review(['--scope', 'branch', '--role', 'security']);
+    answer(`${security.header}\nReview.`, `verdict: changes-requested\n${verdictBlock(security.dispatchId, 'changes-requested', ['F1'])}`);
+    expect(seen(security.dispatchId).acceptedAsVerdict).toBe(true);
+    repo.write('src/feature.ts', 'export const feature = 3;\n');
+    const repair = branchCapsule(['--role', 'quality-lens', '--lens', 'security', '--repairs', security.dispatchId]);
+    expect(field(repair.capsule, 'evidence')).toContain(`cause: ${security.dispatchId} | F1`);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--lens', 'robustness', '--repairs', security.dispatchId])).toThrow(/role/);
+  });
+
+  it('binds a reservation to its lens and to the scope it was made for', () => {
+    const lens = review(['--scope', 'branch', '--role', 'quality-lens', '--lens', 'robustness']);
+    expect(branchCapsule(['--role', 'quality-lens', '--lens', 'robustness', '--dispatch', lens.dispatchId]).header).toBe(lens.header);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--lens', 'security', '--dispatch', lens.dispatchId])).toThrow(/lens/);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--dispatch', lens.dispatchId])).toThrow(/lens/);
+    const slice = review(['--scope', 'S1', '--role', 'quality-lens']);
+    expect(() => branchCapsule(['--role', 'quality-lens', '--dispatch', slice.dispatchId])).toThrow(/scope/);
+  });
+
+  it('never lets a requested reference pass for a field of the capsule', () => {
+    const forged = capsule(['--role', 'code-quality', '--retrieve', 'fallback: selective', '--retrieve', 'role:implementer', '--retrieve', 'a|b|resolved']);
+    expect(forged.capsule.split('\n').filter((row) => row.startsWith('fallback:'))).toHaveLength(1);
+    expect(forged.capsule.split('\n').filter((row) => row.startsWith('role:'))).toEqual(['role: code-quality']);
+    expect(forged.capsule).not.toContain('a|b|resolved');
+    expect(field(forged.capsule, 'retrieval history').split('\n').filter(Boolean)).toHaveLength(3);
+    expect(forged.fallback).toBe('full-context: malformed-or-missing-evidence');
+  });
+
+  it('records every source id a single NEEDS_CONTEXT asks for', () => {
+    const assessed = assessReturn('status: NEEDS_CONTEXT\nmissing-source: SRC-DEP, CTX-RELEASE-001\nmissing-source: SRC-DESIGN\nmissing-source: a private phrase\nreason: y');
+    expect(assessed).toMatchObject({ issue: 'needs-context', missingSources: ['SRC-DEP', 'CTX-RELEASE-001', 'SRC-DESIGN'] });
+  });
+});
+
+// S11: a copy of the run record staged before sealing would be older than the seal in the delivery.
+describe('seal with a staged run record', () => {
+  let repo: NativeRepo;
+  beforeEach(() => {
+    repo = makeNativeRepo();
+    fs.mkdirSync(path.join(repo.root, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+    fs.writeFileSync(path.join(repo.root, '.awm', 'sensors.json'), JSON.stringify({ schemaVersion: 3, mode: 'opt-out', reason: 'documentation only' }));
+    fs.writeFileSync(path.join(repo.root, 'src', 'app.ts'), 'export const app = 1;\n');
+    repo.git('add', '-f', '.awm/sensors.json', 'src/app.ts');
+    repo.git('commit', '-q', '-m', 'feat: candidate');
+    accreditReviews(repo.root, repo.runId);
+  });
+  afterEach(() => { repo.cleanup(); });
+
+  test('the seal is refused with the step that unstages it, and then delivers', () => {
+    const record = `docs/awm/audit/${repo.runId}.jsonl`;
+    repo.git('add', '-A');
+
+    const refused = sealCycle(repo.root, repo.runId);
+
+    expect(refused).toMatchObject({ status: 'rejected', reasons: ['audit-staged'], details: [{ paths: [record] }] });
+    expect(refused.status === 'rejected' && refused.details[0].next).toContain(`git restore --staged -- ${record}`);
+
+    repo.git('restore', '--staged', '--', record);
+    expect(sealCycle(repo.root, repo.runId)).toMatchObject({ status: 'sealed' });
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'chore: run record');
+    expect(verifyDelivery(repo.root, repo.runId, { committed: true })).toMatchObject({ canDeliver: true, reasons: [] });
   });
 });

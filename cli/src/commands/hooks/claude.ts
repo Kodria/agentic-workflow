@@ -13,6 +13,7 @@ import { isDeadAwmHookEntry, backupManagedFile, syncExecutable, checkExecutable,
 import type { InstallOptions, InstallResult, UninstallResult, HookStatus, CheckResult } from './shared';
 import { buildContext } from '../../core/context/provider';
 import { collectAndWarn } from '../../core/orchestrators';
+import { isSessionId, type HostEventOutcome } from '../../core/currentness/entry';
 
 /**
  * Materializa el payload compuesto (using-awm + orquestadores declarados) en `skillDest`.
@@ -50,6 +51,38 @@ function writeMaterializedSkill(skillDest: string, registryRoot: string): void {
     fs.renameSync(tmpPath, skillDest);
 }
 
+/** Command the SessionStart entry runs beside the bootstrap script (ENT-02). Silent on stdout. */
+export const CLAUDE_ENTRY_COMMAND = 'awm hooks entry-receipt --agent claude-code';
+
+/**
+ * Claude Code `SessionStart` -> launch. Only `startup` and `clear` deliver instructions to a new
+ * session; resume, compact and fork keep their identity and therefore their receipt. The event
+ * must come with the hook environment, and its session_id must be the one the host exports.
+ */
+export function claudeEntryEvent(raw: unknown, env: NodeJS.ProcessEnv): HostEventOutcome {
+    // Cursor also runs ~/.claude/settings.json hooks; those are not Claude sessions.
+    if (env.CURSOR_VERSION) return { kind: 'ignored', reason: 'Cursor session running a Claude hook' };
+    const event = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    if (event.hook_event_name !== 'SessionStart' || !isSessionId(event.session_id) || typeof event.source !== 'string'
+        || typeof event.cwd !== 'string' || !path.isAbsolute(event.cwd)) {
+        return { kind: 'rejected', reason: 'not a Claude Code SessionStart event' };
+    }
+    if (!env.CLAUDE_PROJECT_DIR) return { kind: 'rejected', reason: 'not running as a Claude Code hook' };
+    if (env.CLAUDE_CODE_SESSION_ID !== undefined && env.CLAUDE_CODE_SESSION_ID !== event.session_id) {
+        return { kind: 'rejected', reason: 'event session differs from CLAUDE_CODE_SESSION_ID' };
+    }
+    const transcript = event.transcript_path;
+    if (transcript !== undefined && (typeof transcript !== 'string' || !path.isAbsolute(transcript)
+        || path.basename(transcript) !== `${event.session_id}.jsonl`)) {
+        return { kind: 'rejected', reason: 'transcript_path does not belong to this session' };
+    }
+    if (event.source !== 'startup' && event.source !== 'clear') return { kind: 'preserved', reason: `${event.source} keeps the session identity` };
+    return {
+        kind: 'launch',
+        launch: { provider: 'claude-code', sessionId: event.session_id, cwd: event.cwd, ...(transcript === undefined ? {} : { transcriptPath: transcript }) },
+    };
+}
+
 function isAwmEntry(entry: any, scriptsDir: string, matcher: string): boolean {
     return (
         entry?.matcher === matcher &&
@@ -58,23 +91,50 @@ function isAwmEntry(entry: any, scriptsDir: string, matcher: string): boolean {
     );
 }
 
-function routingCommand(event: 'start' | 'stop'): string { return `awm model-policy hook-event --event ${event}`; }
-function routingEntry(event: 'start' | 'stop'): { matcher: string; hooks: Array<{ type: string; command: string; async: false }> } {
-    return { matcher: '.+', hooks: [{ type: 'command', command: routingCommand(event), async: false }] };
+type RoutingEvent = 'start' | 'stop' | 'handback';
+/**
+ * Las tres entradas de captura nativa: emparejan routing (start/stop) y el dictamen de un
+ * encargo del ciclo. `SubagentHandback` entrega el informe en `tool_input.message`.
+ */
+const ROUTING_HOOKS: ReadonlyArray<{ eventName: string; event: RoutingEvent; matcher: string }> = [
+    { eventName: 'SubagentStart', event: 'start', matcher: '.+' },
+    { eventName: 'SubagentStop', event: 'stop', matcher: '.+' },
+    { eventName: 'PostToolUse', event: 'handback', matcher: '^SubagentHandback$' },
+];
+function routingCommand(event: RoutingEvent): string { return `awm model-policy hook-event --event ${event}`; }
+function isRoutingHook(hook: any, event: RoutingEvent): boolean {
+    return hook?.type === 'command' && hook.command === routingCommand(event) && hook.async === false;
 }
-function isRoutingEntry(entry: any, event: 'start' | 'stop'): boolean {
-    return entry?.matcher === '.+' && Array.isArray(entry?.hooks) && entry.hooks.some((hook: any) =>
-        hook?.type === 'command' && hook.command === routingCommand(event) && hook.async === false);
+function isRoutingEntry(entry: any, event: RoutingEvent): boolean {
+    const spec = ROUTING_HOOKS.find((item) => item.event === event)!;
+    return entry?.matcher === spec.matcher && Array.isArray(entry?.hooks) && entry.hooks.some((hook: any) => isRoutingHook(hook, event));
 }
-function mergeRoutingEntries(settings: any): boolean {
+/** Añade lo que falte; una entrada ya presente se respeta con lo que el usuario le haya sumado. */
+function mergeRoutingEntries(settings: any, settingsPath: string): boolean {
     let changed = false;
-    for (const [eventName, event] of [['SubagentStart', 'start'], ['SubagentStop', 'stop']] as const) {
-        if (!Array.isArray(settings.hooks[eventName])) settings.hooks[eventName] = [];
+    for (const { eventName, event, matcher } of ROUTING_HOOKS) {
+        if (settings.hooks[eventName] === undefined) settings.hooks[eventName] = [];
         const entries: any[] = settings.hooks[eventName];
-        const expected = routingEntry(event);
-        const index = entries.findIndex(entry => isRoutingEntry(entry, event));
-        if (index < 0) { entries.push(expected); changed = true; }
-        else if (JSON.stringify(entries[index]) !== JSON.stringify(expected)) { entries[index] = expected; changed = true; }
+        if (!Array.isArray(entries)) throw new Error(`${settingsPath}: hooks.${eventName} is not a list. Fix the file manually, then re-run.`);
+        if (entries.some(entry => isRoutingEntry(entry, event))) continue;
+        entries.push({ matcher, hooks: [{ type: 'command', command: routingCommand(event), async: false }] });
+        changed = true;
+    }
+    return changed;
+}
+/** Retira solo los hooks de AWM; una entrada que queda vacía desaparece. */
+function removeRoutingEntries(settings: any): boolean {
+    let changed = false;
+    for (const { eventName, event } of ROUTING_HOOKS) {
+        const entries: unknown = settings?.hooks?.[eventName];
+        if (!Array.isArray(entries) || !entries.some(entry => isRoutingEntry(entry, event))) continue;
+        const kept = entries.flatMap((entry: any) => {
+            if (!isRoutingEntry(entry, event)) return [entry];
+            const hooks = entry.hooks.filter((hook: any) => !isRoutingHook(hook, event));
+            return hooks.length === 0 ? [] : [{ ...entry, hooks }];
+        });
+        if (kept.length === 0) delete settings.hooks[eventName]; else settings.hooks[eventName] = kept;
+        changed = true;
     }
     return changed;
 }
@@ -135,6 +195,10 @@ export function installClaudeHook(options: InstallOptions): InstallResult {
             type: 'command',
             command: `${path.join(config.scriptsDir, 'run-hook.cmd')} session-start`,
             async: false
+        }, {
+            type: 'command',
+            command: CLAUDE_ENTRY_COMMAND,
+            async: false
         }]
     };
 
@@ -151,7 +215,7 @@ export function installClaudeHook(options: InstallOptions): InstallResult {
         status = 'installed';
     }
 
-    const routingChanged = mergeRoutingEntries(settings);
+    const routingChanged = mergeRoutingEntries(settings, config.settingsPath);
     if (!sessionChanged && !routingChanged) return { status: 'already-up-to-date', scriptsDir: config.scriptsDir, settingsPath: config.settingsPath, backupPath: null };
 
     // 7. Write settings
@@ -184,10 +248,21 @@ function checkSettingsEntry(settingsPath: string, scriptsDir: string, matcher: s
 function checkRoutingCapture(settingsPath: string): CheckResult {
     try {
         const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-        if (isRoutingEntry((parsed?.hooks?.SubagentStart ?? []).find((entry: any) => isRoutingEntry(entry, 'start')), 'start')
-            && isRoutingEntry((parsed?.hooks?.SubagentStop ?? []).find((entry: any) => isRoutingEntry(entry, 'stop')), 'stop')) return { ok: true, detail: settingsPath };
+        if (ROUTING_HOOKS.every(({ eventName, event }) => (parsed?.hooks?.[eventName] ?? []).some((entry: any) => isRoutingEntry(entry, event)))) {
+            return { ok: true, detail: settingsPath };
+        }
     } catch { /* missing or invalid settings cannot provide native capture */ }
     return { ok: false, detail: 'AWM native Claude routing hooks are missing; rerun awm hooks install --agent claude-code' };
+}
+
+function checkEntryCapture(settingsPath: string, scriptsDir: string, matcher: string, eventName: string): CheckResult {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        const entries: any[] = parsed?.hooks?.[eventName] ?? [];
+        if (entries.some((entry) => isAwmEntry(entry, scriptsDir, matcher)
+            && entry.hooks.some((hook: any) => hook?.command === CLAUDE_ENTRY_COMMAND))) return { ok: true, detail: settingsPath };
+    } catch { /* missing or invalid settings cannot capture the session start */ }
+    return { ok: false, detail: 'AWM session receipt hook is missing; rerun awm hooks install --agent claude-code' };
 }
 
 export function computeClaudeHookStatus(agent: 'claude-code'): HookStatus {
@@ -199,6 +274,7 @@ export function computeClaudeHookStatus(agent: 'claude-code'): HookStatus {
         runHookWrapper: checkExecutable(path.join(config.scriptsDir, 'run-hook.cmd')),
         settingsEntry: checkSettingsEntry(config.settingsPath, config.scriptsDir, config.matcher, config.eventName),
         routingCapture: checkRoutingCapture(config.settingsPath),
+        entryCapture: checkEntryCapture(config.settingsPath, config.scriptsDir, config.matcher, config.eventName),
     };
 
     const allOk = Object.values(checks).every((c) => c.ok);
@@ -229,12 +305,8 @@ export function uninstallClaudeHook(agent: 'claude-code'): UninstallResult {
     const entries: any[] = settings?.hooks?.[config.eventName] ?? [];
     const beforeLength = entries.length;
     const filtered = entries.filter((e) => !isAwmEntry(e, config.scriptsDir, config.matcher));
-    const startEntries: any[] = settings?.hooks?.SubagentStart ?? [];
-    const stopEntries: any[] = settings?.hooks?.SubagentStop ?? [];
-    const filteredStart = startEntries.filter(entry => !isRoutingEntry(entry, 'start'));
-    const filteredStop = stopEntries.filter(entry => !isRoutingEntry(entry, 'stop'));
-
-    if (filtered.length === beforeLength && filteredStart.length === startEntries.length && filteredStop.length === stopEntries.length) {
+    const routingRemoved = removeRoutingEntries(settings);
+    if (filtered.length === beforeLength && !routingRemoved) {
         return { status: 'not-installed', backupPath: null };
     }
 
@@ -245,8 +317,6 @@ export function uninstallClaudeHook(agent: 'claude-code'): UninstallResult {
     } else {
         settings.hooks[config.eventName] = filtered;
     }
-    if (filteredStart.length === 0) delete settings.hooks.SubagentStart; else settings.hooks.SubagentStart = filteredStart;
-    if (filteredStop.length === 0) delete settings.hooks.SubagentStop; else settings.hooks.SubagentStop = filteredStop;
     if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
 
     fs.writeFileSync(config.settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf-8');

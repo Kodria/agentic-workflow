@@ -18,6 +18,11 @@ export const fail = (code: string, message: string, remedy?: string): CommandRes
 });
 
 /** A shared-helper Failure as the stderr form. */
+/** Como `fail`, con el paso siguiente entero: recortado perdería los comandos que hay que ejecutar. */
+export const failWithStep = (code: string, message: string, step: string): CommandResult => ({
+    code: 2, stdout: '', stderr: `${line(`${code}: ${message}`)}\n  remedy: ${cleanText(step)}\n`,
+});
+
 export const failed = (f: Failure): CommandResult => fail(f.code, f.message, f.remedy);
 
 /**

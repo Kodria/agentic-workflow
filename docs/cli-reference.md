@@ -252,10 +252,16 @@ receipt, or the reverse.
 
 Run an arbitrary command and write a **MechanicalRunEvidence** receipt under
 `.awm/evidence/runs/` (gitignored). Sensors do **not** use this path:
-`awm sensors run` / `sliceCommand` keep contrast on sensor provenance
-(`cached`, fingerprint, digests). Use `evidence run` for reviewer-bound
-mechanical gates that are not sensor executions. The contract is tool-agnostic —
-any argv works; fixtures may use a stub.
+`awm sensors run` records its own [sensor receipt](#sensor-receipt). Use
+`evidence run` for reviewer-bound mechanical gates that are not sensor
+executions. The contract is tool-agnostic — any argv works; fixtures may use a
+stub.
+
+Every request runs the command again; an earlier receipt never answers for it.
+While the [quality cycle](#quality-cycle-awm-cycle) of the checkout is sealing,
+sealed or in recovery nothing is launched: exit `2`, and stderr reads, for
+example, `awm evidence run: omitted: the quality cycle is sealed; nothing was
+launched`.
 
 ```
 awm evidence run [--cwd <dir>] [--paths <patterns...>] -- <cmd...>
@@ -297,7 +303,9 @@ awm evidence verify [--cwd <dir>] <receipt-path> -- <expected argv...>
 | `-- <expected argv...>` | **Required.** Caller-supplied expected argv compared to the receipt's redacted argv. Omitting expected argv fails closed as `mismatch` (never `match` on tree/cwd alone). |
 
 Exits with machine-readable `match` or `mismatch` (reason named). Reviewers
-should prefer this over recomputing digests by hand.
+should prefer this over recomputing digests by hand. `match` says that the
+receipt corresponds to the current candidate; it does not stand in for a new
+run.
 
 ### `awm agent list`
 
@@ -335,7 +343,7 @@ Re-enable a provider through a normal `awm init --agent <provider>` run.
 Verify the project harness can actually gate **before** development starts.
 
 ```
-awm preflight [--json] [--verify-sensors] [--require-current] [--cwd <path>]
+awm preflight [--json] [--verify-sensors] [--require-current] [--cwd <path>] [--provider <target>]
 ```
 
 | Flag | Description |
@@ -344,6 +352,13 @@ awm preflight [--json] [--verify-sensors] [--require-current] [--cwd <path>]
 | `--verify-sensors` | Run the full, empirical sensor gate. This is the read-only handoff check for unattended execution. |
 | `--require-current` | Require fresh authoritative npm/Git currentness for the CLI and every configured registry. |
 | `--cwd <path>` | Project directory to check. Default: current directory. |
+| `--provider <target>` | Host whose session entry is checked. Default: `claude-code` inside a Claude Code session. |
+
+The `entry` check compares the current session with the receipt that
+[`awm hooks entry-receipt`](#awm-hooks-entry-receipt) wrote when it started. It
+blocks when the CLI, a registry or the instructions the session loaded have
+changed since (start a new session); when the entry cannot be verified it only
+warns. Only Claude Code sessions can be reported current.
 
 Where `awm doctor` answers *"is AWM installed correctly?"*, preflight answers *"can this project stop bad work from landing?"* — the distinction matters when onboarding a repository, because an install can be perfect while the project has nothing enforceable behind it.
 
@@ -396,6 +411,12 @@ migration: validation reports `migration-required` with reason `unmarked-plan` a
 exits 2 in both human and JSON modes. Unsupported or malformed compact declarations
 also exit 2; only a valid `compact-slices/v1` plan exits 0.
 
+A plan that carries the standalone mark `<!-- AWM:AUTHORING v1 -->` opts into
+extra structural checks on its declared impacts and proofs. A valid one is
+reported as `authoring v1 structure only, proof sufficiency requires review`:
+the command checks shape and cross-references, not whether a proof catches a
+defect. Plans without the mark are read as before.
+
 ```bash
 awm plan validate PLAN_PATH [--json] [--cwd <path>]
 ```
@@ -408,6 +429,10 @@ provider and, when requested, that consumed contracts are current, their declare
 sensors have an empirical PASS. It never initializes a journal or dispatches an
 agent. A blocked JSON report is the remediation boundary; it is not permission
 to run the plan.
+
+Admission runs the same session entry control as [preflight](#awm-preflight). A
+stale session is blocked with `ADMISSION_ENTRY_RELOAD_REQUIRED` before any other
+gate; the report carries the verdict in `entry`.
 
 Consumed contracts include the configured registry supplying installed native
 planning/execution skills, even when the plan cites only project files. The
@@ -596,6 +621,13 @@ reports the project-owned Context Kernel state:
 | Valid v1 index and markers | pass / `ready` | selective eligible |
 | Absent | advisory / `ready` | legacy full context |
 | Partial or invalid | failure / `degraded` | repair before unattended handoff |
+
+A kernel marker or rule anchor on a line of its own is the marker, and any other
+mention of it is prose. Without such a line, one that is indented or shares its
+line counts too, as long as there is exactly one. A mention inside a code fence
+or inline code never counts. To be found by the partial-index check (an anchor
+the index does not list, or markers in a root file outside `kernelFiles`), a
+marker has to be on its own line.
 
 `awm update` and `awm preflight` never rewrite project-owned `AGENTS.md`,
 `CONSTITUTION.md`, `CLAUDE.md`, `.awm/context/index.json`, or context cards.
@@ -892,7 +924,7 @@ Sensors are deterministic checks (tsc, ESLint, Semgrep, depcheck, …) whose out
 
 Pack variants and project/pack-bound sensor entries may declare `inputs`: a nonempty list of relative globs (no `..`, no `{}` / `!`) naming the paths that sensor measures. Effective `inputs` come only from the pack declaration or an explicit project override — the CLI never invents globs from `--changed` or stack detection.
 
-When a selected sensor has no effective `inputs`, the CLI always executes it for that selection and never treats a prior result as a cache hit for that sensor. Preflight and `awm sensors status` surface a non-blocking warning that such sensors are not cacheable.
+Declared `inputs` do not make a result reusable: every selected sensor executes on every request ([D-027](decisions.md#d-027)). The declaration only selects which cause the run output names in each sensor's [`reuse` field](#every-request-executes).
 
 `closureOnly` is a **sensor-level** boolean on the sensor object (like `fast`), not a per-variant field. Effective value = project manifest override ?? pack sensor default ?? `false`. Baseline packs default `mutation` to `closureOnly: true`; `security` may; `test` must not. Projects may override it in `.awm/sensors.json`.
 
@@ -1017,15 +1049,21 @@ awm sensors run [--fast | --slow | --all | --slice] [--changed] [--base <ref>] [
 
 Stdout is always a JSON verdict object (there is no `--json` flag on this command).
 
+**Windows.** Sensor command lines (`cmd` / `changedCmd`) do not look for
+programs in the current directory. Write a script that lives in the repository
+with `.\`, for example `.\gradlew test`; a bare `gradlew test` is searched in
+`PATH` only. When that is why a command failed, the sensor's output says so.
+Elsewhere the CLI also takes a program named bare only from `PATH`.
+
 | Flag | Description |
 |---|---|
-| `--fast` | Fast sensors only (tsc, lint) — what the per-edit hook runs. |
+| `--fast` | Sensors selected by their effective fast flag, including tests if marked fast. Kept for older per-edit hooks: like `hook-fast`, it runs nothing while the cycle is frozen. |
 | `--slow` | Slow sensors only (semgrep, mutation). |
 | `--all` | All sensors regardless of speed. |
 | `--slice` | Every selected enabled applicable sensor whose effective `closureOnly` is not true, plus any `closureOnly` sensor that opts in with a usable structured `sliceCommand` (see below). Bare `closureOnly` without `sliceCommand` is still skipped with a synthetic `skipped` reason. Makes `isFullSelection` false — **no Change Record receipt**. Combined with `--fast` means the intersection (fast ∧ (not closureOnly ∨ has sliceCommand)). `--slice` cannot be combined with `--all` or `--slow` (the CLI refuses those invocations). |
-| `--changed` | Argv-scope opted-in sensors to files changed vs `--base` (not the digest cache). |
+| `--changed` | Argv-scope opted-in sensors to files changed vs `--base`. |
 | `--base <ref>` | Comparison point for `--changed` (default: HEAD). With `--slice`, when a selected sensor will execute `sliceCommand`, this is the **required** slice-start SHA for that sensor's file scope — not a silent branch-wide default. |
-| `--no-cache` | Ignore fingerprint result-cache hits and execute every selected sensor that would otherwise run. Alone, does not make the selection partial for receipt purposes. |
+| `--no-cache` | Accepted for compatibility and has no effect: results are never reused. |
 
 #### `sliceCommand` (structured opt-in on `--slice`)
 
@@ -1069,50 +1107,60 @@ The JSON is written before the process exit is set, so non-pass automation can
 still parse the evidence. A baseline can only suppress findings from a sensor
 that produced its own verdict; it never certifies an incomplete execution.
 
-#### Result cache
+#### Every request executes
 
-Operator `awm sensors run` (unless `--no-cache`) may reuse a prior raw result when the sensor has effective `inputs` and the fingerprint + input digest still match. Cache files live under the **git-root** `.awm/sensors/runs/` directory (same tree as receipts; gitignored), not under a nested package-only manifest tree when those differ.
+No earlier result answers a new request: every selected sensor runs, whether or
+not its files changed. There is no result cache; files an earlier version left
+under `.awm/sensors/runs/` are not read as results. Each sensor in the output
+says why in `reuse`:
 
-**Cache hit semantics:** a hit restores the stored raw (pre-baseline) result, then the CLI applies the current `.awm/sensors.baseline.json` so reported status can change without re-exec when baseline membership changes. Stdout JSON marks each cached sensor with `cached: true` and provenance: origin commit when known, `originDirty` (true when the entry was written while the worktree was dirty relative to HEAD under the existing dirty rules), input digest, and fingerprint id. The CLI does not claim a tool re-executed when the status was cached.
+```json
+{ "reuse": { "reusable": false, "reason": "unknown-inputs", "detail": "inputs-not-enumerable" } }
+```
 
-**Fingerprint and always-measured paths:** the cache key includes a `sensorFingerprint` over effective `variantId` (when pack-bound), command (and changedCommand / sliceCommand when present for that scope mode), **live** tool/runtime versions from this run's `liveState` (not solely init-time stamps), `cliVersion`, and the effective `inputs` list. If a required live version cannot be obtained, that sensor neither reads nor writes the cache. The input digest always measures (repo-root normalized): `.awm/sensors.json`; pack assets of the effective variant; `requirements.configFiles` when present; `package.json` when the variant uses package-manager / package-script resolution or declares `packageJsonFields`; and lockfiles present at the package root. `.awm/sensors.baseline.json` is **not** in the cache digest (baseline is re-applied every run) but remains in the validate always-measured set.
+`reason` is `unknown-inputs` for a sensor that ran, with `detail`
+`inputs-not-enumerable` (it declares `inputs`, which do not enumerate everything
+the tool reads) or `no-input-contract` (it declares none). A sensor that did not
+run has `reason: "deferred"` and no `detail`.
 
-**Scoped ⟂ full isolation (D-026):** when `--slice` executes `sliceCommand`, the CLI may read/write a **scoped** cache entry whose key includes an explicit `scope=slice` marker, the sliceCommand fingerprint components, and the resolved slice file-scope digest (existing path **content** plus deleted-path name markers — deletes never enter tool argv). Full-gate runs (`requestedScope === 'full'`) never read or write scoped entries, and a scoped pass never surfaces as `cached: true` on a full-gate run. Full-gate reuse follows existing full-scope digest rules only: when effective `inputs` are unchanged, `cached: true` is allowed and docs/finish must not force expensive re-exec with `--no-cache` solely because context files outside those `inputs` changed. `--changed` still must not write a full-scope cache entry. Project-declared sensors may attach a scoped plan (fingerprint/digest measurements) when `inputs` and slice fingerprint components exist; without live tool/runtime versions they still do not read or write cache entries (RF-2.10).
-
-**What may be stored (`failureKind`):** the interpreter tags `fail` with `failureKind: 'findings' | 'missing-binary' | 'exit-code'`. Only raw `pass`, or raw `fail` with `failureKind === 'findings'` and at least one finding, is written. `missing-binary`, `exit-code`, inconclusive, skipped, crash/timeout, and findings-less fails are never cached. `--changed` keeps argv scoping and must not write a full-scope cache entry (`requestedScope === 'full'` only). Callers such as `preflight --verify-sensors`, admission `readOnly`, and `awm sensors baseline` / `ignoreBaseline` leave cache use off. Scoped and full cache writes are also skipped on timeout / unusable `sliceCommand` results.
-
-#### Sensor receipt
-
-A clean, complete **full-gate** run on a committed tree leaves a receipt that [`awm change`](#awm-change-new-slug) later binds to a Change Record. The receipt is written to `.awm/sensors/runs/<full-commit-sha>.json` (mode `0600`, replaced atomically), next to a `.gitignore` containing `*` that the command creates with the directory, so `git add -A` can never commit receipts. New receipts use **schema `2`**: they keep `schema`, `commit`, `ranAt`, `cliVersion`, `overall`, `sensors` (name to status, sorted by name) and a `digest` that readers recompute, and add `measurements` (per cacheable sensor: `inputs`, `packageRootRel`, `inputDigest`, `sensorFingerprint`, `measuredPaths`) plus `alwaysMeasuredPaths` (validate always-measured set, including `.awm/sensors.baseline.json`). Schema `1` remains readable with legacy late-path rules. A receipt whose digest or shape does not match is treated as absent (`receipt-invalid`). Cached passes may appear on a full-gate receipt when every selected sensor is an executed or valid cached `pass` after baseline. A `fail` verdict is recorded too; only `overall: pass` satisfies `change validate --strict`.
-
-**RF-4.6 / Change Record honesty:** if **any** sensor recorded on the verification receipt had no effective authored `inputs` at certification, `change validate` applies **schema-1 late-path** rules for that record (only `docs/changes/` carved out, plus runtime-state exclusions). Schema-2 unmeasured-path relaxation applies only when **every** sensor on the receipt had effective authored `inputs`. Stock pack defaults often leave `test` (and similar) without `inputs`, so a docs-only HEAD advance still needs a new full-gate `awm sensors run` unless the project overrides `inputs` on every sensor. “Seconds after docs-only” requires those project overrides.
+**While the quality cycle is frozen.** When the cycle of this checkout is
+sealing, sealed or in recovery, an explicit `awm sensors run` launches nothing
+and prints the omission, exit `1`:
 
 ```json
 {
-  "schema": 2,
-  "commit": "a7fb2d2236ab8e38ad7c31e0f5cdaa1bb461e694",
-  "ranAt": "2026-10-27T18:01:47.913Z",
-  "cliVersion": "9.21.0",
+  "sensors": [],
+  "overall": "skipped",
+  "reason": "quality-cycle-sealed"
+}
+```
+
+`awm sensors baseline` then leaves the baseline file unchanged and exits `1`
+(`Baseline left unchanged: no sensor was launched (quality-cycle-sealed)`).
+`--fast` without `--slow` or `--all` is also omitted on a `closed` or
+`legacy-complete` cycle; see [`hook-fast`](#awm-sensors-hook-fast) for the
+states.
+
+#### Sensor receipt
+
+A clean, complete **full-gate** run on a committed tree leaves a receipt that [`awm change`](#awm-change-new-slug) later binds to a Change Record. The receipt is written to `.awm/sensors/runs/<full-commit-sha>.json` (mode `0600`, replaced atomically), next to a `.gitignore` containing `*` that the command creates with the directory, so `git add -A` can never commit receipts. New receipts use **schema `1`**: `schema`, `commit`, `ranAt`, `cliVersion`, `overall`, `sensors` (name to status, sorted by name) and a `digest` that readers recompute. Schema `2` receipts written by earlier versions remain readable, and their per-sensor measurements earn nothing. A receipt whose digest or shape does not match is treated as absent (`receipt-invalid`). A `fail` verdict is recorded too; only `overall: pass` satisfies `change validate --strict`.
+
+A receipt is valid only for the verified commit. Every later change outside `docs/changes/` is late, documentation included, whatever inputs the sensors declare (for a record added under a [quality cycle](#quality-cycle-awm-cycle), the cycle's delivery check decides instead).
+
+Under an open quality cycle, a run that leaves a receipt also ties it to that run, which [`awm cycle seal`](#awm-cycle-seal) requires. If it cannot, the verdict and receipt stand and stderr says `awm: receipt not bound to the run: ...`.
+
+```json
+{
+  "schema": 1,
+  "commit": "3c60912fa21e258ff0e7c34ca3a6518967605731",
+  "ranAt": "2026-12-25T06:30:34.026Z",
+  "cliVersion": "9.24.3",
   "overall": "pass",
   "sensors": {
-    "lint": "pass"
+    "nofile": "pass",
+    "unit": "pass"
   },
-  "measurements": {
-    "lint": {
-      "inputs": ["src/**/*.ts", "tsconfig.json"],
-      "packageRootRel": "",
-      "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "sensorFingerprint": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "measuredPaths": [".awm/sensors.json", "package-lock.json", "src/a.ts", "tsconfig.json"]
-    }
-  },
-  "alwaysMeasuredPaths": [
-    ".awm/sensors.baseline.json",
-    ".awm/sensors.json",
-    "package-lock.json",
-    "package.json"
-  ],
-  "digest": "sha256:f04ce0c78efd03ae74054fe5ec94edfdd7bd7062231d2d4e7c82fc322af9425a"
+  "digest": "sha256:1d5ff8028ed355be3ba837143b92148e0baabcb0b464c3217ae68453c9e83599"
 }
 ```
 
@@ -1121,6 +1169,8 @@ No receipt is written, and stdout and the exit code stay exactly as above, when:
 - the selection is partial (`--fast` or `--slow` alone, `--changed`, or `--slice`; `--all` and no flag are full). This case is silent for speed/changed filters; `--slice` never certifies a Change Record receipt.
 - the working tree has any uncommitted or untracked change before the run, apart from the local state under `.awm/sensors/runs`, `.awm/journal`, `.awm/ledger`, `.awm/evidence` and `.awm/track.json`. A modified tracked `.awm/sensors.json` does count.
 - HEAD moved or a tracked file changed during the run. Untracked files that sensors create (build or coverage output) do not prevent it.
+- a sensor did not finish (for example, a timeout or a signal cut it off).
+- **under the [quality protocol](#quality-cycle-awm-cycle) only**, a file that Git was told not to check (`assume-unchanged`, `skip-worktree`, sparse checkout) differs from HEAD or is missing. The protocol applies when a configured registry declares `quality-evidence/v1` (or cannot be read), or while this repository keeps a run of it that was not closed. The line on stderr names the files that differ and those that are not on disk, and what to do with each; a sparse checkout therefore gets no receipt there. Without the protocol, the receipt follows what Git reports as clean.
 - no sensor ran, every sensor was skipped, the manifest had schema-invalid entries, the manifest is on the `generic` fallback over a real stack (`packDrift`), or the verdict is `not_certified`: a receipt certifies the whole declared sensor set or nothing.
 - the manifest that ran is not the repository root's `.awm/sensors.json`, for example when run from a package directory of a monorepo.
 
@@ -1204,9 +1254,216 @@ Do **not** combine `--coverage` / coverage thresholds on the test sensor command
 
 ### `awm sensors install`
 
-Install the **`PostToolUse`** hook in `~/.claude/settings.json` so fast sensors run automatically after each file edit. This installs **only the per-edit *trigger*, not the sensors** — the checks and the completion gate are identical on every agent. **Claude Code only:** OpenCode has no hooks, so it has nothing to install here; it runs the same sensors at the completion gate (`awm sensors run`, via `verification-before-completion`). The difference is *cadence* (Claude gets an extra early loop), not *coverage*.
+Install the **`PostToolUse`** hook in `~/.claude/settings.json` so fast sensors run automatically after each file edit. This installs **only the per-edit *trigger*, not the sensors** — the checks and the completion gate are identical on every agent. **Claude Code only:** OpenCode has no hooks, so it has nothing to install here; it runs the same sensors at the completion gate (`awm sensors run`, via `verification-before-completion`). The difference is *cadence* (Claude gets an extra early loop), not *coverage*. The installed command is `awm sensors hook-fast`; an entry that still says `awm sensors run --fast` is updated in place by `awm sensors install` and `awm update`, leaving other hooks as they are.
+
+### `awm sensors hook-fast`
+
+What the `PostToolUse` hook runs: the fast sensors, unless the quality cycle of this checkout is frozen. The reason names why:
+
+| `reason` | When |
+|---|---|
+| `quality-cycle-sealing`, `-sealed`, `-closed` | The cycle's phase record says so. `closed` does not carry over to a later explicit run. |
+| `quality-cycle-legacy-complete` | No open run, and this branch committed an `awm-qa-complete` marker on a plan without the new protocol. |
+| `quality-cycle-recovery` | The phase record cannot be trusted, or a marker has no proven seal or provenance: uncommitted, under an open run, or on a `quality-evidence/v1` plan. |
+
+A linked `.awm` or `.awm/evidence` does not freeze by itself: only cycle state behind the link does. When `recovery` comes from something that could not be read, `remedy` names the path, the cause and the next step.
+
+A seal keeps freezing on a branch cut from the one that sealed (for documentation, retrospective or close) while HEAD holds the sealed commit, the delivery base has not taken it (on the trunk, being in the base is not delivery) and nothing technical changed since, committed or not. A technical change, a merge after the seal or a run bound on that branch is new work. A run only opened (`pending`, no `cycle bind` yet) relieves nothing: the seal keeps freezing, also for a request that names the sealed run, and it is `cycle bind` that starts the new work, before any change. In the checkout that holds the sealed run, `bind` is refused (`destination-occupied`) until that run is closed; meanwhile bind the new run to another worktree. The working tree is compared as Git sees it (only the paths it reports are read), so a change hidden from Git keeps the seal in place; delivery still reads the whole tree. A seal that could be the one checked out (it shares undelivered work with the branch that sealed, or it was taken on the trunk) and whose approval, phase state or manifest cannot be read leaves the branch in `recovery`.
+
+While frozen nothing is launched and the output is `overall: "skipped"` with that reason, never a pass, and the command exits `0` so the host does not report an error on every edit (`awm sensors run --fast` keeps its usual exit code). Known limit: a marker committed directly to the base branch, with no open run or phase record, cannot be told apart from a historical one.
 
 ---
+
+## Quality cycle (`awm cycle`)
+
+`awm cycle open --flow <id>` negotiates the `quality-evidence/v1` protocol with the configured registries. A registry declares it with `"protocols": ["quality-evidence/v1"]` in its `awm-registry.json`; the run then pins the CLI version and that registry's commit (`protocol` in the output, `null` when none declares it). Until the run is closed, while the installed pair differs from the pinned one it is suspended (`incompatible-pair`, `protocol-pair-mismatch`, `ADMISSION_PROTOCOL_PAIR_MISMATCH`): it is not resumed, nothing is dispatched and no plan is admitted; restoring the pair resumes the same run id. A sealed run stays frozen, so no sensor runs. On a run not yet sealed, an explicit `awm sensors run` and the edit hook keep working: they neither resume nor admit the cycle. The suspension never prevents [`awm cycle abandon`](#abandon) of an unsealed run, and its message names that way out. A closed run no longer depends on the pair. A run that negotiated nothing cannot be sealed (`protocol-not-negotiated`).
+
+Errors print `awm cycle <verb>: <code>: <message>` on stderr and exit `1`;
+`seal`, `apply` and `finish` print a `{"status":"rejected","reasons":[...],"details":[...]}`
+report instead, where each detail names the next step.
+
+| Verb | What it does |
+|---|---|
+| `open --flow <id> [--base <ref>]` | Reserve a run and freeze the expectations of a flow. Prints `runId`, `state`, `protocol`. QA reviews from the merge base of HEAD with the delivery base ([what QA reviews](#the-run-base)). |
+| `bind --run <id> --worktree <path>` | Transfer custody once to a worktree of this repository, or to this checkout. Required before `reserve` or `seal`, even when you stay in the same checkout. |
+| `resume --run <id>` | Continue a run from its bound root. |
+| [`abandon --run <id> --reason <text>`](#abandon) | Drop a run for good: an unsealed one from its checkout, or with `--checkout-lost` one whose checkout is gone. It certifies nothing. |
+| `observe --run <id>` | Record one typed fact, a JSON object read from stdin, as an agent declaration. |
+| `reserve --run <id> --scope <id> ...` | Reserve one delegated dispatch (see below). |
+| `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. With `--slice`, `--base <commit>` narrows the diff to the slice; with `--branch` it may only be the QA base of the run: the seal certifies from there, and a two-point diff from an earlier commit would hide what the branch reverts or deletes. With `--dispatch`, the plan it delivers is [bound to that reservation](#capsule-plan). |
+| `verdict --run <id> --dispatch <id>` | Read what was accredited for a dispatch. Codex adds `--parent-thread <id>`. |
+| `policy propose --file <path>` | Show the change of a proposed write policy and its approval digest; writes nothing. |
+| `policy accept --file <path> --approve <digest>` | Write and commit `docs/awm/workflow.json`. Run only with the owner's explicit approval, before the seal. |
+| [`seal --run <id>`](#awm-cycle-seal) | Approve one commit after QA. |
+| `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
+| `apply`, `finish` | The steps after the seal (below). |
+
+### Capsule plan
+
+A capsule never hands out a plan the [seal](#awm-cycle-seal) would refuse for
+one of these two reasons. It is refused before anything is delivered or recorded:
+
+- A journal of this branch that is not complete is bound to another plan, or to
+  another version of it. This holds with and without `--dispatch`.
+- The capsule has `--dispatch` and its plan is not under `docs/plans/`.
+
+`capsule --dispatch <id>` also says which review the capsule is for, and the CLI
+then holds that review to the plan it delivered:
+
+- A reservation made with `reserve --plan` only takes a capsule of that plan, in
+  the same effective version (checkboxes and phase marks do not change it). Any
+  other is refused before it is delivered, and nothing is recorded.
+- A reservation without a plan keeps the plan of the first capsule delivered to
+  it; a capsule of another plan or version is refused.
+- At the [seal](#awm-cycle-seal), the plan delivered to each review that counts
+  has to be the sealed one (`plan-mismatch`), also without `--plan`.
+
+That binding is per reservation: a new round starts clean, and only the latest
+round of each obligation counts. For branch QA, reserve each parallel quality reviewer
+with its own `--lens`, repeat that lens on its capsule and use an explicit `--round` on
+the reservation. All panel returns for that same obligation, candidate and round
+count, even with an omitted lens. A clean peer cannot clear a pending review or a
+rejection. Reserve a new round for the same lens after correction. A capsule asked for without `--dispatch`
+cannot be attributed to a review, so it binds nothing. Capsules are not required.
+
+### The run base
+
+`open` resolves the delivery base as `change new` does (`--base`, else the first default branch that shares history with HEAD) and keeps its ref. Pass `--base <ref>` when the branch delivers somewhere else: a branch, a tag or a commit id. Revision syntax (`HEAD~1`, `@{...}`, ranges) is not accepted, and a name that cannot be resolved is refused.
+
+What QA reviews (capsule, reservations, verdict checks and the seal) starts at the merge base of HEAD with that ref **as it is at that moment**, not at the HEAD the run was opened at. So design, plan and code committed before `open` are reviewed too. While the ref follows the delivery base (a branch name), QA reads the diff that will be delivered, and what a merge of the base brought in is not in it. A commit id stays where it is, and with no resolvable base the run base is used: then what a merge brought in stays in QA's diff, and a path both sides changed is [not certified](#when-a-sealed-run-is-required). When the merge base moves (the base was merged, or took commits of the branch), the verdicts already given are stale. The seal records the base it used.
+
+Declared limit: the delivery ref is local. Moving it (a local or remote-tracking branch) over commits of the branch before the reviews narrows what QA reads; the record is derived from the same ref, so only a clone with the real base sees the wider range.
+
+The **run base** (the merge base at `open`; HEAD when no default base can be resolved, and then a run covers only what comes after it) takes over while HEAD is not ahead of the delivery base: work on the trunk itself. Phase marks and the worktree `bind` accepts are still judged against the HEAD at `open`.
+
+### When a sealed run is required
+
+With the protocol required, `change new` and `change new --refresh` certify only what a sealed, closed, certified and still deliverable run covers. Anything else is refused, and a sensor receipt for HEAD is never used instead: not finding a run does not fall back to the historic rules.
+
+The protocol is **required** when:
+
+- a configured registry declares `quality-evidence/v1` (or its `awm-registry.json` cannot be read); or
+- the repository keeps a run that negotiated it and did not close: open, sealed but not closed, or abandoned; or
+- it keeps a run record that cannot be read.
+
+A run that negotiated nothing leaves no obligation, open or abandoned. When an unreadable manifest is what requires the seal, the refusal names the registry and its repair.
+
+So a run keeps its obligations when the CLI and registry pair changes or the registry is removed: restore the pair and complete a cycle, or use the [exemption](#awm-change-validate-path). A repository that abandoned a run keeps requiring a seal after uninstalling the registry. Everywhere else the historic rules apply.
+
+A run **covers** a branch when this checkout sealed it, the base its seal records is the delivery merge base or an ancestor of it, the sealed commit is in `merge-base(base, HEAD)..HEAD`, and nothing after that commit goes beyond what the delivery check allows. A seal whose base is later than the merge base is refused (`cycle-not-sealed`), naming the commits its QA never reviewed: open a run with `--base <merge-base>` and take the change through QA. So is a seal when a path the branch changes against the delivery base also changed in that base after the point QA read from: its QA diff did not show what the branch does to what the base holds now. That happens when the base was merged under a QA base that did not follow it (`--base <commit>`, or none resolved), or took commits of the branch after the seal. The refusal names the paths, with the same remedy. When HEAD is not ahead of the delivery base (work on the trunk itself), pass `--base <ref>` naming where the work starts.
+
+When a seal this checkout already holds covers the branch from another delivery base, the refusal names that `--base` first, after checking that it certifies: the branch the run was opened against, when it is ahead of the base asked for (stacked branches), or, when the run was opened against the default delivery base and HEAD is on that branch (the trunk), the commit QA read from. Opening against a feature branch's own name or `HEAD` does not make it a trunk, and a repository without a remote whose trunk is not `main` or `master` gets no such proposal. A base pinned to a commit, or one behind the base asked for, is never proposed.
+
+Local cycle state **applies** to the branch when it is:
+
+- a seal whose commit is in that range, held by this checkout even if it was taken while the checkout had another path (renamed or copied): the delivery check then refuses it (`seal-foreign-checkout`);
+- a lost seal, or one whose commit left the history, of a run whose record names this checkout and this branch (or whose audit record the branch adds), while the audit record is not in the base;
+- a run that did not close, or was abandoned, whose record names this checkout and this branch, while its audit record is not in the base. A seal taken after an abandonment supersedes it when that seal covers the branch, or was taken by this checkout for this branch and is in its history; a seal of another branch that reached the base does not. A run abandoned without ever being bound does not void a seal that covers the branch (one with no branch name, opened with HEAD detached, applies to none once abandoned); where no seal covers, it applies like any other. An open run is never superseded: seal it or abandon it, and the refusal says when abandoning it leaves a covering seal in force (it was never bound).
+
+While applicable state is open, abandoned, limited, incompatible or not deliverable, there is neither success nor exemption. AWM does not guess from ancestry, the reflog, patch identity or content which other branches carry the work of a run: a branch that no sealed run covers is simply not certified.
+
+### `abandon`
+
+```
+awm cycle abandon --run <id> --reason <text> [--checkout-lost]
+```
+
+`abandon` drops a run for good. It takes an explicit run id and a reason of one line (at most 500 characters).
+
+- **Without `--checkout-lost`** it admits only an unsealed run, from the checkout that holds it (the same directory, even after it was moved or renamed; the record is then written where it is now). A sealed run is refused (`reopen` it first), and so is a closed one, a run of another checkout, and a checkout with uncommitted changes (commit or discard them first).
+- **With `--checkout-lost`** it is the administrative recovery of a run whose checkout is gone for good, and the only way out for a sealed one. It is accepted only when all of this holds: the path of the checkout does not exist (one that cannot be read does not count); no registered worktree is that checkout, and no registered worktree has a missing directory (run `git worktree repair` or `git worktree prune` first, after `git worktree unlock <path>` for a locked one, which `prune` skips); and neither this checkout nor another registered worktree holds the local state of the run (`.awm/evidence/cycles/<id>`). On any doubt it is refused. When another directory now stands at the path of the checkout, neither form works while it is there: move it elsewhere (or remove it), then use `--checkout-lost`.
+
+Both work while the pinned CLI and registry pair differs. `abandon` adds `run.abandon` to the run's audit record with a digest of the reason (the text stays in the local cycle record, out of Git), deletes neither the run directory, the seal state nor any other evidence, and repeating it changes nothing. It prints `runId`, `status`, `repeated`, `recorded` (`audit`, or `local` when the audit record cannot be written) and `next`.
+
+An abandoned run is terminal: it never completes a seal, the docs or retro phase, the closure, a Change Record or a delivery (`run-abandoned`), even if its checkout reappears. Afterwards the checkout is free: the edit hook and explicit launches are no longer held by that run and a new run can be opened and bound. A QA mark left in a plan without a seal keeps silencing the edit hook, as any such mark does, until it is removed (`reopen` removes it). The abandoned run's audit record stays in `docs/awm/audit/`: commit it before sealing another run. The work is not certified by abandoning it: on its branch it needs a new sealed run, unless the run was never bound and another run's seal already covers the branch.
+
+Known limit: a worktree moved by hand, pruned, and holding no local cycle state cannot be told apart from a deleted one. If it reappears, its run stays abandoned.
+
+### `awm cycle reserve`
+
+```
+awm cycle reserve --run <id> --scope <id> [--kind implementation|review] [--provider claude-code|codex|cursor]
+                  [--session <id>] [--phase <phase>] [--role <role>] [--lens <lens>] [--round <n>]
+                  [--implementer parent|<dispatchId>] [--plan <path>] [--requested-model <id>]
+```
+
+The default kind is `review`, which requires `--phase`, `--role` and at least
+one `--implementer`. A review of the whole branch is reserved with `--scope
+branch`; only that scope, with `--phase qa`, covers a QA track at the
+[seal](#awm-cycle-seal). `--session` defaults to `CLAUDE_CODE_SESSION_ID`; pass it
+on other hosts. The output carries `dispatchId`, `header`
+(`AWM-DISPATCH/1 <dispatchId>`) and `capture` (`installed`, `missing`,
+`on-collection` or `unknown`: whether the host hook that collects the verdict is
+there). The header must be the first line of the delegated prompt, and the
+reviewer's final message ends with one line:
+
+```text
+AWM-VERDICT/1 {"dispatchId":"<dispatchId>","result":"clean","findingIds":[]}
+```
+
+`result` is `clean`, `changes-requested` or `interrupted`.
+
+### `awm cycle seal`
+
+```
+awm cycle seal --run <id> [--plan docs/plans/<plan>.md]
+```
+
+Seal runs no sensor and no test: it judges what already exists. The run must
+be bound (`awm cycle bind`; otherwise `invalid-state: the run is not bound to
+a worktree`). In order:
+
+1. Commit everything. A dirty tree is rejected (`tree-dirty`).
+2. Run full `awm sensors run` on that commit, after binding, and get `pass`.
+   A project whose committed manifest declares `opt-out` or `native-gate` skips
+   this and seals as `not_certified`.
+3. Get the reviews of that commit accredited and clean, by reviewers that are
+   not implementers and with no blocker or pending dispatch. What is required
+   follows the flow frozen at `open`:
+   - `development-process`, a flow that declares a `qa` step that applies or
+     whose applicability is unknown (an approved project exception on that step
+     changes nothing), and a flow that cannot be reconstructed
+     from the run record: both QA tracks, a `fidelity` review and a
+     `quality-lens` (or `security`) review, by different reviewers, each reserved
+     with `--phase qa --scope branch`. The reservation is what says a review is of
+     the branch: one of a slice or a task (any other scope) covers neither track,
+     with a plan or without one;
+   - any other admitted flow (for example `systematic-debugging`): at least one
+     independent review of this commit (`review-missing` otherwise).
+
+   Whether one review is enough is decided at `open` and kept with the run in
+   `<git-common-dir>`, not read back from the versioned audit record: what that
+   record says can only add obligations. An agent declaration never relaxes this. Sensors, distinct identities and the
+   order of specification and code-quality reviews are required alike. An
+   obligation is its phase, role, lens and scope: a rejection is only resolved
+   by a later review of that same obligation. If the
+   branch has a journal in progress, `awm job gate` governs instead.
+4. `awm cycle seal --run <id>`, with `--plan` if the run does not name one yet.
+   The plan of the run is what `--plan`, an earlier seal, the journal, the
+   [capsules delivered](#capsule-plan) to the reviews that count and the
+   `reserve --plan` of its reviews name: those of the `qa` phase or, when none of them
+   names a plan, those of the other phases (of each review, its latest reservation
+   that names one). Leaving `--plan` out does not drop it. Two
+   different names are refused (`plan-mismatch`), and so is a plan that is not in
+   the commit (`plan-invalid`); a new round of the review replaces the name it gave.
+
+A run that negotiated no protocol cannot be sealed. The output is
+`{"status":"sealed","level":"certified"|"limited",...}`. With a plan, seal
+appends the `awm-qa-complete` mark to it; commit that change later with the
+other phase marks.
+
+### After the seal
+
+In this order:
+
+1. `awm cycle apply --run <id> --phase docs|retro --file <patch.json>` for the guides the approved policy grants, then `awm cycle finish --run <id> --phase docs` and `--phase retro`. Commit those changes.
+2. `awm cycle finish --run <id> --phase close [--delivery merged|pull-request|kept|discarded|unknown]` checks the delivery, records `run.close` and closes the run. A closed run takes no further phase writes and is not reopened. Run the same command again after step 3: on a closed run it checks that HEAD holds the complete record and that nothing else moved since the seal, and rejects by name otherwise. This is the delivery check of a `not_certified` run.
+3. Commit the complete record by its exact path: `git add -f -- docs/awm/audit/<id>.jsonl` and `git commit`. A missing or empty record is only warned about; one that lost lines (`audit-incomplete`) or is not committed (`audit-uncommitted`) blocks delivery.
+4. For a certified run: `awm change new <slug>`, then `awm cycle apply --run <id> --phase record --file <patch.json>` for the narrative (`title`, `summary_short`, `manual_validation`, `risks`, `rollback` and the four body sections; nothing else), commit the record alone, and `awm change validate --strict`. Pass the same `--base <ref>` to `change new`, `apply --phase record` and `change validate`: `apply` resolves and refuses it as `change new --refresh` does, holds the same coverage from it (without it, from the default delivery base), and takes it only for `--phase record`. The record holds the fields derived from one base: when the base given to `apply` derives another `type`, `scope`, `semver`, `breaking` or `modules`, the patch is refused (`record-base-mismatch`) and nothing is written. Pass the `--base` the record was derived from, or refresh it first with `awm change new <slug> --refresh --base <ref>`; any name of the same effective base is accepted.
+
+Any change after the seal to the executable permission of a file is a technical change (`forbidden-change`), where the filesystem records it (not on Windows).
+
+A patch file is `{"path", "priorDigest", "content"}`, where `priorDigest` is `sha256:<hex>` of the current file (`null` when it does not exist). A run sealed with the limitation `not_certified` closes the same way and gets no Change Record; do not add `Change-Record: none` to hide that.
 
 ## Change Records (what each change did, verified)
 
@@ -1239,6 +1496,24 @@ awm change new <slug> [--base <ref>] [--plan <path>] [--issue <url>] [--model <m
 - `provenance`: `agent`, `started_at` and `finished_at` from the branch journal when present; `model` and `session` only from the flags.
 
 The command requires a committed tree (changes under `docs/changes/` and the local `.awm` state excepted) and a valid receipt for HEAD, so the order is: commit, `awm sensors run`, `awm change new`.
+
+Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does). Before writing they also ask the delivery check about the file they would write and refuse, leaving the disk as it is, a record that is [already delivered](#which-delivery-a-record-belongs-to) (`technical-change`), a delivered record the branch holds with other content (`delivered-record-changed`) and a second record of the branch (`second-change-record`), all as `cycle-not-deliverable`. Creating one counts the branch's own records, changed since the seal or carried from any earlier one; a delivered record does not count, and refreshing the branch's own record stays allowed.
+
+#### Which delivery a record belongs to
+
+`change new`, `change new --refresh`, `cycle apply --phase record` and `change validate` decide it the same way, by path and content, against the merge base and the tip of the delivery base (`--base`, or the default base):
+
+| The record's path | The record is | Effect |
+|---|---|---|
+| In neither | the branch's own | It is the one this branch writes, refreshes and validates. |
+| In the merge base | history the branch started from | It is never rewritten by `change new` or `apply`. |
+| Only in the base tip (a squash or a cherry-pick delivered it), and the branch holds that same content | delivered | It is not written, not counted, and `validate` does not list it among the records the branch adds. |
+| Only in the base tip, and the branch changed or removed a version of it that the base also had | history the branch changed | `change new` and `validate` refuse it (`delivered-record-changed`); `git checkout <base> -- <path>` and a commit restore it. |
+| Only in the base tip, and the branch holds a record of that name that the base never had | the branch's own, sharing a name with a delivered one | Also `delivered-record-changed`, with another way out: `git mv` yours to another name, set its `id` to that name and commit it. Checking the base's version out over it would lose yours. |
+
+A record of the base tip that this branch never had is not missing from it. A base tip that already contains `HEAD` (the trunk) has no history of its own to compare. A base that has not been fetched says nothing about what it delivered.
+
+On a branch with a [quality cycle](#quality-cycle-awm-cycle) the receipt is the one of the **sealed** commit, which is what `verification` records; the fields are derived on HEAD, after the run record is committed, and nothing is run again. When the run record was missing, empty or unavailable, `risks` carries one notice naming it.
 
 ```text
 $ awm change new add-b --issue https://github.com/o/r/issues/1 --model sonnet-5
@@ -1294,9 +1569,12 @@ Failures (all exit `2`, with a `remedy:` line when there is one):
 | `not-a-git-repo` | Run inside a git repository. |
 | `base-unresolved` | No base found; pass `--base <ref>`. |
 | `no-commits`, `no-conventional-commits` | No commit outside `docs/changes/`, or none with a `type(scope): subject` subject; a type is never invented. |
-| `tree-dirty` | Uncommitted changes outside `docs/changes/`; commit your work, then run full-gate `awm sensors run` (cache may reuse unchanged sensors). |
-| `receipt-missing`, `receipt-invalid` | No valid receipt for HEAD; commit your work, then run full-gate `awm sensors run` (cache may reuse unchanged sensors). |
+| `tree-dirty` | Uncommitted changes outside `docs/changes/`; commit your work, then run full-gate `awm sensors run`. |
+| `receipt-missing`, `receipt-invalid` | No valid receipt for HEAD; commit your work, then run full-gate `awm sensors run`. |
+| `cycle-not-sealed`, `cycle-not-closed`, `cycle-not-deliverable`, `seal-lost`, `history-rewritten` | The protocol is required and no sealed run covers the branch, or the run that applies is not sealed, abandoned, not closed, no longer deliverable as sealed (reasons and paths listed), its seal is lost or its sealed commit was rebased or squashed away; the remedy names the next command. A receipt for HEAD is never used instead. |
+| `not-certified` | The cycle was sealed with the limitation `not_certified`: there is no certified record. |
 | `record-exists` | A record for that slug exists under any date; use `--refresh`. |
+| `record-delivered` | `--refresh`, where no sealed run is required, of a record that is [already delivered](#which-delivery-a-record-belongs-to); record the change under its own name. |
 | `record-missing`, `record-ambiguous`, `record-invalid`, `record-changed` | `--refresh` found no record, several, an unparseable one, or the file changed while it was being refreshed (run again). |
 | `record-too-large` | The record would exceed 65 536 bytes; the remedy names the cause, a change touching too many directories (split it) or a sensor list too large (reduce it). |
 | `unsafe-path` | `docs/changes` or its parent is a symlink; nothing is written. |
@@ -1312,7 +1590,7 @@ awm change validate [path] [--base <ref>] [--strict] [--json]
 
 | Flag | Description |
 |---|---|
-| `[path]` | Validate that one record, as it is in the working tree. Without it, validate every record **added** in `merge-base(base, HEAD)..HEAD` (at most 50; more yields `too-many-records`). |
+| `[path]` | Validate that one record, as it is in the working tree. Without it, validate every record **added** in `merge-base(base, HEAD)..HEAD` (at most 50; more yields `too-many-records`), other than the ones [already delivered](#which-delivery-a-record-belongs-to) with the same content. |
 | `--base <ref>` | As for `change new`. |
 | `--strict` | Also require the receipt of `verification.commit` to exist, match the record, and say `pass`. |
 | `--json` | Print one JSON line instead of the text report. |
@@ -1325,7 +1603,7 @@ Change Record validation: valid
 - docs/changes/2026-10-17-add-b.md: valid
 ```
 
-`--json` prints `{"state": ..., "records": [{"path", "state", "diagnostics": [{"code", "message", "field"?}]}]}` on one line; `state` is `valid`, `invalid` or `exempt`:
+`--json` prints `{"state": ..., "records": [{"path", "state", "diagnostics": [{"code", "message", "field"?, "remedy"?}]}]}` on one line (`remedy`, the whole next step, accompanies a refusal of the quality cycle and is not clipped); `state` is `valid`, `invalid` or `exempt`:
 
 ```json
 {"state":"invalid","records":[{"path":"docs/changes/2026-10-17-add-b.md","state":"invalid","diagnostics":[{"code":"code-changed-after-verification","message":"1 file changed after b8526c39b085: src/c.js"}]}]}
@@ -1333,7 +1611,10 @@ Change Record validation: valid
 
 An operational failure under `--json` (`not-a-git-repo`, `base-unresolved`, `path-invalid`, `git-failed`, ...) is reported in the same shape, with `state: invalid` and one record named `docs/changes`; without `--json` it is the stderr form of `change new`.
 
-**Opt-out.** A branch that adds no record is `invalid` with `record-missing`, unless a commit in the range has the trailer `Change-Record: none` in the final paragraph of its message; then the state is `exempt` and the exit `0`:
+**Opt-out.** A branch that adds no record is `invalid` with `record-missing`, unless the trailer `Change-Record: none`, in the final paragraph of a commit message, exempts it; then the state is `exempt` and the exit `0`. The exemption is not a certification.
+
+- Where the [protocol is not required](#when-a-sealed-run-is-required) and no cycle state applies, one commit of the range with the trailer is enough.
+- Where the protocol is required or cycle state applies, **every** non-merge commit of the range has to carry it, and no applicable run may be incomplete, abandoned, limited or not deliverable: that run's refusal is reported instead. Limit: content resolved inside a merge commit is not covered by this rule.
 
 ```text
 $ awm change validate
@@ -1346,17 +1627,32 @@ What is checked, in this order (the checks that read record fields run only once
 
 | Code | Meaning |
 |---|---|
-| `record-missing` | No record added and no opt-out trailer; or the named file is not a regular file in the working tree. |
+| `record-missing` | No record added and no exemption; or the named file is not a regular file in the working tree. When the branch adds none and an applicable quality cycle refuses it, that refusal is reported instead. |
 | `record-uncommitted` | Without `[path]`: the record has uncommitted changes, so the verdict would not describe the committed file. |
+| `delivered-record-changed` | The delivery base delivered a record at this path since the branch left it, and the branch changed it, removed it or holds its own under that name ([which delivery](#which-delivery-a-record-belongs-to)). No exemption covers it. |
 | `name-invalid`, `frontmatter-missing`, `yaml-invalid`, `yaml-alias`, `unknown-field`, `field-invalid`, `body-section-missing`, `record-too-large`, `input-invalid` | The record does not follow the format `awm.change-record/v1` (allowed keys, field rules, the four body sections in order, at most 64 KiB, YAML without anchors or aliases). |
 | `pending-content` | A `<!-- awm:pending -->` marker is left. |
 | `derived-mismatch` | `type`, `scope`, `semver`, `breaking` or `modules` differ from what git derives now; one diagnostic per field, showing both values. |
 | `verification-commit-foreign` | `verification.commit` is neither HEAD nor an ancestor of it. |
-| `code-changed-after-verification` | Paths that still count as code after `verification.commit` (up to 20 listed). With schema-1 receipts, or schema-2 receipts where any sensor lacked authored `inputs`, that means anything outside `docs/changes/` (plus runtime-state exclusions). With a complete schema-2 receipt (every sensor had authored `inputs`), only unmeasured paths count — see [RF-4.6](#sensor-receipt). Remedy: full-gate `awm sensors run`, then `awm change new <slug> --refresh`. |
+| `code-changed-after-verification` | Anything outside `docs/changes/` changed after `verification.commit` (up to 20 paths listed). Remedy: full-gate `awm sensors run`, then `awm change new <slug> --refresh`. Does not apply to a record added under a quality cycle on the machine that holds it (next rows). |
+| `verification-not-sealed-commit`, `cycle-not-closed`, `cycle-not-deliverable`, `not-certified`, `seal-lost`, `cycle-not-sealed`, `history-rewritten` | A record added under a quality cycle must verify the sealed commit of a closed, certified and still deliverable run. |
+| `record-commit-not-exclusive`, `changes-after-record`, `audit-notice` | Under a quality cycle: the record is committed alone, nothing outside `docs/changes/` changes afterwards, and the notice about the run record appears exactly once. |
 | `receipt-missing`, `receipt-invalid`, `verification-mismatch`, `verification-not-passing` | `--strict` only: no valid receipt for `verification.commit`, the receipt differs from the record's `verification`, or its verdict is not `pass`. |
 | `too-many-records`, `diagnostics-truncated` | Output bounds: 50 records per run, 20 diagnostics per record. |
 
-`--strict` can only pass on a machine that holds the receipt (receipts are local); plain `validate` is the mode a CI job can run.
+`--strict` can only pass on a machine that holds the receipt (receipts are local).
+
+`validate` requires no local cycle state: it applies the structural rules, the strict ones with `--strict`, the certification of a local cycle when one applies, and the exemption, and keeps them apart.
+
+**Known limitation: certified cycle records in a clean clone or CI.** A clone or CI has no cycle state, so `validate` cannot prove there that anything was sealed; AWM adds no external certification. After the verified commit, the [quality cycle](#quality-cycle-awm-cycle) protocol itself commits the plan's phase marks and the execution record (and any docs or retro writes). Only a machine that holds the cycle judges those by the delivery check. A clone applies the plain rule and plain `validate` fails too, for example:
+
+```text
+Change Record validation: invalid
+- docs/changes/2026-12-25-demo.md: invalid
+  - code-changed-after-verification: 2 files changed after e117a53206f2: docs/awm/audit/8947d12f-343e-4537-8954-9ba824825ce9.jsonl, docs/plans/feature.md
+```
+
+A CI job that requires `change validate` will reject such a pull request. Validate certified records on the machine that sealed them. Records made without a cycle are unaffected.
 
 ### `awm changes list`
 
@@ -1444,13 +1740,35 @@ awm hooks status    [-t <target> | -a <agent>]
 `status` reports the target-specific checks and an overall state. Claude Code
 includes its bootstrap skill and run-hook wrapper; Codex may additionally
 report whether the hook is trusted. Use `awm hooks status --agent codex` when
-inspecting Codex explicitly.
+inspecting Codex explicitly. It also reports a `Session receipt` check: whether
+the session-start command below is installed.
+
+### `awm hooks entry-receipt`
+
+```
+awm hooks entry-receipt --agent claude-code|codex|cursor [--json]
+```
+
+Run by the host's session-start hook, not by you: it reads the host's startup
+event on stdin and records what the new session loaded, for the `entry` check of
+[preflight](#awm-preflight). It is silent unless `--json` (Cursor gets `{}`); a
+rejected event prints `awm: session receipt rejected: <reason>` and exits `1`.
+
+### Verdict capture hooks
+
+`awm cycle reserve` verdicts are collected by the host: Claude Code through
+`awm model-policy hook-event --event start|stop|handback` (subagent start, stop
+and `SubagentHandback`), Cursor through `awm hooks cursor-subagent-stop`, and
+Codex by `awm cycle verdict --parent-thread`. `awm hooks install` adds the
+hook entries; you do not run these by hand.
 
 ---
 
 ## Ledger (the learning loop)
 
 A persistent, per-branch findings ledger — ephemeral working memory for `harness-retro`. Stored at `.awm/ledger/<branch>.jsonl`, gitignored, and **never injected into agent context**. Skills append to it during development; you rarely call `add` by hand. All subcommands accept `--branch <branch>` to override the auto-detected git branch.
+
+`add` and `resolve` only write to a real directory inside the project. A symlinked `.awm/ledger`, or an `.awm` that resolves outside the project, is refused and nothing is written, because a repository can ship such a link to redirect writes. If you linked the ledger to share it between checkouts, replace the link with a real directory and move the files into it.
 
 ### `awm ledger add`
 
@@ -1461,7 +1779,8 @@ the recurrence grouping key and may repeat).
 ```
 awm ledger add --polarity <p> --class <c> --signature <slug> --severity <s> --desc <text>
                [--ref <ref>] [--phase <phase>] [--source-skill <skill>] [--defect-class <id>]
-               [--deferred <reason>] [--branch <branch>]
+               [--deferred <reason>] [--review <id>] [--finding-id <id>] [--round <n>]
+               [--exposure <digest>] [--run <id>] [--branch <branch>]
 ```
 
 | Flag | Required | Description |
@@ -1476,6 +1795,9 @@ awm ledger add --polarity <p> --class <c> --signature <slug> --severity <s> --de
 | `--source-skill <skill>` | no | Emitting skill (default `unknown`). |
 | `--defect-class <id>` | no | Reusable lowercase kebab-case class for empirical coverage; invalid values fail before ledger I/O. |
 | `--deferred <reason>` | no | Mark the entry deferred at add time. Reasons: `round-ceiling` \| `re-review-defer`. |
+| `--review <id>`, `--finding-id <id>`, `--round <n>` | no | The review that reported it, the finding's id there and the round. |
+| `--exposure <digest>` | no | Version the reviewer saw (`sha256:...` or a commit). |
+| `--run <id>` | no | Quality-cycle run it belongs to; also declared in that run's record. |
 
 > Capture is best-effort: skill prose tells agents to skip silently if `awm` isn't on `PATH`.
 
@@ -1497,7 +1819,7 @@ Mark a deferred ledger entry resolved. Default single resolve is by stable
 `--id` (not `--signature` alone).
 
 ```
-awm ledger resolve --how <how> (--id <id> | --all-with-signature <signature>) [--branch <branch>]
+awm ledger resolve --how <how> (--id <id> | --all-with-signature <signature>) [--cause <ref>] [--branch <branch>]
 ```
 
 | Flag | Description |
@@ -1505,6 +1827,7 @@ awm ledger resolve --how <how> (--id <id> | --all-with-signature <signature>) [-
 | `--how <how>` | Resolution: `fixed` \| `accepted`. |
 | `--id <id>` | Resolve exactly one deferred entry by the id assigned at add time. |
 | `--all-with-signature <signature>` | Resolve every deferred-open entry sharing this signature. Exactly one of `--id` or `--all-with-signature` is required. |
+| `--cause <ref>` | Confirmed root cause; with `--id` it also closes a finding that was never deferred. |
 
 ### `awm ledger recurring`
 
@@ -1526,6 +1849,22 @@ cluster carries a `kind`:
 Convergent clusters also list every distinct signature in `signatures`; `signature` itself is the
 most frequent one in the cluster. A `ref` that is not a file locus (e.g. `PR #16`) contributes no
 clustering signal, and a win is never merged with a finding on the strength of a shared file.
+
+### `awm ledger review`, `reviews` and `attribution`
+
+```
+awm ledger review start --review <id> --phase <phase> --scope <scope> --role <role>
+                        [--lens <lens>] [--round <n>] [--reviewed-version <digest>] [--requested-model <id>] [--run <id>]
+awm ledger review end --review <id> --result clean|changes-requested|interrupted|no-response|unknown
+                      [--finding-count <n>] [--observed-model <id>] [--run <id>]
+awm ledger reviews [--all] [--branch <branch>]
+awm ledger attribution [--branch <branch>]
+```
+
+`review start` and `end` record a review whether or not it found anything.
+`reviews` prints them as JSON with round, version and state (`--all` includes
+archived ledgers of the branch); `attribution` prints which confirmed causes
+reviews shared or found alone on a common version.
 
 ### `awm ledger archive`
 

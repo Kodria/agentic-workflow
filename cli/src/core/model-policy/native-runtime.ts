@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { searchDirectories } from '../program-path';
 
 export type RuntimeExecutable = { version: string; binaryDigest: string; inferenceDispatched: false };
 export type RuntimeExecutableQuery = { command: string; args: string[]; timeoutMs: number };
@@ -9,7 +10,7 @@ export type RuntimeExecutableQuery = { command: string; args: string[]; timeoutM
 function executablePath(command: string): string {
     if (typeof command !== 'string' || command.length === 0 || command.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/.test(command)) throw new Error('runtime executable command is invalid');
     const names = process.platform === 'win32' && path.extname(command) === '' ? [command, `${command}.exe`] : [command];
-    const candidates = path.isAbsolute(command) ? names : (process.env.PATH ?? '').split(path.delimiter).filter(Boolean).flatMap(dir => names.map(name => path.join(dir, name)));
+    const candidates = path.isAbsolute(command) ? names : searchDirectories().flatMap(dir => names.map(name => path.join(dir, name)));
     for (const candidate of candidates) {
         try {
             fs.accessSync(candidate, fs.constants.X_OK);

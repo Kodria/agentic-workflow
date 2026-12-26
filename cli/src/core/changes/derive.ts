@@ -1,4 +1,5 @@
 import path from 'path';
+import { AUDIT_DIR } from '../audit/schema';
 import { determineBump, GIT_LOG_FORMAT, parseCommits, RS, US, type Commit } from '../../release/core';
 import { LOG_SAFETY_ARGS, changedFiles, headSha, runGit } from './git';
 import { esc, clipMessage, isSafeRelativePath, isSingleLine } from './text-safety';
@@ -8,6 +9,8 @@ import { COMMIT_ID, RECORD_DIR, type DerivedFields, type Diagnostic, type Semver
 const ALL_FILES = ':/';
 const EXCLUDE_RECORDS = `:(top,exclude,literal)${RECORD_DIR}`;
 const EXCLUDE_PLANS = ':(top,exclude,literal)docs/plans';
+// The run record is committed before the derivation (design 6.4): it is in `modules`, but it does not say what the change is.
+const EXCLUDE_AUDIT = `:(top,exclude,literal)${AUDIT_DIR}`;
 const PARSER_TYPE = /^\w+$/;
 const RECORD_TYPE = /^[a-z]+$/;
 const MODULE_DEPTH = 3;
@@ -107,8 +110,8 @@ export function deriveFields(root: string, mergeBaseSha: string | null, pinnedHe
     const records = raw.split('\0').filter((record) => record !== '');
     if (records.length === 0) return fail('no-commits', `no non-merge commits outside ${RECORD_DIR}/ in ${range}`);
     const commits = commitsFromRecords(records);
-    // R3.3 amended: plan-only commits do not choose type or scope, so a second log over the same range drops docs/plans/.
-    const focusRaw = runGit(root, [...logArgs, EXCLUDE_PLANS]);
+    // R3.3 amended: plan-only and record-only commits do not choose type or scope, so a second log drops docs/plans/ and the audit.
+    const focusRaw = runGit(root, [...logArgs, EXCLUDE_PLANS, EXCLUDE_AUDIT]);
     if (focusRaw === null) return fail('git-failed', `git could not read the commits in ${range}`);
     const focus = commitsFromRecords(focusRaw.split('\0').filter((record) => record !== ''));
     const derived = deriveFromCommits(commits, focus);

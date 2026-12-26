@@ -109,6 +109,9 @@ awm add <bundle> --method copy
 Copy mode is functional but no longer tracks a registry update automatically;
 reinstall the copied artifact when the source changes.
 
+AWM does not look for programs in the current directory. In a sensor command
+line, write a script of the repository with `.\`, for example `.\gradlew test`.
+
 ### Windows through WSL
 
 WSL follows the Linux path. Keep repositories on the Linux filesystem (for

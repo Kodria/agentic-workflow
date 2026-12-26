@@ -1,6 +1,7 @@
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { programPath } from './program-path';
 
 /** Marker lines for the managed `.gitignore` block (ASCII, exact). */
 export const AWM_GITIGNORE_BEGIN = '# AWM:GITIGNORE:BEGIN';
@@ -105,7 +106,7 @@ export type AwmGitignorePolicyResult =
 
 function gitOk(repoRoot: string, args: string[]): { ok: true; stdout: string } | { ok: false; code: number; stdout: string } {
     try {
-        const stdout = execFileSync('git', args, {
+        const stdout = execFileSync(programPath('git'), args, {
             cwd: repoRoot,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],

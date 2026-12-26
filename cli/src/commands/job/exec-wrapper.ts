@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import { operationOf, recordLocalFacts } from '../../core/audit/events';
 import { captureSelfRef, captureRefFor, NONCE_ENV, terminatePreviouslyOwnedGroup, argvDigest } from '../../core/journal/process';
 import { logsDir } from '../../core/journal/paths';
 import { isWellFormedState, isControllerRecoveryAction } from '../../core/journal/types';
@@ -14,6 +15,7 @@ import { redactText } from '../../core/journal/redact';
 import { writeFileAtomicDurable, fsyncDirSync } from '../../core/atomic-file';
 import { isObservableInode } from '../../core/fs-identity';
 import type { ProcessRef } from '../../core/journal/types';
+import { programPath } from '../../core/program-path';
 
 function validateSidecarIdentity(logsRoot: string, jobId: string, nonce: string): void {
     if (typeof logsRoot !== 'string' || logsRoot.length === 0 || logsRoot.length > 4096 || /[\u0000-\u001F\u007F]/.test(logsRoot)
@@ -102,10 +104,20 @@ export async function runExecWrapper(opts: { logsRoot: string; jobId: string; no
     } finally { fs.closeSync(fd); }
     fsyncDirSync(logsRoot);
 
-    const finish = (exitCode: number): WrappedResult => {
+    let started: bigint | null = null;
+    const finish = (exitCode: number, outcome: 'pass' | 'fail' | 'error' = exitCode === 0 ? 'pass' : 'fail'): WrappedResult => {
         const result: WrappedResult = { exitCode, endedAt: new Date().toISOString(), resultPath: resultPath(logsRoot, jobId, nonce) };
         // (4) resultado terminal atomico junto al claim
         writeFileAtomicDurable(result.resultPath, JSON.stringify(result, null, 2) + '\n', 0o600);
+        // Observación de mejor esfuerzo, después del resultado: nunca lo cambia (OBS-02).
+        // Un controlador es un agente, no un control.
+        if (!omitControllerOutput) {
+            const durationMs = started === null ? undefined : Number((process.hrtime.bigint() - started) / 1_000_000n);
+            recordLocalFacts(repoRoot, (captureMs) => [{
+                type: 'check.result', operationId: operationOf(`job ${jobId}`, nonce),
+                data: { checkId: operationOf('job', jobId), result: outcome, exitCode, durationMs, captureMs: captureMs() },
+            }]);
+        }
         return result;
     };
 
@@ -113,7 +125,8 @@ export async function runExecWrapper(opts: { logsRoot: string; jobId: string; no
     // process group por job, independiente del supervisor (R4.7: shell:false,
     // argv como array, secretos solo por referencia de entorno).
     const [exe, ...args] = argv;
-    const child = spawn(exe, args, {
+    started = process.hrtime.bigint();
+    const child = spawn(programPath(exe), args, {
         cwd: safeCwd, shell: false, detached: true,
         env: { ...process.env, [NONCE_ENV]: nonce },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -123,7 +136,7 @@ export async function runExecWrapper(opts: { logsRoot: string; jobId: string; no
         child.on('spawn', () => resolve(null));
     });
     const failed = await spawnFailed;
-    if (failed !== null || child.pid === undefined) return finish(127);
+    if (failed !== null || child.pid === undefined) return finish(127, 'error');
 
     // (3) identidad REAL persistida ANTES de esperar el resultado: ProcessRef
     // del wrapper Y del comando (bloqueador 3: nunca mas pid/pgid cero).
@@ -168,5 +181,5 @@ export async function runExecWrapper(opts: { logsRoot: string; jobId: string; no
     // grupo propio del comando. Como el wrapper vive en otro PGID, puede drenar
     // el grupo completo sin auto-terminarse.
     const drained = await terminatePreviouslyOwnedGroup(identity.command, { termGraceMs: 500, killGraceMs: 500 });
-    return finish(drained ? exitCode : 125);
+    return drained ? finish(exitCode) : finish(125, 'error');
 }

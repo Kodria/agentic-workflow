@@ -44,7 +44,8 @@ function lint(target = '.'): LintResult[] {
 /** Lint one throwaway `.ts` file inside the repo, so the real config's `.ts`
  *  block applies to it, and report what the gate said about it. */
 function probe(body: string): Array<{ severity?: number; ruleId?: string | null; message: string }> {
-    const directory = fs.mkdtempSync(path.join(CLI_ROOT, 'tests', '.lint-probe-'));
+    // Fuera de `tests/`: otros guards recorren ese arbol en paralelo y veian el directorio desaparecer.
+    const directory = fs.mkdtempSync(path.join(CLI_ROOT, '.lint-probe-'));
     const file = path.join(directory, 'probe.ts');
     try {
         fs.writeFileSync(file, body);

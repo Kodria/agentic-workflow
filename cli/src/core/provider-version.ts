@@ -5,6 +5,7 @@ import {
 import { AgentTarget, providerFor } from '../providers';
 import { compareSemver } from './versioning';
 import { isWindowsNative } from './paths';
+import { programLaunch, type ProgramHost } from './program-path';
 
 type Exec = (
     command: string,
@@ -15,6 +16,7 @@ type Exec = (
 export function assertProviderSupported(
     agent: AgentTarget,
     exec: Exec = execFileSync,
+    host?: ProgramHost,
 ): { provider: AgentTarget; version: string | null } {
     const provider = providerFor(agent);
     if (!provider.versionCommand || !provider.minimumVersion) {
@@ -23,21 +25,15 @@ export function assertProviderSupported(
 
     let output: string;
     try {
-        output = exec(provider.versionCommand.command, provider.versionCommand.args, {
+        // On Windows `codex` is a `.cmd` shim (npm), which only a shell can run, and the checkout this usually runs
+        // in must not be able to supply it: programLaunch resolves both.
+        const launch = programLaunch(provider.versionCommand.command, provider.versionCommand.args, host);
+        output = exec(launch.file, launch.args, {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
             timeout: 5000,
-            // Windows can't CreateProcess a `.cmd` shim directly (npm installs
-            // `codex` as `codex.cmd`, not `codex.exe`) — execFileSync needs a
-            // shell to resolve and run it, or it throws ENOENT even though
-            // typing `codex --version` in the same shell works fine. Safe here
-            // (unlike sensors.json's `cmd`, core/paths.ts's resolveOnPath):
-            // `provider.versionCommand.command`/`args` are hardcoded first-party
-            // config (providers/index.ts), never attacker-controlled input.
-            // Found running the issue #55 Windows playbook: `awm init -a codex`
-            // reported "Codex is not installed" on a machine where it plainly
-            // was — `codex --version` worked fine typed directly.
-            shell: isWindowsNative(),
+            shell: false,
+            ...launch.options,
         }).toString();
     } catch (error) {
         const err = error as NodeJS.ErrnoException & { stderr?: Buffer | string };
@@ -48,15 +44,8 @@ export function assertProviderSupported(
         // encontrar SU binario, y habria fallado a parsear una salida perfectamente
         // valida contra el formato de otro programa.
         //
-        // Two distinct "not found" shapes to catch now that Windows goes through
-        // a shell (see `shell: isWindowsNative()` above): without a shell, a
-        // missing binary is a spawn-level ENOENT; through cmd.exe, the shell
-        // itself spawns fine and the missing command instead surfaces as a
-        // non-zero exit with "'codex' is not recognized..." on stderr — no
-        // ENOENT anywhere. Missing this second shape was a real regression:
-        // windows-latest CI (no codex installed at all) started reporting
-        // "version probe failed" instead of "not installed", because the exit
-        // code alone doesn't say WHY the shell failed.
+        // A program that is not installed is a spawn-level ENOENT. Through cmd.exe there is a second shape: the
+        // shim starts and what it needs (`node`) is missing, which the shell reports on stderr with a non-zero exit.
         const shellCommandNotFound = isWindowsNative()
             && /is not recognized as an internal or external command/i.test(String(err.stderr ?? ''));
         if (err.code === 'ENOENT' || shellCommandNotFound) {

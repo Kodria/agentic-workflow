@@ -3,6 +3,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { launchBlock, type FrozenState } from '../../core/evidence/phase-state';
 import { readJournal, writeJournal } from '../../core/journal/store';
 import { logsDir } from '../../core/journal/paths';
 import { spawnStructured, argvDigest } from '../../core/journal/process';
@@ -30,12 +31,13 @@ export function defaultWrapperSpawner(cliEntry = path.resolve(__dirname, '..', '
 
 /** spawn-intent + nonce persistidos ANTES de cualquier spawn (R1.8): si el
  *  supervisor muere entre journal y spawn, el replay decide por claim. */
-export function spawnPendingWrappers(repoRoot: string, branch: string, spawner: WrapperSpawner): number {
+export function spawnPendingWrappers(repoRoot: string, branch: string, spawner: WrapperSpawner, held: () => boolean = () => false): number {
     const r = readJournal(repoRoot, branch);
     if (r.corrupt || r.state === null) throw new Error('journal corrupto: el supervisor no opera sobre corrupcion (R1.6)');
     const s = r.state;
     const received = Object.values(s.jobs).filter((j) => j.executionState === 'received');
-    if (received.length === 0) return 0;
+    // `held` se pregunta solo con algo que lanzar, antes de anotar intencion alguna.
+    if (received.length === 0 || held()) return 0;
     for (const j of received) {
         j.spawnNonce = crypto.randomBytes(8).toString('hex');
         j.executionState = 'spawn-intent';
@@ -156,7 +158,11 @@ export function collectAndReconcile(repoRoot: string, branch: string, opts: { re
     return { advanced, decisions: out.decisions };
 }
 
-export interface RunnerTickOutput { spawned: number; advanced: number; decisions: ReconcileDecision[]; }
+export interface RunnerTickOutput {
+    spawned: number; advanced: number; decisions: ReconcileDecision[];
+    /** The phase that kept this tick from launching any job, new or retried. */
+    omitted?: FrozenState;
+}
 
 /** `dispatch:false` (R5.2/R6.3, Task 10 — "el supervisor del track deja de
  *  despachar" durante un freeze): el drenaje de jobs YA vivos sigue intacto
@@ -185,12 +191,16 @@ export function runnerTick(
     // habia decidido antes del freeze — reemitir el MISMO spawn es
     // progresar/drenar ese job, no arrancar algo nuevo. Corre SIEMPRE,
     // incluso con `dispatch:false`.
+    // Un ciclo sellando, sellado o por diagnosticar no lanza nada, tampoco un reintento (diseño §6.2).
+    // Leerlo cuesta varios procesos de git: solo se lee cuando este tick tiene algo que lanzar.
+    let phase: FrozenState | null | undefined;
+    const held = (): boolean => (phase === undefined ? (phase = launchBlock(repoRoot)) : phase) !== null;
     for (const decision of collected.decisions) {
         if (decision.action !== 'retry-same-intent') continue;
         const job = r.state.jobs[decision.jobId];
-        if (job?.executionState !== 'spawn-intent' || job.spawnNonce === undefined) continue;
+        if (job?.executionState !== 'spawn-intent' || job.spawnNonce === undefined || held()) continue;
         try { spawner(job, job.spawnNonce, logs, repoRoot); } catch { /* el mismo intent durable se reintentara en otro tick */ }
     }
-    const spawned = dispatch ? spawnPendingWrappers(repoRoot, branch, spawner) : 0;
-    return { spawned, advanced: collected.advanced, decisions: collected.decisions };
+    const spawned = dispatch ? spawnPendingWrappers(repoRoot, branch, spawner, held) : 0;
+    return { spawned, advanced: collected.advanced, decisions: collected.decisions, ...(phase ? { omitted: phase } : {}) };
 }

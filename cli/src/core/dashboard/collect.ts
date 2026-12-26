@@ -2,6 +2,7 @@ import { findProjectRoot } from '../profile';
 import fs from 'fs';
 import path from 'path';
 import { buildEvidenceHistory, type EvidenceHistory } from '../evidence/history';
+import { isRunId } from '../audit/schema';
 import { validateCycleEvidence } from '../evidence/types';
 import { detectBranch } from '../ledger/store';
 import { journalDir, statePath } from '../journal/paths';
@@ -285,6 +286,8 @@ function readEvidenceHistory(root: string): EvidenceHistory {
     const seenCycleIds = new Set<string>();
     const records = fs.readdirSync(directory, { withFileTypes: true })
         .sort((left, right) => left.name.localeCompare(right.name))
+        // `<runId>/` holds the verdict receipts of one run, not a cycle record.
+        .filter((entry) => !(entry.isDirectory() && isRunId(entry.name)))
         .map((entry) => {
             if (!entry.isFile() || !entry.name.endsWith('.json')) throw new Error('evidence history contains an unsupported entry');
             const file = path.join(directory, entry.name);

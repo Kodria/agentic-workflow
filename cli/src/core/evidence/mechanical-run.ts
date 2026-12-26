@@ -11,6 +11,9 @@
  * verify. Controllers that need env-sensitive gates MUST re-execute or pass
  * env via explicit argv.
  *
+ * Reuse (CAC-01/03): a match says the receipt corresponds to the current tree, not that
+ * it may stand for a new run. No receipt does: see `./eligibility`.
+ *
  * Scope (S4-BQ-1): `--paths` patterns are picomatch globs expanded once via
  * `resolveScopePaths` against the candidate worktree; digests then use exact
  * Set membership over those literals (never re-picomatch). An empty expansion
@@ -23,6 +26,7 @@ import fs from 'fs';
 import path from 'path';
 import picomatch from 'picomatch/posix';
 import { writeFileAtomicDurable } from '../atomic-file';
+import { ownAuditDelta } from '../audit/read';
 import { execGit } from '../changes/git-env';
 import { redactArgv, redactText } from '../journal/redact';
 
@@ -257,7 +261,9 @@ function isEvidenceRuntimePath(repoRel: string): boolean {
 function listCandidatePaths(root: string): string[] {
   try {
     const out = execGit(root, ['ls-files', '-co', '--exclude-standard', '-z'], { stderr: 'ignore' });
-    return out.split('\0').filter((p) => p.length > 0 && !isEvidenceRuntimePath(p));
+    // The record the current run appends to is not an input of what was run.
+    const own = ownAuditDelta(root);
+    return out.split('\0').filter((p) => p.length > 0 && p !== own && !isEvidenceRuntimePath(p));
   } catch {
     throw new Error('candidate contentDigest unavailable: git enumeration failed');
   }

@@ -15,12 +15,16 @@ import {
   sealMechanicalRunEvidence,
   writeMechanicalRunEvidence,
 } from '../../core/evidence/mechanical-run';
+import { decideReuse, type ReuseDecision } from '../../core/evidence/eligibility';
+import { launchBlock } from '../../core/evidence/phase-state';
+import { checksRequested } from '../../core/audit/events';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch, listEntries } from '../../core/ledger/store';
 import type { JournalState } from '../../core/journal/types';
 import { classifyPlanState, type PlanState } from '../../core/dashboard/plan-state';
 import type { CycleEvidencePlanState } from '../../core/evidence/types';
 import { isWindowsNative } from '../../core/paths';
+import { programPath } from '../../core/program-path';
 
 function assertRepoRelativePlan(value: unknown): string {
   if (typeof value !== 'string' || !value || value.startsWith('--') || path.isAbsolute(value)
@@ -159,7 +163,7 @@ function repositoryIdentity(root: string, supplied: unknown): string {
     return supplied;
   }
   try {
-    const remote = execFileSync('git', ['config', '--get', 'remote.origin.url'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
+    const remote = execFileSync(programPath('git'), ['config', '--get', 'remote.origin.url'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
     if (!remote || remote.length > 4096 || /[\r\n]/.test(remote)) throw new Error('invalid');
     return remote;
   } catch { throw new Error('repository identity unavailable: configure remote.origin.url'); }
@@ -199,7 +203,7 @@ function resolveRunCwd(root: string, cwdOption: string | undefined): string {
 /** Kill the whole process tree (align with sensors/exec.ts::killTree). */
 function killTree(pid: number, signal: NodeJS.Signals): void {
   if (isWindowsNative()) {
-    try { execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => { /* best effort */ }); } catch { /* ignore */ }
+    try { execFile(programPath('taskkill'), ['/pid', String(pid), '/T', '/F'], () => { /* best effort */ }); } catch { /* ignore */ }
     return;
   }
   try {
@@ -213,7 +217,7 @@ function captureChild(
   argv: string[],
   cwd: string,
   timeoutMs: number = DEFAULT_EVIDENCE_TIMEOUT_MS,
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+): Promise<{ exitCode: number; stdout: string; stderr: string; started: boolean }> {
   if (!Array.isArray(argv) || argv.length === 0) throw new Error('command argv is required');
   if (argv.some((a) => typeof a !== 'string' || a.includes('\0'))) throw new Error('argv is invalid');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error('timeoutMs must be a positive safe integer');
@@ -224,7 +228,7 @@ function captureChild(
     // treat that like the async 'error' path (exit 127) so callers still seal.
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(exe!, args, {
+      child = spawn(programPath(exe!), args, {
         cwd,
         shell: false,
         env: process.env,
@@ -232,7 +236,7 @@ function captureChild(
         detached: !isWindowsNative(),
       });
     } catch {
-      resolve({ exitCode: 127, stdout: '', stderr: '' });
+      resolve({ exitCode: 127, stdout: '', stderr: '', started: false });
       return;
     }
     const stdoutChunks: Buffer[] = [];
@@ -240,6 +244,9 @@ function captureChild(
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
+    let timedOut = false;
+    let started = false;
+    child.on('spawn', () => { started = true; });
     const take = (chunks: Buffer[], seen: { n: number }, chunk: Buffer): void => {
       if (seen.n >= MAX_CAPTURE_BYTES) return;
       const piece = chunk.subarray(0, MAX_CAPTURE_BYTES - seen.n);
@@ -256,14 +263,17 @@ function captureChild(
       clearTimeout(timer);
       clearTimeout(killTimer);
       resolve({
-        exitCode,
+        // A child that traps the deadline signal and exits 0 still did not finish on its own.
+        exitCode: timedOut ? 124 : exitCode,
         stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8'),
         stderr: Buffer.concat(stderrChunks, stderrBytes).toString('utf8'),
+        started,
       });
     };
     let killTimer: ReturnType<typeof setTimeout> = setTimeout(() => {}, 0);
     clearTimeout(killTimer);
     const timer = setTimeout(() => {
+      timedOut = true;
       const pid = child.pid;
       if (pid !== undefined) killTree(pid, 'SIGTERM');
       killTimer = setTimeout(() => {
@@ -299,10 +309,25 @@ export async function runEvidenceRun(input: {
   /** Bounded child timeout (default 120s, aligned with sensor fallback). */
   timeoutMs?: number;
 }): Promise<EvidenceRunResult> {
+  let root: string | undefined;
+  let child: { exitCode: number; started: boolean } | undefined;
+  let durationMs: number | undefined;
+  /** One record per request, whatever ended it: `error` when no receipt could be produced. */
+  const record = (sealed: boolean): void => {
+    if (root === undefined) return;
+    const result = sealed ? (child!.exitCode === 0 ? 'pass' : 'fail') : 'error';
+    checksRequested(root, 'evidence-run', [{ name: 'evidence-run', result, ...causeOf(decideReuse({ control: 'command' })), process: child?.started === true, durationMs }]);
+  };
   try {
     if (!input || typeof input.root !== 'string' || input.root.length === 0) throw new Error('root is required');
     if (!Array.isArray(input.argv) || input.argv.length === 0) throw new Error('argv is required');
     const rootReal = fs.realpathSync(input.root);
+    root = rootReal;
+    const blocked = launchBlock(rootReal);
+    if (blocked !== null) {
+      checksRequested(rootReal, 'evidence-run', [{ name: 'evidence-run', result: 'skipped', reason: 'deferred', detail: 'frozen', process: false }]);
+      return { code: 2, stdout: '', stderr: `awm evidence run: omitted: the quality cycle is ${blocked}; nothing was launched\n` };
+    }
     const cwd = resolveRunCwd(rootReal, input.cwd);
     const declared = Array.isArray(input.declaredScope) ? input.declaredScope : [];
     // Resolve + validate scope BEFORE spawning (fail closed, no side effects).
@@ -329,8 +354,9 @@ export async function runEvidenceRun(input: {
     const headCommit = resolveHeadCommit(rootReal);
     const started = Date.now();
     const ranAt = new Date(started).toISOString();
-    const child = await captureChild(input.argv, cwd, input.timeoutMs ?? DEFAULT_EVIDENCE_TIMEOUT_MS);
-    const durationMs = Math.max(0, Date.now() - started);
+    const output = await captureChild(input.argv, cwd, input.timeoutMs ?? DEFAULT_EVIDENCE_TIMEOUT_MS);
+    child = output;
+    durationMs = Math.max(0, Date.now() - started);
     const sealed = sealMechanicalRunEvidence({
       ranAt,
       durationMs,
@@ -338,17 +364,27 @@ export async function runEvidenceRun(input: {
       argv: redactMechanicalArgv(input.argv),
       cwd,
       exitCode: child.exitCode,
-      resultSummary: boundResultSummary(child.stdout, child.stderr),
+      resultSummary: boundResultSummary(output.stdout, output.stderr),
       scope: { declared, resolved },
     });
     const receiptPath = writeMechanicalRunEvidence(rootReal, sealed);
+    record(true);
     return { code: child.exitCode, stdout: `${receiptPath}\n`, stderr: '', receiptPath };
   } catch (error) {
+    record(false);
     return { code: 2, stdout: '', stderr: `awm evidence run: ${(error as Error).message}\n` };
   }
 }
 
-export type EvidenceVerifyResult = { code: 0 | 2; stdout: string; stderr: string };
+const causeOf = (decision: ReuseDecision) => ({ reason: decision.reason, ...('detail' in decision ? { detail: decision.detail } : {}) });
+
+export type EvidenceVerifyResult = {
+  code: 0 | 2;
+  stdout: string;
+  stderr: string;
+  /** On a match only: why the receipt does not stand for a new run. `match` itself does not say so. */
+  reuse?: ReuseDecision;
+};
 
 /**
  * Contrast a MechanicalRunEvidence receipt with the current candidate (RF-3.9 / P7 / RF-E.1).
@@ -360,6 +396,15 @@ export function runEvidenceVerify(input: {
   expectArgv?: string[];
   expectCwd?: string;
 }): EvidenceVerifyResult {
+  const result = verifyReceipt(input);
+  // `match` says the receipt corresponds; why it does not stand for a new run goes to the run's record (CAC-05).
+  if (typeof input?.root === 'string' && input.root.length > 0) {
+    checksRequested(input.root, 'evidence-verify', [{ name: 'evidence-verify', result: result.code === 0 ? 'skipped' : 'fail', ...causeOf(decideReuse({ control: 'command' })), process: false }]);
+  }
+  return result;
+}
+
+function verifyReceipt(input: Parameters<typeof runEvidenceVerify>[0]): EvidenceVerifyResult {
   const mismatch = (reason: string): EvidenceVerifyResult => ({
     code: 2,
     stdout: `${JSON.stringify({ status: 'mismatch', reason })}\n`,
@@ -418,7 +463,7 @@ export function runEvidenceVerify(input: {
     }
     const currentDigest = computeCandidateContentDigest(rootReal, scopePaths);
     if (currentDigest !== evidence.candidate.contentDigest) return mismatch('contentDigest');
-    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '' };
+    return { code: 0, stdout: `${JSON.stringify({ status: 'match' })}\n`, stderr: '', reuse: decideReuse({ control: 'command' }) };
   } catch (error) {
     return mismatch(/integrity/i.test((error as Error).message) ? 'integrity' : 'absent');
   }

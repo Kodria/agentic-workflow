@@ -5,9 +5,10 @@ import { EXEC_STDIO } from '../journal/process';
 import { sameExistingPath } from '../paths';
 import type { TrackRef } from '../journal/types';
 import type { JoinIntent } from './types';
+import { programPath } from '../program-path';
 
 const git = (repo: string, args: string[]): string =>
-    execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: EXEC_STDIO });
+    execFileSync(programPath('git'), args, { cwd: repo, encoding: 'utf8', stdio: EXEC_STDIO });
 
 /** R4.1/C2: `.awm` debe estar demostrablemente ignorado o el journal del
  *  track podría terminar versionado. `git check-ignore` es una operación de

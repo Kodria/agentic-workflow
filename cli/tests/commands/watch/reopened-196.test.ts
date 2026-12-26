@@ -19,6 +19,9 @@ import * as generationModule from '../../../src/commands/watch/generations';
 import * as adapterModule from '../../../src/core/journal/adapter';
 import type { AdmissionReport } from '../../../src/core/admission';
 import { admitRegistryPlan } from '../../../src/core/admission/registry-contracts';
+import { bindRun, openRun } from '../../../src/core/audit/binding';
+import { readRun } from '../../../src/core/audit/read';
+import { openOptions } from '../../helpers/audit-fixture';
 import { routingEnvelope } from '../../helpers/routing-approval';
 import { routingApproval } from '../../helpers/routing-approval';
 import { canonicalPolicyDigest } from '../../../src/core/model-policy/canonical';
@@ -577,6 +580,9 @@ describe('issue #196 reopened: supervised S1 handoff', () => {
             const sensorRun = jest.fn(async () => ({ sensors: [], overall: 'not_certified' } as never));
             const readRouting = jest.fn(async () => ({ runtime: routingEnvelope.runtime,
                 policy: evidence.policy, capabilities: evidence.capabilities, now: evidence.checkedAt }));
+            const { runId } = openRun(repo, openOptions());
+            bindRun(repo, runId, '.');
+            process.env.AWM_RUN_ID = runId;
             const report = await admitRegistryPlan({ plan: validatePlanFile('plans/cycle.md', repo),
                 provider: 'codex', cwd: repo, executionMode: 'desatendido', planPath: 'plans/cycle.md',
                 journalState: readJournal(repo, 'main').state, verifySensors: true, controllerAutonomy: 'approval-free',
@@ -584,7 +590,11 @@ describe('issue #196 reopened: supervised S1 handoff', () => {
             expect(report).toMatchObject({ state: 'admitted', sensors: 'pass', sensorEvidence: 'generation-bound' });
             expect(sensorRun).not.toHaveBeenCalled();
             expect(readRouting).toHaveBeenCalledTimes(1);
-        } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+            // Approving without executing is declared as such (CAC-05); the admission itself is unchanged.
+            expect(readRun(repo, runId).events.filter((event) => event.type === 'check.result').map((event) => event.data)).toMatchObject([
+                { checkId: 'sensor-gate', command: 'admission', result: 'skipped', reason: 'deferred', detail: 'generation-bound', process: false },
+            ]);
+        } finally { delete process.env.AWM_RUN_ID; fs.rmSync(repo, { recursive: true, force: true }); }
     });
 
     test('the same RED continuation applies to compact v2 with unchanged native scope', async () => {

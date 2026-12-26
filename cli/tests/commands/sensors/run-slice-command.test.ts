@@ -298,9 +298,9 @@ describe('runSensors --slice + sliceCommand (RF-1.1–1.4, RF-1.7–1.8, RF-E.2)
         expect(fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : []).toEqual([]);
     });
 
-    function cacheFiles(): string[] {
+    function resultFiles(): string[] {
         const runs = path.join(project, '.awm', 'sensors', 'runs');
-        return fs.existsSync(runs) ? fs.readdirSync(runs).filter((n) => n.startsWith('cache-')) : [];
+        return fs.existsSync(runs) ? fs.readdirSync(runs) : [];
     }
 
     function withMutationInputs(): void {
@@ -316,7 +316,7 @@ describe('runSensors --slice + sliceCommand (RF-1.1–1.4, RF-1.7–1.8, RF-E.2)
         fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export const a = 1;\n');
     }
 
-    it('timeout of sliceCommand is non-pass and writes zero cache files (RF-E.2)', async () => {
+    it('timeout of sliceCommand is non-pass and writes no result file (RF-E.2)', async () => {
         withMutationInputs();
         mockChangedFiles.mockReturnValue({ files: ['src/a.ts'] });
         mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string }) => {
@@ -324,14 +324,14 @@ describe('runSensors --slice + sliceCommand (RF-1.1–1.4, RF-1.7–1.8, RF-E.2)
             return ok();
         });
         const { runSensors } = load();
-        const out = await runSensors({ cwd: project, slice: true, base: 'slice-base-sha', useCache: true });
+        const out = await runSensors({ cwd: project, slice: true, base: 'slice-base-sha' });
         const sensors = byName(out);
         expect(sensors.mutation.status).not.toBe('pass');
         expect(sensors.mutation.skipReason ?? '').toMatch(/timeout/i);
-        expect(cacheFiles()).toEqual([]);
+        expect(resultFiles()).toEqual([]);
     });
 
-    it('crash/spawn failure of sliceCommand is non-pass and writes zero cache files (RF-E.2)', async () => {
+    it('crash/spawn failure of sliceCommand is non-pass and writes no result file (RF-E.2)', async () => {
         withMutationInputs();
         mockChangedFiles.mockReturnValue({ files: ['src/a.ts'] });
         mockRunStructuredCommand.mockImplementation(async (cmd: { executable?: string }) => {
@@ -339,11 +339,11 @@ describe('runSensors --slice + sliceCommand (RF-1.1–1.4, RF-1.7–1.8, RF-E.2)
             return ok();
         });
         const { runSensors } = load();
-        const out = await runSensors({ cwd: project, slice: true, base: 'slice-base-sha', useCache: true });
+        const out = await runSensors({ cwd: project, slice: true, base: 'slice-base-sha' });
         const sensors = byName(out);
         expect(sensors.mutation.status).not.toBe('pass');
         expect(['fail', 'inconclusive']).toContain(sensors.mutation.status);
-        expect(cacheFiles()).toEqual([]);
+        expect(resultFiles()).toEqual([]);
     });
 
     it('rejects combining --slice with --changed', async () => {

@@ -298,12 +298,11 @@ describe('sensors must not emit MechanicalRunEvidence (RF-3.2 / RF-3.8)', () => 
     expect(listMechanicalRuns(project)).toEqual([]);
   });
 
-  test('RF-3.8: runSensors({ readOnly: true }) writes zero run receipts and zero cache files', async () => {
+  test('RF-3.8: runSensors({ readOnly: true }) writes zero run receipts and no result file', async () => {
     const { runSensors } = require('../../../src/commands/sensors/run');
-    await runSensors({ cwd: project, useCache: true, readOnly: true });
+    await runSensors({ cwd: project, readOnly: true });
     expect(listMechanicalRuns(project)).toEqual([]);
     const runsDir = path.join(project, '.awm', 'sensors', 'runs');
-    const cacheAfter = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((n: string) => n.startsWith('cache-')) : [];
-    expect(cacheAfter).toEqual([]);
+    expect(fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : []).toEqual([]);
   });
 });

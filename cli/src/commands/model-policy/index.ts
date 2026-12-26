@@ -19,6 +19,7 @@ import { awmHome } from '../../core/paths';
 import type { Selection } from '../../core/model-policy/types';
 import { selectionPolicyDigest } from '../../core/model-policy/selection-policy-digest';
 import { recordClaudeHookStart, readClaudeHookPair } from '../../core/model-policy/claude-hook-events';
+import { captureClaudeEvent } from '../../core/evidence/claude-verdict';
 import { readClaudeSubagentTranscript } from '../../core/model-policy/native-claude-transcript';
 import { readClaudeAgentDeclaredModel } from '../../core/model-policy/native-claude-agent-definition';
 import { publishClaudeObservation } from '../../core/model-policy/event-store';
@@ -40,13 +41,35 @@ function sameSelection(left: Selection, right: Selection): boolean {
         && left.effort.kind === right.effort.kind
         && (left.effort.kind !== 'explicit' || left.effort.value === (right.effort as { kind: 'explicit'; value: string }).value);
 }
+/** Cota de entrada: un informe de revisión llega entero en `last_assistant_message` o en el Handback. */
+const MAX_HOOK_BYTES = 2 * 1024 * 1024;
 async function hookStdin(): Promise<unknown> {
-    let content = '';
+    const chunks: Buffer[] = [];
+    let size = 0;
     for await (const chunk of process.stdin) {
-        content += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
-        if (content.length > 64 * 1024) throw new Error('Claude hook event exceeds 64 KiB');
+        const bytes = Buffer.from(chunk as Buffer | string);
+        size += bytes.length;
+        if (size > MAX_HOOK_BYTES) throw new Error('Claude hook event exceeds its size limit');
+        chunks.push(bytes);
     }
-    return parseJsonNoDuplicate(content);
+    return parseJsonNoDuplicate(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+}
+
+/**
+ * Captura del ciclo de AWM, antes de cualquier filtro de routing. Nunca escribe en
+ * stdout ni cambia el código de salida. Cursor ejecuta los hooks de Claude como
+ * compatibilidad: su captura va por `awm hooks cursor-subagent-stop`.
+ */
+function captureCycle(event: 'start' | 'stop' | 'handback', value: unknown, cwdOption: string | undefined): void {
+    if (process.env.CURSOR_VERSION !== undefined) return;
+    try {
+        // El checkout del hook solo sirve para hallar el índice; la ruta que diga la entrada no cuenta.
+        const cwds = cwdOption !== undefined ? [path.resolve(cwdOption)]
+            : [process.cwd(), process.env.CLAUDE_PROJECT_DIR].filter((dir): dir is string => typeof dir === 'string' && path.isAbsolute(dir));
+        captureClaudeEvent({ cwds, event, value, configDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') });
+    } catch {
+        process.stderr.write('AWM cycle capture: the event was not recorded\n');
+    }
 }
 
 export function registerModelPolicyCommand(program: Command, deps: ModelPolicyCommandDependencies = {}): void {
@@ -171,23 +194,30 @@ export function registerModelPolicyCommand(program: Command, deps: ModelPolicyCo
             binaryDigest: runtime.binaryDigest, configDigest: machine.configDigest }, observation, expectedSelection, mappingDigest, now: new Date() });
         output({ state: 'captured', provider: 'codex', selection: expectedSelection, receipt, actualModelVerified: false, tokenUsage: 'unknown', inferenceDispatched: false }, options.json === true);
     });
-    command.command('hook-event').description('collect Claude native subagent lifecycle metadata; no inference').requiredOption('--event <start-or-stop>').option('--cwd <path>').option('--json').action(async (options: { event: string; cwd?: string; json?: boolean }) => {
-        if (options.event !== 'start' && options.event !== 'stop') throw new Error('--event must be start or stop');
+    command.command('hook-event').description('collect Claude native subagent lifecycle metadata; no inference').requiredOption('--event <start-stop-or-handback>').option('--cwd <path>').option('--json').action(async (options: { event: string; cwd?: string; json?: boolean }) => {
+        const event = options.event;
+        if (event !== 'start' && event !== 'stop' && event !== 'handback') throw new Error('--event must be start, stop or handback');
         if (options.cwd !== undefined) text(options.cwd, '--cwd');
         const cwd = path.resolve(options.cwd ?? process.cwd());
+        // Una sola lectura de stdin, antes de que ningún filtro de routing pueda salir.
+        let value: unknown;
+        let unreadable = false;
+        try { value = await hookStdin(); } catch { unreadable = true; }
+        if (!unreadable) captureCycle(event, value, options.cwd);
+        if (event === 'handback') { if (options.json) output({ state: 'ignored', reason: 'handback does not feed routing', inferenceDispatched: false }, true); return; }
         const effective = read(cwd);
         if (effective.state !== 'approved') { if (options.json) output({ state: 'ignored', reason: 'approved policy absent', inferenceDispatched: false }, true); return; }
         const mappings = effective.policy.content.mappings.filter(row => row.target === 'claude-code' && row.runtimeKind === 'native');
         if (mappings.length !== 1) { if (options.json) output({ state: 'ignored', reason: 'unique Claude native mapping absent', inferenceDispatched: false }, true); return; }
         let stage = 'HOOK_INPUT_INVALID';
         try {
-            const value = await hookStdin();
+            if (unreadable) throw new Error('hook input is invalid');
             const agentType = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>).agent_type : undefined;
             if (typeof agentType === 'string' && !agentType.startsWith('awm-')) {
                 if (options.json) output({ state: 'ignored', reason: 'non-AWM agent type', inferenceDispatched: false }, true);
                 return;
             }
-            if (options.event === 'start') {
+            if (event === 'start') {
                 stage = 'HOOK_START_UNVERIFIED';
                 recordClaudeHookStart(value, new Date());
                 recordRoutingHookStatus('start', 'success');
@@ -218,7 +248,7 @@ export function registerModelPolicyCommand(program: Command, deps: ModelPolicyCo
                 actualModelVerified: true, tokenUsage: 'unknown', inferenceDispatched: false }, true);
         } catch {
             let alert = true;
-            try { alert = recordRoutingHookStatus(options.event, stage); } catch { /* stderr still exposes failure */ }
+            try { alert = recordRoutingHookStatus(event, stage); } catch { /* stderr still exposes failure */ }
             if (alert) process.stderr.write(`AWM Claude routing capture: ${stage}; inspect awm model-policy setup --provider claude-code --json\n`);
             if (options.json) output({ state: 'failed', reasonCode: stage, inferenceDispatched: false }, true);
             // A hook is observability, never a reason to block the native work.

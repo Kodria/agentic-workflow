@@ -1,3 +1,6 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { executePrepared, interpretResult } from '../../../src/commands/sensors/result';
 import type { PreparedSensorExecution } from '../../../src/commands/sensors/types';
 import { exited, ok } from './exec-fixtures';
@@ -66,5 +69,42 @@ describe('executePrepared synthetic provenance (RF-2.2)', () => {
             skipReason: 'disabled',
             certification: 'project-declared',
         });
+    });
+});
+
+describe('a repository script a Windows sensor names without `.\\`', () => {
+    const realPlatform = process.platform;
+    let cwd: string;
+    beforeEach(() => {
+        cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-wrapper-hint-'));
+        fs.writeFileSync(path.join(cwd, 'gradlew.bat'), '');
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    });
+    afterEach(() => {
+        Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
+        fs.rmSync(cwd, { recursive: true, force: true });
+    });
+
+    const notRecognized = (name: string) => exited(1, '', `'${name}' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n`);
+    const legacy = (name: string, formatter: string) => prepared({ name, formatter, command: { kind: 'legacy', value: 'gradlew test' } });
+    const said = (result: ReturnType<typeof interpretResult>) => [result.skipReason, ...result.errors.map((error) => error.message)].join('\n');
+
+    it.each([['test', 'test'], ['iac-format', 'exit-code'], ['build', 'generic']])('says how to write it (%s sensor)', (name, formatter) => {
+        const result = interpretResult(legacy(name, formatter), notRecognized('gradlew'), { cwd });
+        expect(result.status).toBe('fail');
+        expect(said(result)).toContain('write `.\\gradlew`');
+    });
+
+    it.each([
+        ['nothing by that name is here', 'mvnw'],
+        ['the name is a path', '..\\gradlew'],
+    ])('says nothing when %s', (_why, name) => {
+        expect(said(interpretResult(legacy('build', 'generic'), notRecognized(name), { cwd }))).not.toContain('write `.');
+    });
+
+    it('says nothing outside Windows, or about a structured command', () => {
+        expect(said(interpretResult(prepared(), notRecognized('gradlew'), { cwd }))).not.toContain('write `.');
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+        expect(said(interpretResult(legacy('build', 'generic'), notRecognized('gradlew'), { cwd }))).not.toContain('write `.');
     });
 });

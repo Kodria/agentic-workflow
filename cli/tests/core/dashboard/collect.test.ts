@@ -195,6 +195,21 @@ describe('collectDashboardSnapshot', () => {
         fs.rmSync(root, { recursive: true, force: true });
     });
 
+    it('keeps the cycle history readable beside the verdict receipts of a run', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-evidence-dashboard-'));
+        fs.writeFileSync(path.join(root, 'package.json'), '{}');
+        writeCycleEvidence(root, cycleEvidenceFixture());
+        const run = path.join(root, '.awm', 'evidence', 'cycles', '5f0c2a7e-1b7d-4a53-9d0c-2f4b8e6a1c90', 'verdicts');
+        fs.mkdirSync(run, { recursive: true });
+        fs.writeFileSync(path.join(run, '0b8f6f55-6a43-4f7a-9f55-1c6a0f9a2a11.json'), '{}');
+        const collect = () => collectDashboardSnapshot({ cwd: root, now: fixedNow, adapters: { machine: () => ({ findings: [] }), project: () => ({ findings: [] }), plans: () => [], execution: () => undefined, processes: () => [] } })
+            .sections.find((section) => section.id === 'history');
+        expect(collect()).toEqual(expect.objectContaining({ availability: 'available', items: [expect.anything()] }));
+        fs.mkdirSync(path.join(root, '.awm', 'evidence', 'cycles', 'not-a-run'));
+        expect(collect()).toEqual(expect.objectContaining({ availability: 'unavailable', items: [] }));
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
     it('renders a blocked evidence cycle as an actionable history item with a verified remedy', () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-evidence-dashboard-'));
         fs.writeFileSync(path.join(root, 'package.json'), '{}');

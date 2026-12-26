@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { bad, expectLinearScaling, branchOff, commitForgedSigned, cloneRepo, makeRepo, nonRepoDir as plainDir, posixOnly, showSignaturesInLog, withEnv, type TestRepo } from './helpers';
-import { hasOptOut, optsOut } from '../../../src/core/changes/trailers';
+import { allOptOut, hasOptOut, optsOut } from '../../../src/core/changes/trailers';
 
 describe('hasOptOut', () => {
     let repo: TestRepo;
@@ -175,5 +175,29 @@ describe('hasOptOut', () => {
             expect(optsOut(message(200_000))).toBe(expected);
             expectLinearScaling((n) => { optsOut(message(n)); }, 20_000);
         });
+    });
+});
+
+describe('allOptOut', () => {
+    let repo: TestRepo;
+    beforeEach(() => { repo = makeRepo(); });
+    afterEach(() => repo.cleanup());
+
+    test('exempts only when every commit of the range is declared', () => {
+        const base = branchOff(repo);
+        repo.commit({ 'a.ts': '1' }, 'docs: a\n\nChange-Record: none');
+        expect(allOptOut(repo.root, `${base}..HEAD`)).toBe(true);
+        repo.commit({ 'b.ts': '1' }, 'docs: b');
+        expect(allOptOut(repo.root, `${base}..HEAD`)).toBe(false);
+    });
+
+    test('never exempts a range with no commits', () => {
+        branchOff(repo);
+        expect(allOptOut(repo.root, 'HEAD..HEAD')).toBe(false);
+    });
+
+    test('never exempts when git cannot list the range', () => {
+        expect(allOptOut(repo.root, `${'0'.repeat(40)}..HEAD`)).toBe(false);
+        expect(allOptOut(repo.root, 'no-such-branch..HEAD')).toBe(false);
     });
 });
