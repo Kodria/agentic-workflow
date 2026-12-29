@@ -1,3 +1,8 @@
+## v9.26.1 - 2026-12-29
+
+### Fixes
+- **codex:** recuperar dictámenes en conversaciones extensas con lectura incremental (#263)
+
 ## v9.26.0 - 2026-12-29
 
 ### Features
