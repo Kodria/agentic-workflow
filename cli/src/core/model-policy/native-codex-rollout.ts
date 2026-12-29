@@ -70,9 +70,9 @@ export type CodexRolloutRead = {
     expected: { parentThreadId: string; childThreadId: string; turnId: string };
 };
 
-/** Read only the validated local Codex sessions tree; return no transcript or
- * account data. A private-format change fails closed as UNTESTED to callers. */
-export function readCodexRolloutSelection(input: CodexRolloutRead): CodexRolloutSelection {
+/** Read only the validated local Codex sessions tree; keep the raw text
+ * inside the native readers and never expose it in diagnostics. */
+export function readCodexRolloutText(input: Pick<CodexRolloutRead, 'file' | 'codexHome'>): string {
     if (!input || typeof input !== 'object' || typeof input.codexHome !== 'string' || typeof input.file !== 'string'
         || !path.isAbsolute(input.codexHome) || !path.isAbsolute(input.file)
         || path.normalize(input.codexHome) !== input.codexHome || path.normalize(input.file) !== input.file
@@ -89,7 +89,11 @@ export function readCodexRolloutSelection(input: CodexRolloutRead): CodexRollout
     const stat = fs.lstatSync(input.file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Codex rollout is unsafe or symlinked');
     const bytes = secureFs.readRegularFile(input.file, MAX_ROLLOUT_BYTES).bytes;
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+export function readCodexRolloutSelection(input: CodexRolloutRead): CodexRolloutSelection {
+    const text = readCodexRolloutText(input);
     const events: unknown[] = [];
     for (const line of text.split('\n')) {
         if (!METADATA_LINE.test(line)) continue;

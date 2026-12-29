@@ -1,3 +1,4 @@
+import { linkStartedActivity, type DispatchLink } from './codex-dispatch-link';
 import type { Selection } from './types';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import os from 'os';
@@ -208,11 +209,16 @@ function turnsOf(thread: Row): Array<Row & { id: string; items: Row[] }> {
 }
 
 /** The single child the parent's tool calls handed this dispatch to. */
-export function linkCodexDispatch(value: unknown, parentThreadId: string, dispatchId: string):
-    { status: 'unlinked' | 'ambiguous' } | { status: 'linked'; childThreadId: string; spawned: boolean } {
+export function linkCodexDispatch(value: unknown, parentThreadId: string, dispatchId: string): DispatchLink {
     const thread = record(record(value, 'Codex thread/read response').thread, 'Codex parent thread');
     if (thread.id !== parentThreadId) throw new Error('Codex parent thread id mismatch');
-    const calls = turnsOf(thread).flatMap((turn) => turn.items).filter((item) => item.type === 'collabAgentToolCall'
+    const turns = turnsOf(thread);
+    const legacy = linkLegacyCalls(turns.flatMap(turn => turn.items), parentThreadId, dispatchId);
+    return linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy);
+}
+
+function linkLegacyCalls(items: Row[], parentThreadId: string, dispatchId: string): DispatchLink {
+    const calls = items.filter((item) => item.type === 'collabAgentToolCall'
         && item.status === 'completed' && item.senderThreadId === parentThreadId && dispatchIdOf(item.prompt) === dispatchId);
     if (calls.length === 0) return { status: 'unlinked' };
     const receivers = new Set<unknown>();
@@ -227,10 +233,15 @@ export function linkCodexDispatch(value: unknown, parentThreadId: string, dispat
 }
 
 /** The exact turn of the child that received the dispatch, and its final answer. */
-export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: string; childThreadId: string; dispatchId: string; spawned: boolean }): CodexDispatchReturn {
+export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: string; childThreadId: string; dispatchId: string; spawned: boolean; rootTurnId?: string }): CodexDispatchReturn {
     const thread = record(record(value, 'Codex thread/read response').thread, 'Codex child thread');
     if (thread.id !== input.childThreadId || thread.parentThreadId !== input.parentThreadId) return { status: 'unlinked' };
     const turns = turnsOf(thread);
+    // V2 proves the spawn, never a later task on the same child.
+    if (input.rootTurnId !== undefined && turns.length > 0) {
+        if (turns.length !== 1) return { status: 'ambiguous' };
+        if (turns[0].rootTurnId !== input.rootTurnId || turns[0].itemsView !== 'full') return { status: 'unlinked' };
+    }
     const prompt = (turn: { items: Row[] }): Row | undefined => turn.items.find((item) => item.type === 'userMessage');
     const header = (turn: { items: Row[] }): string | null => {
         const content = prompt(turn)?.content;
@@ -322,7 +333,7 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
         let chunks: string[] = [];
         let size = 0;
         let expectedId = 1;
-        let link: { childThreadId: string; spawned: boolean } | null = null;
+        let link: Extract<DispatchLink, { status: 'linked' }> | null = null;
         const finish = (error?: Error, result?: CodexDispatchReturn): void => {
             if (settled) return;
             settled = true;

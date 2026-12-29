@@ -46,7 +46,16 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     }
     // El implementador queda identificado en cuanto el padre lo liga; no tiene dictamen que esperar.
     if ('childThreadId' in found && (found.status !== 'pending' || record.kind === 'implementation')) {
-        settleReturn(cwd, runId, observed(record, parentThreadId, found));
+        const settled = settleReturn(cwd, runId, observed(record, parentThreadId, found));
+        if (settled.status === 'refused') return settled;
+        return consumeVerdict(cwd, runId, dispatchId);
     }
-    return consumeVerdict(cwd, runId, dispatchId);
+    const current = consumeVerdict(cwd, runId, dispatchId);
+    if (current.status !== 'reserved' && current.status !== 'pending') return current;
+    if (found.status === 'pending') return { ...current, reason: 'codex-turn-pending',
+        next: 'Wait for the child turn to finish, then collect this dispatch again.' };
+    if (found.status === 'ambiguous') return { ...current, reason: 'codex-link-ambiguous',
+        next: 'Conflicting dispatch evidence. Reserve a new round with a fresh child.' };
+    return { ...current, reason: 'codex-link-missing',
+        next: 'Check the original Codex home and parent history, then collect again. If unavailable, reserve a fresh round.' };
 }

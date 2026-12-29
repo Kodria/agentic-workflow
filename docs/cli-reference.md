@@ -1298,6 +1298,41 @@ report instead, where each detail names the next step.
 | `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
 | `apply`, `finish` | The steps after the seal (below). |
 
+### Collect a Codex dispatch
+
+From the bound checkout, use the original controller session and Codex home:
+
+```sh
+awm cycle verdict --run <runId> --dispatch <dispatchId> --parent-thread <parentThreadId>
+```
+
+A completed answer alone cannot establish who received the assignment. The CLI
+supports the original collaboration call with its prompt. For Codex multi-agent
+V2, it matches the exact first line of the original `collaboration.spawn_agent`
+message to a unique start by call ID and parent turn. It checks the child's
+parent, single full turn and root turn before consuming the return. Names,
+waits and final messages cannot replace this evidence.
+
+This is local evidence. The parent rollout must be a readable regular file under
+`$CODEX_HOME/sessions` (default `~/.codex/sessions`), located by App Server.
+The reader rejects symlinks, invalid data and files over 16 MiB or 100,000
+records. It does not export conversation text. A remote host may not expose
+its history to a local App Server.
+
+For an open reservation, check `acceptedAsVerdict`, `reason` and `next`:
+
+- `codex-turn-pending` — wait and run the same command again.
+- `codex-link-missing` — check the original session and local history, then
+  retry the same reservation. If the evidence cannot be recovered, reserve
+  the next round for the same obligation with a fresh child.
+- `codex-link-ambiguous` — use a new reservation and child. Multiple turns
+  on a V2 child cannot prove which turn fulfilled that assignment.
+
+For a transient server error, retry once App Server is available. Start each
+new assignment with its own exact `AWM-DISPATCH/1 <dispatchId>` line.
+Never edit receipts or substitute another child's verdict. Collecting a
+delegated implementation identifies the author and does not approve a review.
+
 ### Capsule plan
 
 A capsule never hands out a plan the [seal](#awm-cycle-seal) would refuse for

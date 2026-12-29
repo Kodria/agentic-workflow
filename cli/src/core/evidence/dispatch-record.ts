@@ -60,7 +60,7 @@ export interface DispatchRecord {
 
 export interface VerdictView {
     dispatchId: string; status: string; acceptedAsVerdict: boolean; result: VerdictResult | null; findingIds: string[];
-    findingCount: number | null; assurance: 'local-bound' | null; reason: string | null;
+    findingCount: number | null; assurance: 'local-bound' | null; reason: string | null; next?: string;
 }
 
 export const sessionRef = (provider: SessionProvider, sessionId: string): string => sha256(`${provider}\0${sessionId}`);
