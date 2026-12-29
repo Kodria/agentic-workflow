@@ -71,6 +71,11 @@ export const sessionRef = (provider: SessionProvider, sessionId: string): string
 
 /** Whether `sessionId` is the host session the dispatch was reserved in. */
 export const reservedIn = (record: DispatchRecord, sessionId: string): boolean => record.session === sessionRef(record.provider, sessionId);
+// Legacy child identities include the parent. Without a provider thread ref,
+// a different parent cannot prove the child has not already been used.
+export const unknownCodexIdentity = (other: DispatchRecord, session: string): boolean =>
+    other.provider === 'codex' && other.session !== session && other.identity !== null && other.codexThread === undefined;
+
 /** Identidad de la sesión principal cuando ella misma implementó. */
 export const parentIdentity = (session: string): string => `parent:${session}`;
 export const childIdentity = (provider: SessionProvider, ...parts: string[]): string => `child:${sha256([provider, ...parts].join('\0'))}`;

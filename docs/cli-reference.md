@@ -1338,6 +1338,10 @@ For an open reservation, check `acceptedAsVerdict`, `reason` and `next`:
 - `codex-link-ambiguous` — use a new reservation and child. Multiple turns
   on a V2 reviewer cannot prove which turn fulfilled that assignment.
 
+If an older dispatch lacks the independent thread identity, resume with its
+original Codex controller. Changing controllers cannot prove independence
+from that earlier child (`legacy-identity-unverified`).
+
 For a transient server error, retry once App Server is available. Start each
 new assignment with its own exact `AWM-DISPATCH/1 <dispatchId>` line.
 Never edit receipts or substitute another child's verdict. Collecting a

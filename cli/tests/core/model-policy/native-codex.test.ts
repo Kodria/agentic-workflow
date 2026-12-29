@@ -261,6 +261,9 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
             const marked = { ...event, payload: { ...event.payload, arguments: JSON.stringify({ message: r.header, task_name: 'awm_' + 'a'.repeat(32) }) } };
             expect(await attempt(parent([marked]))).toMatchObject(ambiguous);
             expect(await attempt(parent([{ ...event, payload: { ...event.payload, encrypted_function_args: ['message'] } }]))).toMatchObject(missing);
+            const different = child(r);
+            Object.assign(different.thread, { source: { subAgent: { thread_spawn: { parent_thread_id: PARENT, agent_path: '/root/awm_' + 'a'.repeat(32) } } } });
+            expect(await attempt(parent([event]), different)).toMatchObject(missing);
             const partial = child(r);
             Object.assign(partial.thread.turns[0] as object, { itemsView: 'summary' });
             expect(await attempt(parent([event]), partial)).toMatchObject(missing);

@@ -8,7 +8,7 @@ import { contextDelivered, contextRequested, reviewEnded, roleUsage, type Observ
 import type { SessionProvider } from '../audit/schema';
 import { sanitized } from '../audit/store';
 import {
-    assertRunId, candidateNow, listRecords, readDispatch, readRecord, recordDir, refusal, saveRecord, sessionRef, view,
+    assertRunId, candidateNow, listRecords, readDispatch, readRecord, recordDir, refusal, saveRecord, sessionRef, unknownCodexIdentity, view,
     type DispatchRecord, type DispatchState, type PendingTranscript, type ReturnSource, type VerdictView,
 } from './dispatch-record';
 import type { ReturnSummary, VerdictResult } from './native-verdict';
@@ -152,7 +152,11 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
             if (record.state === 'invalidated' || record.state === 'interrupted') return untouched(view(record));
             const { identity, physical, codexThread } = observation;
             // Un hijo, un encargo: ni el implementador como revisor ni un revisor reutilizado.
-            const reused = identity !== null && (record.implementers.includes(identity) || listRecords(directory, runId)
+            const siblings = listRecords(directory, runId);
+            if (codexThread && !observation.interrupted && siblings.some(other => unknownCodexIdentity(other, record.session))) {
+                return untouched(refusal(dispatchId, 'legacy-identity-unverified'));
+            }
+            const reused = identity !== null && (record.implementers.includes(identity) || siblings
                 .some((other) => other.dispatchId !== dispatchId && (other.identity === identity
                     || (codexThread !== undefined && (other.codexThread === codexThread || other.session === codexThread))
                     || (physical !== null && other.physical === physical))));

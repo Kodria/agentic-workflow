@@ -4,7 +4,7 @@ import { validatePlanFile } from '../plan/validate';
 import { executeCodexReview } from '../model-policy/codex-exec';
 import { reviewCandidateDigest } from './candidate';
 import { buildCapsule } from './capsule';
-import { boundRun, boundUnderLock, childIdentity, readDispatch, readRecord, recordDir, reservedIn, saveRecord, sessionRef, type VerdictView } from './dispatch-record';
+import { boundRun, boundUnderLock, childIdentity, listRecords, readDispatch, readRecord, recordDir, reservedIn, saveRecord, sessionRef, unknownCodexIdentity, type VerdictView } from './dispatch-record';
 import { consumeVerdict } from './dispatch-store';
 import { assessReturn, messageDigest, observedContext } from './native-verdict';
 import { assertPair } from './protocol';
@@ -22,6 +22,9 @@ function claim(root: string, run: string, dispatch: string, parent: string, cand
         if (owner.state !== 'bound' || !directory || !record || !reservedIn(record, parent)
             || record.managed !== 'ready' || record.state !== 'reserved' || record.candidateDigest !== candidate
             || !record.capsulePlan || record.capsulePlan.version !== record.planVersion) throw unavailable();
+        if (listRecords(directory, run).some(other => unknownCodexIdentity(other, record.session))) {
+            throw new AuditError('invalid-state', 'resume with the original Codex controller to verify legacy identities');
+        }
         const bound = boundUnderLock(owner, run);
         if (bound.root !== root || reviewCandidateDigest(root, bound.base, bound.auditExclude) !== candidate) throw unavailable();
         held();

@@ -132,6 +132,15 @@ posixOnly('native implementation cannot review via a fresh controller or a diffe
         });
         expect(result.status).toBe('implementer-registered');
         expect(JSON.parse(repo.review(repo.reserve('fidelity'), 'reuse').stdout).reason).toBe('identity-reused');
+        const historical = JSON.parse(repo.cycle(['reserve', '--kind', 'implementation', '--scope', 'S2',
+            '--provider', 'codex', '--session', 'old']).stdout);
+        settleReturn(repo.root, repo.runId, {
+            dispatchId: historical.dispatchId, provider: 'codex', sessionId: 'old', source: 'codex-thread-read',
+            identity: childIdentity('codex', 'old', thread), physical: null,
+            returned: null, fingerprint: null, conflict: false, interrupted: false,
+        });
+        expect(repo.review(repo.reserve('fidelity', 2)).stderr).toContain('original Codex controller');
+        expect(repo.calls()).toBe(1);
         expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
     } finally { repo.cleanup(); }
 }, 30000);

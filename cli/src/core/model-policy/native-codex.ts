@@ -249,10 +249,11 @@ function linkLegacyCalls(items: Row[], parentThreadId: string, dispatchId: strin
 export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: string; childThreadId: string; dispatchId: string; spawned: boolean; rootTurnId?: string; agentPath?: string; implementation?: boolean }): CodexDispatchReturn {
     const thread = record(record(value, 'Codex thread/read response').thread, 'Codex child thread');
     if (thread.id !== input.childThreadId || thread.parentThreadId !== input.parentThreadId) return { status: 'unlinked' };
-    if (input.agentPath) {
-        const source = thread.source as { subAgent?: { thread_spawn?: Row } } | undefined;
-        const origin = source?.subAgent?.thread_spawn;
-        if (origin?.parent_thread_id !== input.parentThreadId || origin.agent_path !== input.agentPath) return { status: 'unlinked' };
+    const source = thread.source as { subAgent?: { thread_spawn?: Row } } | undefined;
+    const spawnOrigin = source?.subAgent?.thread_spawn;
+    if (spawnOrigin?.parent_thread_id !== undefined && spawnOrigin.parent_thread_id !== input.parentThreadId) return { status: 'unlinked' };
+    if (input.agentPath || (typeof spawnOrigin?.agent_path === 'string' && /\/awm_[a-f0-9]{32}$/.test(spawnOrigin.agent_path))) {
+        if (!input.agentPath || spawnOrigin?.parent_thread_id !== input.parentThreadId || spawnOrigin.agent_path !== input.agentPath) return { status: 'unlinked' };
     }
     const turns = turnsOf(thread);
     // V2 proves the spawn, never a later task on the same child.
