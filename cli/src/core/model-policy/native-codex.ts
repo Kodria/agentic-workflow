@@ -1,3 +1,4 @@
+import { dispatchReader } from './codex-thread-stream';
 import { linkStartedActivity, type DispatchLink } from './codex-dispatch-link';
 import type { Selection } from './types';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
@@ -175,9 +176,6 @@ export function queryCodexChildThreadObservation(input: CodexChildThreadQuery): 
         send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'awm', title: 'AWM native observation', version: '1.0.0' } } });
     });
 }
-
-/** A controller thread carries its whole history; a child turn does not. */
-const MAX_THREAD_RESPONSE = 32 * 1024 * 1024;
 
 /** How processes are started and ended, and on what machine; injected to exercise another platform. */
 export interface ProcessHost extends ProgramHost { platform: NodeJS.Platform; spawn: typeof spawn; execFileSync: typeof execFileSync; }
@@ -360,8 +358,6 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
     return new Promise((resolve, reject) => {
         const { child, end } = launch();
         let settled = false;
-        let chunks: string[] = [];
-        let size = 0;
         let expectedId = 1;
         let link: Extract<DispatchLink, { status: 'linked' }> | null = null;
         const finish = (error?: Error, result?: CodexDispatchReturn): void => {
@@ -374,13 +370,14 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
         };
         const send = (request: unknown): void => { if (!settled) child.stdin.write(`${JSON.stringify(request)}\n`); };
         const readThread = (threadId: string): void => send({ id: ++expectedId, method: 'thread/read', params: { threadId, includeTurns: true } });
-        const receive = (line: string): void => {
-            const message = record(JSON.parse(line), 'Codex protocol response');
+        const receive = (value: unknown): void => {
+            if (settled) return;
+            const message = record(value, 'Codex protocol response');
             if (message.id === undefined) return;
             if (message.id !== expectedId) throw new Error('Codex protocol response id mismatch');
             // Only an inaccessible parent is a missing transport. A missing child, malformed
             // response or ambiguous link cannot downgrade a review.
-            if (expectedId === 2 && message.error !== undefined) {
+            if (expectedId === 2 && message.error !== undefined && message.result === undefined) {
                 const error = record(message.error, 'Codex parent query error');
                 if (error.code === -32600 && typeof error.message === 'string' && /^thread not loaded(?:$|:| )/i.test(error.message)) {
                     return finish(undefined, { status: 'unavailable' });
@@ -406,22 +403,9 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
         child.on('error', () => finish(new Error('Codex app-server could not be started')));
         child.stdin.on('error', () => finish(new Error('Codex app-server input failed')));
         child.on('close', () => finish(new Error('Codex app-server exited before thread/read response')));
-        child.stdout.setEncoding('utf8');
-        child.stdout.on('data', (chunk: string) => {
-            if (settled) return;
-            size += chunk.length;
-            if (size > MAX_THREAD_RESPONSE) return finish(new Error('Codex thread/read response exceeds 32 MiB'));
-            chunks.push(chunk);
-            if (!chunk.includes('\n')) return;
-            const lines = chunks.join('').split('\n');
-            chunks = [lines.pop()!];
-            try {
-                for (const line of lines) if (!settled && line.trim()) receive(line);
-            } catch (error) {
-                // A parse error may quote the response: only a static message leaves this function.
-                finish(new Error(error instanceof SyntaxError ? 'Codex protocol returned invalid JSON' : (error as Error).message));
-            }
-        });
+        const read = dispatchReader(() => link !== null, receive, finish);
+        child.stdout.on('error', () => finish(new Error('Codex app-server output failed')));
+        child.stdout.on('data', (chunk: Buffer) => { if (!settled) read(chunk); });
         send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'awm', title: 'AWM native observation', version: '1.0.0' } } });
     });
 }

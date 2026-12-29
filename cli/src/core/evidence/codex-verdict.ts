@@ -7,6 +7,7 @@
 import { checkoutAt, lockedRun } from '../audit/custody';
 import { sanitized } from '../audit/store';
 import { AuditError, sha256 } from '../audit/schema';
+import { CodexReadLimit } from '../model-policy/codex-thread-stream';
 import { queryCodexDispatchReturn, type CodexCatalogQuery, type CodexDispatchReturn } from '../model-policy/native-codex';
 import { childIdentity, readDispatch, readRecord, recordDir, saveRecord, reservedIn, sessionRef, type DispatchRecord, type VerdictView } from './dispatch-record';
 import { consumeVerdict } from './dispatch-store';
@@ -63,11 +64,15 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     let found: CodexDispatchReturn;
     try {
         found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId, taskName: record.taskName, implementation: record.kind === 'implementation' });
-    } catch {
+    } catch (error) {
+        if (error instanceof CodexReadLimit) {
+            rememberNative(cwd, runId, dispatchId, 'codex-read-limit');
+            throw new AuditError('limit-exceeded', `codex-read-limit: ${error.message}. Native evidence incomplete; declaration blocked. Recover the same dispatch.`);
+        }
         // A failed read can occur after the host has already identified a child.
         // Only explicit loss of the parent channel authorizes a declaration.
         rememberNative(cwd, runId, dispatchId, 'codex-read-incomplete');
-        throw new AuditError('io', 'the Codex app-server could not be read; collect again once it is available');
+        throw new AuditError('io', 'codex-read-incomplete: the Codex app-server could not be read; collect again once it is available');
     }
     // El implementador queda identificado en cuanto el padre lo liga; no tiene dictamen que esperar.
     if ('childThreadId' in found && (found.status !== 'pending' || record.kind === 'implementation')) {
