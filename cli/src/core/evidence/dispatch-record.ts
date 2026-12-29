@@ -24,7 +24,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 
 export type DispatchKind = 'implementation' | 'review';
 export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-thread-read' | 'codex-exec' | 'cursor-subagent-stop';
-export type DispatchState = 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
+export type DispatchState = 'declared' | 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
 
 /** Transcript de Cursor aún sin final: ruta privada y prefijo ya verificado. Se borra al resolver. */
 export interface PendingTranscript {
@@ -64,7 +64,7 @@ export interface DispatchRecord {
 
 export interface VerdictView {
     dispatchId: string; status: string; acceptedAsVerdict: boolean; result: VerdictResult | null; findingIds: string[];
-    findingCount: number | null; assurance: 'local-bound' | null; reason: string | null; next?: string;
+    findingCount: number | null; assurance: 'local-bound' | 'declared' | null; reason: string | null; next?: string;
 }
 
 export const sessionRef = (provider: SessionProvider, sessionId: string): string => sha256(`${provider}\0${sessionId}`);
@@ -174,12 +174,14 @@ export function readDispatch(cwd: string, runId: string, dispatchId: string): Di
     });
 }
 
+export const hasVerdict = (record: DispatchRecord): boolean => record.state === 'accredited' || record.state === 'declared';
+
 export function view(record: DispatchRecord, status: string = record.state, reason: string | null = record.reason): VerdictView {
-    const accepted = status === 'accredited';
+    const accepted = status === 'accredited' || status === 'declared';
     return {
         dispatchId: record.dispatchId, status, acceptedAsVerdict: accepted, result: accepted ? record.result : null,
         findingIds: accepted ? record.findingIds : [], findingCount: accepted ? record.findingIds.length : null,
-        assurance: accepted ? 'local-bound' : null, reason,
+        assurance: status === 'declared' ? 'declared' : accepted ? 'local-bound' : null, reason,
     };
 }
 

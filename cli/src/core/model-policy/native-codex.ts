@@ -188,7 +188,7 @@ export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; d
 
 export type CodexDispatchReturn =
     /** No single parent-child-turn relation can be established for the dispatch. */
-    | { status: 'unlinked' | 'ambiguous' }
+    | { status: 'unlinked' | 'ambiguous' | 'unavailable' }
     /** `text` is the final agent message of the completed reserved turn, never a concatenation. */
     | {
         status: 'pending' | 'interrupted' | 'final'; childThreadId: string; turnId: string | null; text: string | null;
@@ -378,6 +378,14 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
             const message = record(JSON.parse(line), 'Codex protocol response');
             if (message.id === undefined) return;
             if (message.id !== expectedId) throw new Error('Codex protocol response id mismatch');
+            // Only an inaccessible parent is a missing transport. A missing child, malformed
+            // response or ambiguous link cannot downgrade a review.
+            if (expectedId === 2 && message.error !== undefined) {
+                const error = record(message.error, 'Codex parent query error');
+                if (error.code === -32600 && typeof error.message === 'string' && /^thread not loaded(?:$|:| )/i.test(error.message)) {
+                    return finish(undefined, { status: 'unavailable' });
+                }
+            }
             if (message.error !== undefined) throw new Error('Codex app-server rejected thread/read request');
             if (expectedId === 1) {
                 record(message.result, 'Codex initialize result');

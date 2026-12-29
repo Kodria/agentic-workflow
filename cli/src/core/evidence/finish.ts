@@ -37,6 +37,7 @@ export type DeliveryDecision = (typeof DELIVERY_DECISIONS)[number];
 const auditPath = (runId: string): string => `${AUDIT_DIR}/${runId}.jsonl`;
 
 /** El único aviso de auditoría que lleva el registro del cambio (PRO-02). */
+const DECLARED_NOTICE = 'AWM: review outcome declared by the controller. Native reviewer provenance was not verified.';
 export const auditNotice = (runId: string): string => `AWM: the execution record ${auditPath(runId)} was missing, empty or unavailable during this cycle.`;
 
 /** Lo que guardaron la retro y el cierre, más lo que el archivo muestra ahora. */
@@ -93,10 +94,10 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
         const audit = probeAudit(root, runId) === null ? auditPath(runId) : null;
         const commit = audit === null || repeated ? '' : `commit the run record with \`git add -f -- ${audit}\` and \`git commit\`, then `;
         const check = repeated ? '' : `check the delivery with \`awm cycle finish --run ${runId} --phase close\`, then `;
-        const next = level === 'certified' ? `${commit}create the Change Record with \`awm change new <slug>\``
+        const next = level !== 'limited' ? `${commit}create the Change Record with \`awm change new <slug>\``
             : `${commit}${check}deliver without a Change Record: a not_certified cycle has no certified record`;
         return {
-            status: 'applied', phase: 'closed', level, commit: delivery.commit!, overall: level === 'certified' ? 'pass' : 'not_certified',
+            status: 'applied', phase: 'closed', level, commit: delivery.commit!, overall: level !== 'limited' ? 'pass' : 'not_certified',
             audit, warnings, next,
         };
     });
@@ -352,7 +353,9 @@ function closureAt(root: string, mergeBase: string, head: string, options: { req
         return refused('not-certified', `run ${runId} was sealed with the limitation not_certified, so there is no certified record`,
             'deliver without a Change Record; do not add Change-Record: none, which would hide the limitation');
     }
-    return { ok: true, runId, verified: cycle.approval.commit, notices: cycleWarnings(root, runId).length === 0 ? [] : [auditNotice(runId)] };
+    const notices = cycleWarnings(root, runId).length === 0 ? [] : [auditNotice(runId)];
+    if (cycle.approval.level === 'declared') notices.push(DECLARED_NOTICE);
+    return { ok: true, runId, verified: cycle.approval.commit, notices };
 }
 
 /** Las rutas de `from..to` fuera del directorio de registros, o `null` si Git no puede decirlo. */
@@ -388,8 +391,8 @@ export function closedRecordProblems(
             if (later.length > 0) out.push({ code: 'changes-after-record', message: `${listed(later)} changed after the record; prepare it again with \`awm change new <slug> --refresh\`` });
         }
     }
-    const [notice] = closure.notices;
-    if (notice !== undefined && record.risks.filter((risk) => risk === notice).length !== 1) {
+    for (const notice of closure.notices) {
+        if (record.risks.filter((risk) => risk === notice).length === 1) continue;
         out.push({ code: 'audit-notice', field: 'risks', message: `risks must hold exactly once: ${notice}` });
     }
     return out;
@@ -483,6 +486,9 @@ export function applyRecord(cwd: string, runId: string, raw: unknown, base?: str
             `pass the \`--base\` the record was derived from, or refresh it first with \`awm change new ${name.slice(11, -3)} --refresh${named}\``);
     }
     const risks = after.front.risks;
+    if (delivery.level === 'declared' && (!Array.isArray(risks) || risks.filter(risk => risk === DECLARED_NOTICE).length !== 1)) {
+        return rejected('audit-notice', [patch.path], DECLARED_NOTICE);
+    }
     if (cycleWarnings(root, runId).length > 0 && (!Array.isArray(risks) || risks.filter((risk) => risk === auditNotice(runId)).length !== 1)) {
         return rejected('audit-notice', [patch.path], auditNotice(runId));
     }

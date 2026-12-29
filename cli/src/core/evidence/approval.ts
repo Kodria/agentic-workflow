@@ -31,7 +31,7 @@ import {
 import { reviewCandidateDigest } from './candidate';
 import { refreshPendingCursor } from './cursor-verdict';
 import { consumeVerdict } from './dispatch-store';
-import { boundRun, listRecords, readDispatch, recordDir, type DeliveredPlan, type DispatchRecord } from './dispatch-record';
+import { boundRun, hasVerdict, listRecords, readDispatch, recordDir, type DeliveredPlan, type DispatchRecord } from './dispatch-record';
 import { markerLine, markerPhases, markersIn, withoutMarkers } from './plan-markers';
 import { captureWorktree } from './worktree-manifest';
 import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
@@ -150,10 +150,10 @@ function nativeVerdicts(root: string, runId: string, records: readonly DispatchR
             refreshPendingCursor(root, runId, record.dispatchId);
             record = readDispatch(root, runId, record.dispatchId) ?? record;
         }
-        if (record.state !== 'accredited') { reasons.add('verdict-pending'); continue; }
+        if (!hasVerdict(record)) { reasons.add('verdict-pending'); continue; }
         if (record.result !== 'clean') { reasons.add('verdict-blocker'); continue; }
         const status = consumeVerdict(root, runId, record.dispatchId).status;
-        if (status === 'accredited') current.push(record);
+        if (status === record.state) current.push(record);
         else if (status !== 'stale-candidate') reasons.add('verdict-pending');
         else if (isQaObligation(record)) reasons.add('verdict-stale');
     }
@@ -172,7 +172,7 @@ function nativeVerdicts(root: string, runId: string, records: readonly DispatchR
     if (order !== null) reasons.add(order);
     const verdicts = current.map((record): SealedVerdict => ({
         dispatchId: record.dispatchId, role: record.role, lens: record.lens, scope: record.scope, round: record.round,
-        identity: record.identity!, receiptDigest: record.receiptDigest!, candidateDigest: record.candidateDigest!,
+        identity: record.identity!, receiptDigest: record.receiptDigest, candidateDigest: record.candidateDigest!,
     }));
     return { reasons: [...reasons], verdicts, handed: current.flatMap((record) => (record.capsulePlan ? [record.capsulePlan] : [])) };
 }
@@ -347,7 +347,9 @@ function assess(root: string, runId: string, { base, openedAt, withoutQa }: Star
     return {
         reasons: [], bound: bound ?? null,
         draft: {
-            schema: APPROVAL_SCHEMA, protocol: SEAL_PROTOCOL, runId, level: sensors.sensors.level, rootDigest: rootDigest(root), base, commit, tree,
+            schema: APPROVAL_SCHEMA, protocol: SEAL_PROTOCOL, runId,
+            level: sensors.sensors.level === 'certified' && authority.verdicts.some(v => v.receiptDigest === null) ? 'declared' : sensors.sensors.level,
+            rootDigest: rootDigest(root), base, commit, tree,
             candidateDigest: reviewCandidateDigest(root, base, own), policyDigest: policy.state === 'approved' ? policy.digest : null, plan: planned.plan,
             flow: flow?.flowId && flow.revision !== undefined && flow.digest ? { id: flow.flowId, revision: flow.revision, digest: flow.digest } : null,
             verdicts: authority.verdicts, journalRevision: journal.revision, sensors: sensors.sensors,
@@ -408,6 +410,7 @@ function finish(root: string, approval: Approval, recovered: boolean): SealOutco
     const warnings = record(root, approval);
     const unmarked = markPlan(root, approval);
     if (unmarked !== null) warnings.push(unmarked);
+    if (approval.verdicts.some(v => v.receiptDigest === null)) warnings.push('Declared review: reviewer provenance was not verified by the host.');
     if (approval.level === 'limited') warnings.push(LIMITED_WARNING);
     return { status: 'sealed', approval, warnings, recovered };
 }

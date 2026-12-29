@@ -55,10 +55,12 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     }
     const current = consumeVerdict(cwd, runId, dispatchId);
     if (current.status !== 'reserved' && current.status !== 'pending') return current;
+    if (found.status === 'unavailable') return { ...current, reason: 'native-capture-unavailable',
+        next: 'After completion use cycle verdict --declare <child-id> with the original result. No new dispatch.' };
     if (found.status === 'pending') return { ...current, reason: 'codex-turn-pending',
         next: 'Wait for the child turn to finish, then collect this dispatch again.' };
     if (found.status === 'ambiguous') return { ...current, reason: 'codex-link-ambiguous',
         next: 'Conflicting dispatch evidence. Reserve a new round with a fresh child.' };
     return { ...current, reason: 'codex-link-missing',
-        next: 'Check the original Codex home and parent history, then collect again. For encrypted or large histories use a fresh taskName reservation. For inaccessible threads use cycle reserve --managed.' };
+        next: 'Check the original Codex home and parent history, then collect again. For encrypted or large histories use a fresh taskName reservation.' };
 }

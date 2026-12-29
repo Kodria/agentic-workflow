@@ -16,7 +16,7 @@ import { executionPlanDigest } from '../plan/identity';
 import { reviewCandidateDigest } from './candidate';
 import {
     DISPATCH_SCHEMA, MAX_DISPATCHES, MAX_RECORD_BYTES, assertRunId, boundRun, listRecords, parentIdentity, readDispatch, readRecord, recordDir,
-    refusal, saveRecord, sessionRef, view, type DispatchKind, type DispatchRecord, type VerdictView,
+    hasVerdict, refusal, saveRecord, sessionRef, view, type DispatchKind, type DispatchRecord, type VerdictView,
 } from './dispatch-record';
 import { dispatchHeader } from './native-verdict';
 import { receiptFile } from './verdict-receipt';
@@ -136,11 +136,13 @@ export function consumeVerdict(cwd: string, runId: string, dispatchId: string): 
     return sanitized(() => {
         const record = readDispatch(cwd, runId, dispatchId);
         if (!record) return refusal(dispatchId, 'unknown-dispatch');
-        if (record.state !== 'accredited') return view(record);
+        if (!hasVerdict(record)) return view(record);
         const bound = boundRun(cwd, runId);
-        const file = receiptFile(bound.root, runId, dispatchId, false);
-        const content = file === null ? null : readBounded(file, MAX_RECORD_BYTES);
-        if (content === null || sha256(toLf(content)) !== record.receiptDigest) return view(record, 'unverified', 'receipt-mismatch');
+        if (record.state === 'accredited') {
+            const file = receiptFile(bound.root, runId, dispatchId, false);
+            const content = file === null ? null : readBounded(file, MAX_RECORD_BYTES);
+            if (content === null || sha256(toLf(content)) !== record.receiptDigest) return view(record, 'unverified', 'receipt-mismatch');
+        }
         if (reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) !== record.candidateDigest) return view(record, 'stale-candidate', 'candidate-changed');
         return view(record);
     });

@@ -26,7 +26,7 @@ import { recall } from './capsule-retrieval';
 import { dispatchFor, journalTrees, planDelivery, repairedReview, reservationsOf, reviewerHistory } from './capsule-reviews';
 import { withCapsuleStore } from './capsule-state';
 import { capsuleText, UNNAMEABLE } from './capsule-text';
-import { boundRun, type Bound } from './dispatch-record';
+import { boundRun, hasVerdict, type Bound } from './dispatch-record';
 import { dispatchHeader } from './native-verdict';
 
 export { CAPSULE_ROLES, type CapsuleRequest, type CapsuleRole, type JournalRepair } from './capsule-request';
@@ -126,7 +126,7 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             // Corrección: causa, delta y consumidores; las firmas de antes no se transportan.
             const repairLines: string[] = [];
             let repairWidens = false;
-            const renew = request.journal?.renew ?? records.filter((record) => record.kind === 'review' && record.state === 'accredited' && record.candidateDigest !== candidate).map((record) => record.dispatchId);
+            const renew = request.journal?.renew ?? records.filter((record) => record.kind === 'review' && hasVerdict(record) && record.candidateDigest !== candidate).map((record) => record.dispatchId);
             const cause = reviewed ? `${reviewed.dispatchId} | ${reviewed.findingIds.join(', ')}`
                 : request.journal ? `${request.journal.verdictId} | ${request.journal.obligationId}` : null;
             if (cause !== null) {

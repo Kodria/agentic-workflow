@@ -10,7 +10,7 @@ import { reviewArgv, treeFingerprinter } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
 import type { VerifiedPlan } from './capsule-plan';
 import { usage, type CapsuleRequest, type CapsuleRole } from './capsule-request';
-import { listRecords, readDispatch, readRecord, recordDir, saveRecord, type Bound, type DispatchRecord } from './dispatch-record';
+import { hasVerdict, listRecords, readDispatch, readRecord, recordDir, saveRecord, type Bound, type DispatchRecord } from './dispatch-record';
 
 const lensOf = (record: DispatchRecord): string | null => record.lens ?? (record.role === 'security' ? 'security' : null);
 const sameRole = (record: DispatchRecord, role: CapsuleRole): boolean => record.role === role || (role === 'quality-lens' && record.role === 'security');
@@ -59,7 +59,7 @@ export function repairedReview(run: Bound, runId: string, request: CapsuleReques
     const own = sameRole(record, role) && sameLens(record, role, request.lens);
     const scoped = request.slice === undefined ? !slices.includes(record.scope) : record.scope === request.slice;
     if ((role !== 'implementer' && !own) || !scoped) throw usage('--repairs: a reviewer only receives the findings of its own role and scope');
-    if (record.state !== 'accredited' || record.result !== 'changes-requested') throw new AuditError('invalid-state', '--repairs needs an accredited review that requested changes');
+    if (!hasVerdict(record) || record.result !== 'changes-requested') throw new AuditError('invalid-state', '--repairs needs a review that requested changes');
     return record;
 }
 
@@ -80,9 +80,9 @@ export function reviewerHistory(records: readonly DispatchRecord[], reviewer: { 
     { verdicts: number; observed: number } {
     const { scope, role, lens, candidate } = reviewer;
     const reviews = records.filter((record) => record.kind === 'review' && record.scope === scope && sameRole(record, role) && sameLens(record, role, lens));
-    const verdicts = reviews.filter((record) => record.state === 'accredited');
+    const verdicts = reviews.filter((record) => hasVerdict(record));
     const closed = verdicts.at(-1)?.createdAt ?? '';
-    const observed = reviews.filter((record) => record.state !== 'accredited' && record.candidateDigest === candidate && record.createdAt > closed)
+    const observed = reviews.filter((record) => !hasVerdict(record) && record.candidateDigest === candidate && record.createdAt > closed)
         .reduce((total, record) => total + record.contextRequests, 0);
     return { verdicts: verdicts.length, observed };
 }

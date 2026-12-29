@@ -177,6 +177,19 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, parentThreadId,
             fake({ [PARENT]: parent, ...(child ? { [(child as { thread: { id: string } }).thread.id]: child, 'child-1': child } : {}) }));
 
+    test('only a missing parent channel permits a declared return, never an unreadable child', async () => {
+        const r = review();
+        const offline = (threads: Record<string, unknown>) => ({
+            ...fake(threads),
+            args: ['-e', serverScript(threads).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded: parent'")],
+        });
+        const read = (threads: Record<string, unknown>) =>
+            collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, offline(threads));
+        expect(await read({})).toMatchObject({ reason: 'native-capture-unavailable', acceptedAsVerdict: false });
+        await expect(read({ [PARENT]: parentWith(spawned(r.header, ['child-1'])) })).rejects.toThrow(/could not be read/);
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
     describe('multi_agent_v2 (#260)', () => {
         let file: string;
         const original = process.env.CODEX_HOME;

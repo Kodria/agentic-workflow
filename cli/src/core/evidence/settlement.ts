@@ -8,7 +8,7 @@ import { contextDelivered, contextRequested, reviewEnded, roleUsage, type Observ
 import type { SessionProvider } from '../audit/schema';
 import { sanitized } from '../audit/store';
 import {
-    assertRunId, candidateNow, listRecords, readDispatch, readRecord, recordDir, refusal, saveRecord, sessionRef, unknownCodexIdentity, view,
+    assertRunId, candidateNow, hasVerdict, listRecords, readDispatch, readRecord, recordDir, refusal, saveRecord, sessionRef, unknownCodexIdentity, view,
     type DispatchRecord, type DispatchState, type PendingTranscript, type ReturnSource, type VerdictView,
 } from './dispatch-record';
 import type { ReturnSummary, VerdictResult } from './native-verdict';
@@ -24,7 +24,7 @@ export interface ReturnObservation {
     /** Identidad física del archivo del hijo, donde el host solo da un archivo. */
     physical: string | null;
     codexThread?: string;
-    source: ReturnSource;
+    source: ReturnSource | 'agent-declared';
     returned: ReturnSummary | null;
     /** Huella del retorno para reconocer un duplicado; `null` si no hubo retorno. */
     fingerprint: string | null;
@@ -54,11 +54,11 @@ const untouched = (view: VerdictView): Settled => ({ view, record: null, effects
 
 /** Cómo termina una revisión en cada estado; los que faltan no la han terminado. */
 const OUTCOME: Partial<Record<DispatchState, 'interrupted' | 'no-response' | 'unknown' | 'result'>> = {
-    accredited: 'result', interrupted: 'interrupted', 'presence-only': 'no-response', rejected: 'unknown', invalidated: 'unknown',
+    declared: 'result', accredited: 'result', interrupted: 'interrupted', 'presence-only': 'no-response', rejected: 'unknown', invalidated: 'unknown',
 };
 
 function endOf(record: DispatchRecord, outcome: VerdictResult | 'no-response' | 'unknown'): NonNullable<Effects['end']> {
-    const findingIds = record.state === 'accredited' ? record.findingIds : null;
+    const findingIds = hasVerdict(record) ? record.findingIds : null;
     return { outcome, ordinal: record.ends++, findingIds };
 }
 
@@ -116,6 +116,7 @@ function apply(record: DispatchRecord, observation: ReturnObservation, current: 
     if (current !== record.candidateDigest) return settle('rejected', 'stale-candidate');
     record.result = verdict.result;
     record.findingIds = verdict.findingIds;
+    if (observation.source === 'agent-declared') return settle('declared', 'native-capture-unavailable');
     settle('accredited', null);
     if (!publish(record)) invalidate('conflicting-receipt');
 }
@@ -144,6 +145,10 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
             }
             if (record.managed !== undefined ? record.managed !== 'started' || observation.source !== 'codex-exec' : observation.source === 'codex-exec') {
                 return untouched(refusal(dispatchId, 'foreign-transport'));
+            }
+            // A declaration only fills an untouched reservation. It cannot replace a native result or pending capture.
+            if (observation.source === 'agent-declared' && (record.state !== 'reserved' || record.reuseRefused || !observation.identity)) {
+                return untouched(refusal(dispatchId, 'declaration-not-eligible'));
             }
             if (owner.state !== 'bound') return untouched(refusal(dispatchId, 'run-not-bound'));
             assertRootPresent(owner.root);
@@ -193,7 +198,8 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 record.state = 'implementer-registered';
                 return settledNow();
             }
-            const publish = (accepted: DispatchRecord): boolean => publishReceipt(owner.root.path, accepted, observation.source, assertHeld);
+            const publish = (accepted: DispatchRecord): boolean => observation.source !== 'agent-declared'
+                && publishReceipt(owner.root.path, accepted, observation.source, assertHeld);
             apply(record, observation, current, publish, invalidate);
             return settledNow();
         });
@@ -209,6 +215,6 @@ function writeFacts(cwd: string, { record: dispatch, effects }: Settled, observa
     const observedModel = observation.observedModel ?? null;
     if (effects.context) contextDelivered(cwd, dispatch, sessionId, observation.context!, observedModel, captureMs);
     if (effects.request !== null) contextRequested(cwd, dispatch, sessionId, observation.returned?.missingSources ?? [], effects.request, captureMs);
-    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { observedModel, ...effects.end, hostVersion: dispatch.hostVersion, captureMs });
+    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { declared: observation.source === 'agent-declared', observedModel, ...effects.end, hostVersion: dispatch.hostVersion, captureMs });
     if (effects.usage !== null) roleUsage(cwd, dispatch, sessionId, observation.usage!, { ordinal: effects.usage, observedModel, captureMs });
 }

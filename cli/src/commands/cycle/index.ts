@@ -26,6 +26,7 @@ import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
 import { registerPolicyVerbs, registerSealVerbs } from './quality';
 import { assertPair, negotiatePair } from '../../core/evidence/protocol';
+import { declareReturn } from './declare';
 import { abandonRun } from '../../core/evidence/abandon';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
@@ -302,10 +303,16 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--dispatch <id>', 'dispatch id returned by reserve')
         .option('--parent-thread <id>', 'codex: controller thread of the reservation, to collect from the app-server')
-        .action((options: { run?: string; dispatch?: string; parentThread?: string }) => guarded('verdict', async () => {
+        .option('--declare <child-id>', 'report the actual child return on stdin only when native capture is unavailable')
+        .option('--session <id>', 'controller session for --declare (required for Cursor)')
+        .action((options: { run?: string; dispatch?: string; parentThread?: string; declare?: string; session?: string }) => guarded('verdict', async () => {
             const id = continuing(options.run);
             const dispatch = required(options.dispatch, '--dispatch');
             const parent = optional(options.parentThread, '--parent-thread');
+            if (options.declare !== undefined) {
+                if (parent !== undefined) throw new AuditError('invalid-event', '--declare cannot be combined with --parent-thread');
+                return emit(await declareReturn(process.cwd(), id, dispatch, required(options.declare, '--declare'), options.session, stdin));
+            }
             if (parent !== undefined) return emit(await collectCodexVerdict(process.cwd(), id, dispatch, parent));
             refreshPendingCursor(process.cwd(), id, dispatch);
             emit(consumeVerdict(process.cwd(), id, dispatch));
