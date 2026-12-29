@@ -1,9 +1,14 @@
+import { updateChildState } from '../../../src/core/evidence/child-state';
+import { childIdentity } from '../../../src/core/evidence/dispatch-record';
+import { messageDigest, assessReturn } from '../../../src/core/evidence/native-verdict';
 import fs from 'fs';
 import path from 'path';
 import { reserveDispatch, consumeVerdict } from '../../../src/core/evidence/dispatch-store';
 import { sealCycle } from '../../../src/core/evidence/approval';
 import { auditLines } from '../../helpers/audit-fixture';
-import { block, makeSealedRepo, closeCycle, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
+import { bytesDigest } from '../../../src/core/evidence/write-policy';
+import { PENDING_MARKER } from '../../../src/core/changes/types';
+import { accreditReview, applyCli, block, makeSealedRepo, closeCycle, makeNativeRepo, runCli, type NativeRepo } from '../../helpers/native-fixture';
 
 describe('review without native capture', () => {
     let repo: NativeRepo;
@@ -52,10 +57,25 @@ describe('review without native capture', () => {
         expect(declare(id, 'one').status).toBe('declared');
         const file = path.join(repo.root, '.git', 'awm', 'cycles', repo.runId, 'native', 'dispatch-' + id + '.json');
         const record = JSON.parse(fs.readFileSync(file, 'utf8'));
-        for (const receiptDigest of [undefined, 'a'.repeat(64)]) {
-            fs.writeFileSync(file, JSON.stringify({ ...record, receiptDigest }));
+        for (const patch of [{ receiptDigest: undefined }, { receiptDigest: 'a'.repeat(64) }, { identity: {} }, { findingIds: ['F1'] }]) {
+            fs.writeFileSync(file, JSON.stringify({ ...record, ...patch }));
             expect(() => consumeVerdict(repo.root, repo.runId, id)).toThrow(/not valid/);
         }
+    });
+    test('a declaration cannot override a saved Claude Handback or its conflict', () => {
+        const id = reserve('fidelity');
+        const negative = block(id, 'changes-requested', ['F1']);
+        const key = childIdentity('claude-code', 'parent', 'one').slice('child:'.length);
+        const remember = (text: string, handbackConflict: boolean) =>
+            updateChildState(repo.root, repo.runId, key, () => ({
+                schema: 'awm-claude-child/v1', started: null, handbackConflict,
+                handback: { fingerprint: messageDigest(text), summary: assessReturn(text), toolUse: 'tool' },
+            }));
+        remember(negative, false);
+        expect(declare(id, 'one').acceptedAsVerdict).toBe(false);
+        remember(block(id, 'clean', []), true);
+        expect(declare(id, 'one').acceptedAsVerdict).toBe(false);
+        expect(sealCycle(repo.root, repo.runId, {}).status).toBe('rejected');
     });
     test('missing or foreign returns, the controller and reused identities cannot approve', () => {
         const first = reserve('fidelity');
@@ -84,26 +104,38 @@ test('with passing sensors the record carries the limitation through docs, retro
     const repo = makeSealedRepo({
         negotiated: true, certified: true, branch: 'feat/declared', untrackedRecord: true,
         reviews(root, runId) {
-            for (const role of ['fidelity', 'quality-lens']) {
-                const { dispatchId } = reserveDispatch(root, runId, {
-                    provider: 'claude-code', sessionId: 'parent', kind: 'review', scope: 'branch', phase: 'qa', role, implementers: ['parent'],
-                });
-                const result = runCli(['cycle', 'verdict', '--run', runId, '--dispatch', dispatchId, '--declare', role],
-                    root, block(dispatchId), { CLAUDE_CODE_SESSION_ID: 'parent' });
-                expect(JSON.parse(result.stdout)).toMatchObject({ assurance: 'declared', acceptedAsVerdict: true });
-            }
+            accreditReview(root, runId, { role: 'fidelity' });
+            const role = 'quality-lens';
+            const { dispatchId } = reserveDispatch(root, runId, {
+                provider: 'claude-code', sessionId: 'parent', kind: 'review', scope: 'branch', phase: 'qa', role, implementers: ['parent'],
+            });
+            const result = runCli(['cycle', 'verdict', '--run', runId, '--dispatch', dispatchId, '--declare', role],
+                root, block(dispatchId), { CLAUDE_CODE_SESSION_ID: 'parent' });
+            expect(JSON.parse(result.stdout)).toMatchObject({ assurance: 'declared', acceptedAsVerdict: true });
         },
     });
     try {
         const { closure } = closeCycle(repo);
         expect(closure.level).toBe('declared');
         const ends = auditLines(repo.root, repo.runId).filter(event => event.type === 'review.end');
-        expect(ends.map(event => event.origin)).toEqual(['agent', 'agent']);
+        expect(ends.map(event => event.origin)).toEqual(['provider', 'agent']);
         const result = runCli(['change', 'new', 'declared-review', '--base', 'main'], repo.root);
         if (result.status !== 0) throw Error(result.stderr + result.stdout);
         const folder = path.join(repo.root, 'docs/changes');
         const file = fs.readdirSync(folder).find(f => f.endsWith('-declared-review.md'))!;
-        expect(fs.readFileSync(path.join(folder, file), 'utf8')).toContain('Native reviewer provenance was not verified');
+        const target = path.join(folder, file);
+        const text = fs.readFileSync(target, 'utf8');
+        expect(text).toContain('Native reviewer provenance was not verified');
+        const content = text.split(PENDING_MARKER).join('filled').replace(/risks:\n(?:\s*-.*\n|\s{4,}.*\n)+/, 'risks:\n  - filled\n');
+        const rel = 'docs/changes/' + file;
+        expect(applyCli(repo, 'record', { path: rel, priorDigest: bytesDigest(fs.readFileSync(target)), content }).body)
+            .toMatchObject({ status: 'rejected', reasons: ['audit-notice'] });
+        fs.writeFileSync(target, content);
+        repo.git('add', rel);
+        repo.git('commit', '-qm', 'docs: remove notice');
+        const check = runCli(['change', 'validate', '--base', 'main', '--strict', '--json'], repo.root);
+        expect(check.status).not.toBe(0);
+        expect(check.stdout).toContain('audit-notice');
         expect(repo.spawned()).toBe(1);
     } finally { repo.cleanup(); }
 }, 60000);

@@ -12,6 +12,7 @@ import {
     type DispatchRecord, type DispatchState, type PendingTranscript, type ReturnSource, type VerdictView,
 } from './dispatch-record';
 import type { ReturnSummary, VerdictResult } from './native-verdict';
+import { childUnderLock } from './child-state';
 import { dropReceipt, publishReceipt } from './verdict-receipt';
 
 /** Lo que un adaptador de proveedor verificó sobre un retorno. */
@@ -149,6 +150,15 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
             // A declaration only fills an untouched reservation. It cannot replace a native result or pending capture.
             if (observation.source === 'agent-declared' && (record.state !== 'reserved' || record.reason !== null || record.reuseRefused || !observation.identity)) {
                 return untouched(refusal(dispatchId, 'declaration-not-eligible'));
+            }
+            // Claude Handback may already be durable even with SubagentStop missing.
+            // Check it under the writer's lock before taking the controller's account.
+            if (observation.source === 'agent-declared' && observation.provider === 'claude-code' && observation.identity) {
+                const child = childUnderLock<{ handbackConflict: boolean; handback: { fingerprint: string } | null }>(
+                    directory, observation.identity.slice('child:'.length));
+                if (child && (child.handbackConflict !== false || (child.handback !== null && child.handback?.fingerprint !== observation.fingerprint))) {
+                    return untouched(refusal(dispatchId, 'conflicting-handback'));
+                }
             }
             if (owner.state !== 'bound') return untouched(refusal(dispatchId, 'run-not-bound'));
             assertRootPresent(owner.root);

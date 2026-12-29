@@ -64,6 +64,9 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     try {
         found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId, taskName: record.taskName, implementation: record.kind === 'implementation' });
     } catch {
+        // A failed read can occur after the host has already identified a child.
+        // Only explicit loss of the parent channel authorizes a declaration.
+        rememberNative(cwd, runId, dispatchId, 'codex-read-incomplete');
         throw new AuditError('io', 'the Codex app-server could not be read; collect again once it is available');
     }
     // El implementador queda identificado en cuanto el padre lo liga; no tiene dictamen que esperar.

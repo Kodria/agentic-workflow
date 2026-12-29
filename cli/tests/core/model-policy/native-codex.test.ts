@@ -203,6 +203,8 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         expect(await read({})).toMatchObject({ reason: 'native-capture-unavailable', acceptedAsVerdict: false });
         await expect(read({ [PARENT]: parentWith(spawned(r.header, ['child-1'])) })).rejects.toThrow(/could not be read/);
         expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        expect((await read({})).reason).not.toBe('native-capture-unavailable');
+        expect((await collect(r, parentWith(spawned(r.header, ['child-1'])), childWith(r))).status).toBe('accredited');
     });
 
     describe('multi_agent_v2 (#260)', () => {
@@ -523,6 +525,24 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), childWith(reserved, [agentItem(`PRIVATE-REVIEW-TEXT\n${block(reserved.dispatchId)}`)]));
         const written = writtenState(repo.root, repo.bound);
         for (const secret of ['PRIVATE-REVIEW-TEXT', 'child-1', PARENT, 'Review the slice']) expect(written).not.toContain(secret);
+    });
+
+    posixOnly('Codex CLI declares only after losing the parent, with no pending turn or foreign session', async () => {
+        const r = review();
+        const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-codex-declare-'));
+        try {
+            const script = serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded: parent'");
+            fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node\n${script}`, { mode: 0o755 });
+            const send = (id: string, session: string) => JSON.parse(runCli(['cycle', 'verdict', '--run', repo.runId,
+                '--dispatch', id, '--declare', 'reported-child'], repo.root, block(id),
+            { PATH: `${bin}${path.delimiter}${process.env.PATH}`, CODEX_THREAD_ID: session }).stdout);
+            expect(send(r.dispatchId, 'foreign').reason).toBe('foreign-session');
+            const pending = review();
+            await collect(pending, parentWith(spawned(pending.header, ['child-1'])), childWith(pending, [], 'inProgress'));
+            expect(send(pending.dispatchId, PARENT)).toMatchObject({ acceptedAsVerdict: false, reason: 'codex-turn-pending' });
+            expect(send(r.dispatchId, PARENT)).toMatchObject({ status: 'declared', assurance: 'declared', result: 'clean' });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        } finally { fs.rmSync(bin, { recursive: true, force: true }); }
     });
 
     // A POSIX executable on PATH stands in for `codex`; the collection itself is covered above on every platform.

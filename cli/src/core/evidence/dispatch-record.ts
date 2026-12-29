@@ -15,7 +15,7 @@ import { readBounded, replaceFile, safeDirectory, sanitized, toLf } from '../aud
 import { parseJsonNoDuplicate } from '../plan/json';
 import { commitSha, headSha, mergeBase } from '../changes/git';
 import { reviewCandidateDigest } from './candidate';
-import type { VerdictResult } from './native-verdict';
+import { checkedVerdict, type VerdictResult } from './native-verdict';
 
 export const DISPATCH_SCHEMA = 'awm-dispatch/v1';
 export const MAX_RECORD_BYTES = 64 * 1024;
@@ -92,7 +92,9 @@ function parseRecord(content: Buffer, runId: string): DispatchRecord {
     const record = raw as DispatchRecord | null;
     if (!record || typeof record !== 'object' || record.schema !== DISPATCH_SCHEMA || record.runId !== runId || !UUID.test(record.dispatchId)
         || (record.state === 'declared' && (record.receiptDigest !== null || record.kind !== 'review'
-            || record.managed !== undefined || !record.identity || !record.candidateDigest))
+            || record.managed !== undefined || !record.candidateDigest || typeof record.identity !== 'string'
+            || !/^child:[0-9a-f]{64}$/.test(record.identity)
+            || typeof checkedVerdict(record.dispatchId, record.result, record.findingIds) === 'string'))
         || (record.codexThread !== undefined && (record.provider !== 'codex' || typeof record.codexThread !== 'string' || !/^[0-9a-f]{64}$/.test(record.codexThread)))
         || (record.taskName !== undefined && (record.provider !== 'codex' || record.managed !== undefined
             || typeof record.taskName !== 'string' || !/^awm_[a-f0-9]{32}$/.test(record.taskName)))
