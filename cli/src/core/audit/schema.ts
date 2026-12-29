@@ -337,7 +337,7 @@ const SHAPES = {
         startedMs: added(count), endedMs: added(count), clock: added(id), captureMs: added(count),
     },
     // La identidad técnica puede ser un árbol de git o una huella del candidato.
-    'qa.approved': { identity: req(when((value) => isDigest(value) || (typeof value === 'string' && COMMIT.test(value)))), result: req(oneOf('certified', 'limited', 'rejected')) },
+    'qa.approved': { identity: req(when((value) => isDigest(value) || (typeof value === 'string' && COMMIT.test(value)))), result: req(oneOf('certified', 'declared', 'limited', 'rejected')) },
     'phase.end': { outcome: req(oneOf('completed', 'skipped', 'failed', 'interrupted', 'unknown')), reason: opt(reasonCode) },
 } satisfies Record<string, Shape>;
 

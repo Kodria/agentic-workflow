@@ -18,12 +18,8 @@ export function updateChildState<T>(cwd: string, runId: string, key: string, upd
         return lockedRun(checkout, runId, (_run, assertHeld) => {
             const directory = recordDir(checkout, runId, true)!;
             const file = path.join(directory, `child-${key}.json`);
-            const content = readBounded(file, MAX_RECORD_BYTES);
-            if (content === null && fs.readdirSync(directory).length >= MAX_DISPATCHES * 8) throw new AuditError('limit-exceeded', 'too many children for one run');
-            let previous: T | null = null;
-            if (content !== null) {
-                try { previous = parseJsonNoDuplicate(content.toString('utf8')) as T; } catch { throw new AuditError('invalid-state', 'a child record is not valid'); }
-            }
+            const previous = childUnderLock<T>(directory, key);
+            if (previous === null && fs.readdirSync(directory).length >= MAX_DISPATCHES * 8) throw new AuditError('limit-exceeded', 'too many children for one run');
             const next = update(previous);
             if (next !== previous) { assertHeld(); replaceFile(file, `${JSON.stringify(next)}\n`); }
             return next;
@@ -33,4 +29,12 @@ export function updateChildState<T>(cwd: string, runId: string, key: string, upd
 
 export function readChildState<T>(cwd: string, runId: string, key: string): T | null {
     return updateChildState<T | null>(cwd, runId, key, (previous) => previous);
+}
+
+/** The caller holds the same run lock as the hook writer. */
+export function childUnderLock<T>(directory: string, key: string): T | null {
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new AuditError('invalid-event', 'child key must be a digest');
+    const content = readBounded(path.join(directory, `child-${key}.json`), MAX_RECORD_BYTES);
+    if (content === null) return null;
+    try { return parseJsonNoDuplicate(content.toString('utf8')) as T; } catch { throw new AuditError('invalid-state', 'a child record is not valid'); }
 }

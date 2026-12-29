@@ -15,6 +15,7 @@ import { AuditError, MAX_EVENT_BYTES, isRunId, sha256, type SessionProvider } fr
 import { consumeVerdict, reserveDispatch, type DispatchKind } from '../../core/evidence/dispatch-store';
 import { refreshPendingCursor } from '../../core/evidence/cursor-verdict';
 import { computeHookStatus } from '../hooks/status';
+import { managedReview } from '../../core/evidence/managed-codex';
 import { collectCodexVerdict } from '../../core/evidence/codex-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 import { buildCapsule, type CapsuleRequest, type JournalRepair } from '../../core/evidence/capsule';
@@ -25,6 +26,7 @@ import { readJournal } from '../../core/journal/store';
 import { affectedEvidence } from '../job/reconcile';
 import { registerPolicyVerbs, registerSealVerbs } from './quality';
 import { assertPair, negotiatePair } from '../../core/evidence/protocol';
+import { declareReturn } from './declare';
 import { abandonRun } from '../../core/evidence/abandon';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
@@ -64,6 +66,7 @@ function optional(value: string | undefined, flag: string): string | undefined {
 const collect = (value: string, previous: string[]): string[] => [...previous, value];
 
 interface ReserveOptions {
+    managed?: boolean;
     run?: string; kind?: string; provider?: string; session?: string; scope?: string; phase?: string; role?: string; lens?: string; round?: string;
     implementer: string[]; plan?: string; requestedModel?: string;
 }
@@ -229,6 +232,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .description('reserve one delegated dispatch (implementation or review) and print its prompt header')
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--scope <id>', 'slice or task the dispatch is about')
+        .option('--managed', 'reserve a single direct Codex review via cycle review')
         .option('--kind <kind>', 'implementation | review', 'review')
         .option('--provider <provider>', 'claude-code | codex | cursor (default claude-code)')
         .option('--session <id>', 'host session, thread or conversation that will dispatch (default: CLAUDE_CODE_SESSION_ID)')
@@ -244,13 +248,13 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             if (!/^[0-9]{1,4}$/.test(round)) throw new AuditError('invalid-event', '--round must be an integer between 0 and 1000');
             const { provider, sessionId } = reservationSession(options);
             const reservation = reserveDispatch(process.cwd(), continuing(options.run), {
-                kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
+                managed: options.managed, kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
                 phase: optional(options.phase, '--phase'), role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
                 implementers: options.implementer.map((value) => required(value, '--implementer')), planRef: optional(options.plan, '--plan'),
                 requestedModel: optional(options.requestedModel, '--requested-model'),
             });
             // Antes de despachar: sin captura el encargo puede hacerse, pero quedará pendiente.
-            emit({ ...reservation, capture: captureCapability(provider) });
+            emit({ ...reservation, capture: options.managed ? 'managed' : captureCapability(provider) });
         }));
 
     cycle
@@ -281,15 +285,34 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         }));
 
     cycle
+        .command('review')
+        .description('launch one read-only Codex reviewer for a managed reservation')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--dispatch <id>', 'managed review reservation')
+        .requiredOption('--parent-thread <id>', 'controller thread that made the reservation')
+        .action((options: { run?: string; dispatch?: string; parentThread?: string }) => guarded('review', async () => {
+            const result = await managedReview(process.cwd(), continuing(options.run), required(options.dispatch, '--dispatch'),
+                required(options.parentThread, '--parent-thread'));
+            emit(result);
+            if (!result.acceptedAsVerdict || result.result !== 'clean') process.exitCode = 1;
+        }));
+
+    cycle
         .command('verdict')
         .description('read what the controller accredited for one dispatch')
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--dispatch <id>', 'dispatch id returned by reserve')
         .option('--parent-thread <id>', 'codex: controller thread of the reservation, to collect from the app-server')
-        .action((options: { run?: string; dispatch?: string; parentThread?: string }) => guarded('verdict', async () => {
+        .option('--declare <child-id>', 'report the actual child return on stdin only when native capture is unavailable')
+        .option('--session <id>', 'controller session for --declare (required for Cursor)')
+        .action((options: { run?: string; dispatch?: string; parentThread?: string; declare?: string; session?: string }) => guarded('verdict', async () => {
             const id = continuing(options.run);
             const dispatch = required(options.dispatch, '--dispatch');
             const parent = optional(options.parentThread, '--parent-thread');
+            if (options.declare !== undefined) {
+                if (parent !== undefined) throw new AuditError('invalid-event', '--declare cannot be combined with --parent-thread');
+                return emit(await declareReturn(process.cwd(), id, dispatch, required(options.declare, '--declare'), options.session, stdin));
+            }
             if (parent !== undefined) return emit(await collectCodexVerdict(process.cwd(), id, dispatch, parent));
             refreshPendingCursor(process.cwd(), id, dispatch);
             emit(consumeVerdict(process.cwd(), id, dispatch));

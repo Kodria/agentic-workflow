@@ -16,7 +16,7 @@ import { executionPlanDigest } from '../plan/identity';
 import { reviewCandidateDigest } from './candidate';
 import {
     DISPATCH_SCHEMA, MAX_DISPATCHES, MAX_RECORD_BYTES, assertRunId, boundRun, listRecords, parentIdentity, readDispatch, readRecord, recordDir,
-    refusal, saveRecord, sessionRef, view, type DispatchKind, type DispatchRecord, type VerdictView,
+    hasVerdict, refusal, saveRecord, sessionRef, view, type DispatchKind, type DispatchRecord, type VerdictView,
 } from './dispatch-record';
 import { dispatchHeader } from './native-verdict';
 import { receiptFile } from './verdict-receipt';
@@ -26,11 +26,12 @@ export type { DispatchKind } from './dispatch-record';
 const MAX_IMPLEMENTERS = 16;
 
 export interface ReservationInput {
-    kind: DispatchKind; provider: SessionProvider; sessionId: string; scope: string;
+    managed?: boolean; kind: DispatchKind; provider: SessionProvider; sessionId: string; scope: string;
     phase?: string; role?: string; lens?: string; round?: number; implementers?: readonly string[]; planRef?: string; requestedModel?: string;
 }
 
 export interface Reservation {
+    taskName?: string;
     dispatchId: string; header: string; kind: DispatchKind; reviewId: string | null; candidateDigest: string | null;
     implementers: number; assurance: 'local-bound';
 }
@@ -71,6 +72,15 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         if (review && (declared.length === 0 || declared.length > MAX_IMPLEMENTERS)) throw new AuditError('invalid-event', 'a review needs at least one --implementer (parent or an implementation dispatch id)');
         if (!review && declared.length > 0) throw new AuditError('invalid-event', '--implementer only applies to a review');
 
+        if (input.managed && (!input.sessionId || process.env.CODEX_THREAD_ID !== input.sessionId)) {
+            throw new AuditError('invalid-event', 'managed review requires the current CODEX_THREAD_ID as --session');
+        }
+        if (input.managed && (process.platform === 'win32' || provider !== 'codex' || !review || !input.planRef || input.requestedModel
+            || !(input.scope === 'branch'
+                ? input.phase === 'qa' && (role === 'quality-lens' ? lens !== null : role === 'fidelity' && lens === null)
+                : input.phase === 'build' && (role === 'specification' || role === 'code-quality')))) {
+            throw new AuditError('invalid-event', '--managed requires a POSIX Codex review with a plan, supported role and default model');
+        }
         const bound = boundRun(cwd, runId);
         const candidateDigest = review ? reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) : null;
         const plan = reservedPlan(bound.root, input.planRef);
@@ -84,6 +94,10 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
             const directory = recordDir(checkout, runId, true)!;
             const existing = listRecords(directory, runId);
             if (existing.length >= MAX_DISPATCHES) throw new AuditError('limit-exceeded', 'too many dispatches for one run');
+            if (existing.some(previous => (input.managed || previous.managed) && previous.phase === input.phase && previous.scope === input.scope
+                && previous.role === role && previous.lens === lens && previous.candidateDigest === candidateDigest && previous.round >= round)) {
+                throw new AuditError('invalid-event', 'use a higher round for this review obligation');
+            }
             const implementers = declared.map((value) => {
                 if (value === 'parent') return parentIdentity(session);
                 const implementation = readRecord(directory, runId, value);
@@ -93,6 +107,8 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
                 return implementation.identity;
             });
             const created: DispatchRecord = {
+                ...(provider === 'codex' && !input.managed ? { taskName: 'awm_' + crypto.randomBytes(16).toString('hex') } : {}),
+                ...(input.managed ? { managed: 'ready' as const } : {}),
                 schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
                 candidateDigest, planDigest: plan?.digest ?? null, planRef: input.planRef ?? null, planVersion: plan?.version ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
@@ -105,6 +121,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         });
         if (review) reviewStarted(cwd, record, input.sessionId);
         return {
+            ...(record.taskName ? { taskName: record.taskName } : {}),
             dispatchId, header: dispatchHeader(dispatchId), kind, reviewId: review ? dispatchId : null, candidateDigest,
             implementers: record.implementers.length, assurance: 'local-bound',
         };
@@ -119,11 +136,13 @@ export function consumeVerdict(cwd: string, runId: string, dispatchId: string): 
     return sanitized(() => {
         const record = readDispatch(cwd, runId, dispatchId);
         if (!record) return refusal(dispatchId, 'unknown-dispatch');
-        if (record.state !== 'accredited') return view(record);
+        if (!hasVerdict(record)) return view(record);
         const bound = boundRun(cwd, runId);
-        const file = receiptFile(bound.root, runId, dispatchId, false);
-        const content = file === null ? null : readBounded(file, MAX_RECORD_BYTES);
-        if (content === null || sha256(toLf(content)) !== record.receiptDigest) return view(record, 'unverified', 'receipt-mismatch');
+        if (record.state === 'accredited') {
+            const file = receiptFile(bound.root, runId, dispatchId, false);
+            const content = file === null ? null : readBounded(file, MAX_RECORD_BYTES);
+            if (content === null || sha256(toLf(content)) !== record.receiptDigest) return view(record, 'unverified', 'receipt-mismatch');
+        }
         if (reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) !== record.candidateDigest) return view(record, 'stale-candidate', 'candidate-changed');
         return view(record);
     });

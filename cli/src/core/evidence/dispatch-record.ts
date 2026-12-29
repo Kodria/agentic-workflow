@@ -15,7 +15,7 @@ import { readBounded, replaceFile, safeDirectory, sanitized, toLf } from '../aud
 import { parseJsonNoDuplicate } from '../plan/json';
 import { commitSha, headSha, mergeBase } from '../changes/git';
 import { reviewCandidateDigest } from './candidate';
-import type { VerdictResult } from './native-verdict';
+import { checkedVerdict, type VerdictResult } from './native-verdict';
 
 export const DISPATCH_SCHEMA = 'awm-dispatch/v1';
 export const MAX_RECORD_BYTES = 64 * 1024;
@@ -23,8 +23,8 @@ export const MAX_DISPATCHES = 512;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export type DispatchKind = 'implementation' | 'review';
-export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-thread-read' | 'cursor-subagent-stop';
-export type DispatchState = 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
+export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-thread-read' | 'codex-exec' | 'cursor-subagent-stop';
+export type DispatchState = 'declared' | 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
 
 /** Transcript de Cursor aún sin final: ruta privada y prefijo ya verificado. Se borra al resolver. */
 export interface PendingTranscript {
@@ -46,6 +46,10 @@ export interface DispatchRecord {
     /** El plan de la cápsula que el CLI entregó a esta reserva (`capsule --dispatch`): el sello exige que sea el suyo. */
     capsulePlan?: DeliveredPlan | null;
     implementers: string[];
+    /** Provider thread identity, independent of controller and observation channel. */
+    codexThread?: string;
+    taskName?: string;
+    managed?: 'ready' | 'started';
     createdAt: string;
     identity: string | null; physical: string | null;
     state: DispatchState; reason: string | null; fingerprint: string | null; receiptDigest: string | null;
@@ -60,13 +64,18 @@ export interface DispatchRecord {
 
 export interface VerdictView {
     dispatchId: string; status: string; acceptedAsVerdict: boolean; result: VerdictResult | null; findingIds: string[];
-    findingCount: number | null; assurance: 'local-bound' | null; reason: string | null;
+    findingCount: number | null; assurance: 'local-bound' | 'declared' | null; reason: string | null; next?: string;
 }
 
 export const sessionRef = (provider: SessionProvider, sessionId: string): string => sha256(`${provider}\0${sessionId}`);
 
 /** Whether `sessionId` is the host session the dispatch was reserved in. */
 export const reservedIn = (record: DispatchRecord, sessionId: string): boolean => record.session === sessionRef(record.provider, sessionId);
+// Legacy child identities include the parent. Without a provider thread ref,
+// a different parent cannot prove the child has not already been used.
+export const unknownCodexIdentity = (other: DispatchRecord, session: string): boolean =>
+    other.provider === 'codex' && other.session !== session && other.identity !== null && other.codexThread === undefined;
+
 /** Identidad de la sesión principal cuando ella misma implementó. */
 export const parentIdentity = (session: string): string => `parent:${session}`;
 export const childIdentity = (provider: SessionProvider, ...parts: string[]): string => `child:${sha256([provider, ...parts].join('\0'))}`;
@@ -82,6 +91,15 @@ function parseRecord(content: Buffer, runId: string): DispatchRecord {
     try { raw = parseJsonNoDuplicate(content.toString('utf8')); } catch { raw = null; }
     const record = raw as DispatchRecord | null;
     if (!record || typeof record !== 'object' || record.schema !== DISPATCH_SCHEMA || record.runId !== runId || !UUID.test(record.dispatchId)
+        || (record.state === 'declared' && (record.receiptDigest !== null || record.kind !== 'review'
+            || record.managed !== undefined || !record.candidateDigest || typeof record.identity !== 'string'
+            || !/^child:[0-9a-f]{64}$/.test(record.identity)
+            || typeof checkedVerdict(record.dispatchId, record.result, record.findingIds) === 'string'))
+        || (record.codexThread !== undefined && (record.provider !== 'codex' || typeof record.codexThread !== 'string' || !/^[0-9a-f]{64}$/.test(record.codexThread)))
+        || (record.taskName !== undefined && (record.provider !== 'codex' || record.managed !== undefined
+            || typeof record.taskName !== 'string' || !/^awm_[a-f0-9]{32}$/.test(record.taskName)))
+        || (record.managed !== undefined && ((record.managed !== 'ready' && record.managed !== 'started')
+            || record.provider !== 'codex' || record.kind !== 'review' || typeof record.planRef !== 'string'))
         || !Array.isArray(record.implementers) || !Array.isArray(record.findingIds)) {
         throw new AuditError('invalid-state', 'a dispatch record is not valid');
     }
@@ -130,18 +148,21 @@ function candidateBase(owner: Owner): string {
  */
 export function boundRun(cwd: string, runId: string): Bound {
     const checkout = checkoutAt(cwd);
-    return lockedRun(checkout, runId, ({ owner }) => {
-        if (owner.state !== 'bound') throw new AuditError('invalid-state', 'the run is not bound to a worktree');
-        assertRootPresent(owner.root);
-        const file = auditFileAt(owner.root, runId, false);
-        const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
-        const normalized = content === null ? null : toLf(content);
-        const attributable = normalized === null || (normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor));
-        return {
-            root: owner.root.path, base: candidateBase(owner), openedAt: owner.openedAt ?? owner.base,
-            auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null, withoutQa: owner.withoutQa === true,
-        };
-    });
+    return lockedRun(checkout, runId, ({ owner }) => boundUnderLock(owner, runId));
+}
+
+/** Caller must already hold this run's custody lock. */
+export function boundUnderLock(owner: Owner, runId: string): Bound {
+    if (owner.state !== 'bound') throw new AuditError('invalid-state', 'the run is not bound to a worktree');
+    assertRootPresent(owner.root);
+    const file = auditFileAt(owner.root, runId, false);
+    const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
+    const normalized = content === null ? null : toLf(content);
+    const attributable = normalized === null || (normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor));
+    return {
+        root: owner.root.path, base: candidateBase(owner), openedAt: owner.openedAt ?? owner.base,
+        auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null, withoutQa: owner.withoutQa === true,
+    };
 }
 
 export function candidateNow(cwd: string, runId: string): string {
@@ -157,12 +178,14 @@ export function readDispatch(cwd: string, runId: string, dispatchId: string): Di
     });
 }
 
+export const hasVerdict = (record: DispatchRecord): boolean => record.state === 'accredited' || record.state === 'declared';
+
 export function view(record: DispatchRecord, status: string = record.state, reason: string | null = record.reason): VerdictView {
-    const accepted = status === 'accredited';
+    const accepted = status === 'accredited' || status === 'declared';
     return {
         dispatchId: record.dispatchId, status, acceptedAsVerdict: accepted, result: accepted ? record.result : null,
         findingIds: accepted ? record.findingIds : [], findingCount: accepted ? record.findingIds.length : null,
-        assurance: accepted ? 'local-bound' : null, reason,
+        assurance: status === 'declared' ? 'declared' : accepted ? 'local-bound' : null, reason,
     };
 }
 

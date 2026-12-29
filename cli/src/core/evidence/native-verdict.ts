@@ -84,7 +84,11 @@ function parseVerdictLine(line: string): Verdict | InvalidReason {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'malformed';
     const value = raw as Record<string, unknown>;
     if (Object.keys(value).length !== 3 || !['dispatchId', 'result', 'findingIds'].every((key) => Object.prototype.hasOwnProperty.call(value, key))) return 'malformed';
-    const { dispatchId, result, findingIds } = value;
+    return checkedVerdict(value.dispatchId, value.result, value.findingIds);
+}
+
+/** Same result and finding constraints for the terminal line and a durable declaration. */
+export function checkedVerdict(dispatchId: unknown, result: unknown, findingIds: unknown): Verdict | InvalidReason {
     if (typeof dispatchId !== 'string' || !UUID_V4.test(dispatchId)) return 'malformed';
     if (result !== 'clean' && result !== 'changes-requested' && result !== 'interrupted') return 'malformed';
     if (!Array.isArray(findingIds) || findingIds.length > MAX_VERDICT_FINDINGS

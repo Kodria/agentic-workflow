@@ -17,12 +17,12 @@ export const BINDING_SCHEMA = 'awm-receipt-binding/v1';
 const MAX_APPROVAL_BYTES = 256 * 1024;
 export const MAX_STATE_BYTES = 4096;
 
-export type SealLevel = 'certified' | 'limited';
+export type SealLevel = 'certified' | 'declared' | 'limited';
 export type PhaseName = 'active' | 'sealing' | 'sealed' | 'closed';
 
 export interface SealedPlan { ref: string; executionDigest: string; planDigest: string; marked: boolean; }
 export interface SealedVerdict {
-    dispatchId: string; role: string; lens: string | null; scope: string; round: number; identity: string; receiptDigest: string; candidateDigest: string;
+    dispatchId: string; role: string; lens: string | null; scope: string; round: number; identity: string; receiptDigest: string | null; candidateDigest: string;
 }
 export type SealedSensors =
     | { level: 'certified'; overall: 'pass'; receiptDigest: string; observed: Record<string, string> }
@@ -73,7 +73,7 @@ export function readApproval(root: string, runId: string): Approval | null {
     if (content === null) return null;
     const raw = parseJsonNoDuplicate(content.toString('utf8')) as Approval | null;
     if (!raw || typeof raw !== 'object' || raw.schema !== APPROVAL_SCHEMA || raw.protocol !== SEAL_PROTOCOL || raw.runId !== runId
-        || (raw.level !== 'certified' && raw.level !== 'limited') || !Array.isArray(raw.verdicts) || !raw.sensors || typeof raw.commit !== 'string') {
+        || (raw.level !== 'certified' && raw.level !== 'declared' && raw.level !== 'limited') || !Array.isArray(raw.verdicts) || !raw.sensors || typeof raw.commit !== 'string') {
         throw new AuditError('invalid-state', 'the approval record is not valid');
     }
     const { digest, ...body } = raw;

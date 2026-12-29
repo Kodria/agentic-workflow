@@ -88,11 +88,11 @@ export function reviewStarted(cwd: string, review: ReviewRef, sessionId: string)
 export function reviewEnded(
     cwd: string, review: ReviewRef, sessionId: string,
     end: {
-        outcome: 'clean' | 'changes-requested' | 'interrupted' | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null;
+        declared?: boolean; outcome: 'clean' | 'changes-requested' | 'interrupted' | 'no-response' | 'unknown'; ordinal: number; findingIds: string[] | null;
         observedModel: string | null; hostVersion: string | null; captureMs: number;
     },
 ): boolean {
-    return emit(cwd, review.provider, sessionId, 'provider', [fact(review, sessionId, 'review.end', review.dispatchId, end.ordinal, {
+    return emit(cwd, review.provider, sessionId, end.declared ? 'agent' : 'provider', [fact(review, sessionId, 'review.end', review.dispatchId, end.ordinal, {
         reviewId: review.dispatchId, outcome: end.outcome,
         findingCount: end.findingIds === null ? undefined : end.findingIds.length,
         findingIds: end.findingIds === null || end.findingIds.length === 0 ? undefined : end.findingIds,

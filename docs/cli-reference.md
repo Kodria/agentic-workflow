@@ -1291,12 +1291,62 @@ report instead, where each detail names the next step.
 | `observe --run <id>` | Record one typed fact, a JSON object read from stdin, as an agent declaration. |
 | `reserve --run <id> --scope <id> ...` | Reserve one delegated dispatch (see below). |
 | `capsule --run <id> --role <role>` | Print the Evidence Capsule of one role for the current candidate. With `--slice`, `--base <commit>` narrows the diff to the slice; with `--branch` it may only be the QA base of the run: the seal certifies from there, and a two-point diff from an earlier commit would hide what the branch reverts or deletes. With `--dispatch`, the plan it delivers is [bound to that reservation](#capsule-plan). |
-| `verdict --run <id> --dispatch <id>` | Read what was accredited for a dispatch. Codex adds `--parent-thread <id>`. |
+| `verdict --run <id> --dispatch <id>` | Read a result or collect it with `--parent-thread <id>` on Codex. See [declared results](#declared-results) for unavailable capture. |
 | `policy propose --file <path>` | Show the change of a proposed write policy and its approval digest; writes nothing. |
 | `policy accept --file <path> --approve <digest>` | Write and commit `docs/awm/workflow.json`. Run only with the owner's explicit approval, before the seal. |
 | [`seal --run <id>`](#awm-cycle-seal) | Approve one commit after QA. |
 | `reopen --run <id>` | Set the seal aside and return to execution and QA. A closed run cannot be reopened. |
 | `apply`, `finish` | The steps after the seal (below). |
+
+### Collect a Codex dispatch
+
+From the bound checkout, use the original controller session and Codex home:
+
+```sh
+awm cycle verdict --run <runId> --dispatch <dispatchId> --parent-thread <parentThreadId>
+```
+
+A completed answer alone cannot establish who received the assignment. The CLI
+supports the original collaboration call with its prompt. For Codex multi-agent
+V2, pass the new reservation's `taskName` unchanged as `task_name` to
+`spawn_agent`, and the separate `header` as the first line of its message.
+The opaque transport nonce is independent of the dispatch UUID. App Server
+must show exactly one matching start and the same spawn path and parent on
+the receiving thread. AWM checks the full views and root turn. The child's
+verdict must independently match the dispatch UUID. This works with encrypted
+messages and does not open the private rollout (App Server responses are
+still bounded to 32 MiB).
+
+For earlier V2 calls without the nonce, it matches the exact first line of the original `collaboration.spawn_agent`
+message to a unique start by call ID and parent turn. It checks the child's
+parent, single full turn and root turn before consuming the return. Names,
+waits and final messages cannot replace this evidence.
+
+Only that last fallback needs private history. The parent rollout must be a readable regular file under
+`$CODEX_HOME/sessions` (default `~/.codex/sessions`), located by App Server.
+The reader rejects symlinks, invalid data and files over 16 MiB or 100,000
+records. It does not export conversation text. A remote host may not expose
+its history to a local App Server.
+
+For an open reservation, check `acceptedAsVerdict`, `reason` and `next`:
+
+- `codex-turn-pending` — wait and run the same command again.
+- `codex-link-missing` — check the original session and local history, then
+  retry the same reservation. If the evidence cannot be recovered, reserve
+  the next round with a fresh child and the new taskName only if a new review is necessary.
+- `native-capture-unavailable` — use the [declared result](#declared-results)
+  from the completed child. Never dispatch a second model just to establish provenance.
+- `codex-link-ambiguous` — use a new reservation and child. Multiple turns
+  on a V2 reviewer cannot prove which turn fulfilled that assignment.
+
+If an older dispatch lacks the independent thread identity, resume with its
+original Codex controller. Changing controllers cannot prove independence
+from that earlier child (`legacy-identity-unverified`).
+
+For a transient server error, retry once App Server is available. Start each
+new assignment with its own exact `AWM-DISPATCH/1 <dispatchId>` line.
+Never edit receipts or substitute another child's verdict. Collecting a
+delegated implementation identifies the author and does not approve a review.
 
 ### Capsule plan
 
@@ -1338,7 +1388,7 @@ The **run base** (the merge base at `open`; HEAD when no default base can be res
 
 ### When a sealed run is required
 
-With the protocol required, `change new` and `change new --refresh` certify only what a sealed, closed, certified and still deliverable run covers. Anything else is refused, and a sensor receipt for HEAD is never used instead: not finding a run does not fall back to the historic rules.
+With the protocol required, `change new` and `change new --refresh` require a sealed, closed, deliverable run with passing sensors. Declared reviews carry a mandatory provenance notice in risks. Anything else is refused, and a sensor receipt for HEAD is never used instead: not finding a run does not fall back to the historic rules.
 
 The protocol is **required** when:
 
@@ -1379,12 +1429,72 @@ An abandoned run is terminal: it never completes a seal, the docs or retro phase
 
 Known limit: a worktree moved by hand, pruned, and holding no local cycle state cannot be told apart from a deleted one. If it reappears, its run stays abandoned.
 
+### Declared results
+
+Use the native return first. In a session where the CLI reports `native-capture-unavailable`
+for the Codex parent, or the Claude Code or Cursor capture hook is missing, the controller can
+record an already completed child from the **same** session. Do not launch a second model.
+Pass the actual child ID and pipe its original final review (including the terminal
+`AWM-VERDICT/1` line, up to 64 KiB total) via stdin. For an implementation supply the
+child ID only. The implementer never supplies a review.
+
+```
+awm cycle verdict --run <id> --dispatch <dispatchId> --declare <child-id> [--session <cursor-session>]
+```
+
+For a review the result has `status: declared`, `assurance: declared` and no native receipt.
+A declaration records the controller's account. It cannot prove who did the work.
+Each reviewer must still be independent and report a current verdict. Empty or conflicting
+answers, a pending native turn, wrong parent, identity reuse, managed reservations and
+journal obligations cannot be cleared this way. Only a clean result counts toward approval.
+Use the same dispatch to read the stored result. Its audit event has agent origin.
+When any required review is declared the seal is `declared` with passing sensors,
+or `limited` if sensors are explicitly unavailable. Keep the provenance notice in the
+Change Record and PR. No tests or sensors run in documentation, retro or finishing.
+
+### Managed Codex review in Cloud
+
+When the host does not expose either thread to App Server, a controller can
+explicitly reserve and launch a fresh, independent reviewer. Requires POSIX,
+a bound run, the controller's own `CODEX_THREAD_ID` for reservation and launch,
+a native-dispatch compact plan, a trusted Codex binary on PATH,
+a login and network access to the model. Check these prerequisites before
+spending a round. Use the built CLI from the candidate during development.
+
+```sh
+awm cycle reserve --managed --provider codex --session "$CODEX_THREAD_ID" \
+  --run "$run" --plan "$plan" --scope S1 --phase build --role specification \
+  --implementer parent --round 1
+# Set dispatch to the returned dispatchId. Only this explicit call starts a model.
+awm cycle review --run "$run" --dispatch "$dispatch" --parent-thread "$CODEX_THREAD_ID"
+awm cycle verdict --run "$run" --dispatch "$dispatch"
+```
+
+Declare the actual implementers. Use separate reservations for specification
+and code-quality on a slice. QA uses `--scope branch --phase qa` with
+`--role fidelity` or `--role quality-lens --lens <lens>` for each required
+lens. Do not substitute this command for implementation, design reviews,
+routed jobs or the other QA obligations.
+
+The controller builds the capsule and supplies the prompt directly to a
+fresh ephemeral read-only Codex process, using its default model. It consumes
+only that process's single completed turn. The process is limited to ten
+minutes and 4 MiB of events. Access failures, incomplete turns and ambiguous
+output cannot issue a clean receipt. Assurance remains local-bound. No
+transcript import, manual verdict or automatic fallback is supported.
+
+A reservation pays for at most one launch. Reading the verdict never launches
+a model. If interrupted after launch, check the cause before reserving a new
+round. Use the same obligation and a higher round. A clean return applies to
+that obligation and candidate only. The normal independent reviews, sensors
+and `cycle seal` gates still apply.
+
 ### `awm cycle reserve`
 
 ```
 awm cycle reserve --run <id> --scope <id> [--kind implementation|review] [--provider claude-code|codex|cursor]
                   [--session <id>] [--phase <phase>] [--role <role>] [--lens <lens>] [--round <n>]
-                  [--implementer parent|<dispatchId>] [--plan <path>] [--requested-model <id>]
+                  [--implementer parent|<dispatchId>] [--plan <path>] [--requested-model <id>] [--managed]
 ```
 
 The default kind is `review`, which requires `--phase`, `--role` and at least
@@ -1393,7 +1503,7 @@ branch`; only that scope, with `--phase qa`, covers a QA track at the
 [seal](#awm-cycle-seal). `--session` defaults to `CLAUDE_CODE_SESSION_ID`; pass it
 on other hosts. The output carries `dispatchId`, `header`
 (`AWM-DISPATCH/1 <dispatchId>`) and `capture` (`installed`, `missing`,
-`on-collection` or `unknown`: whether the host hook that collects the verdict is
+`on-collection`, `managed` or `unknown`: whether the host hook that collects the verdict is
 there). The header must be the first line of the delegated prompt, and the
 reviewer's final message ends with one line:
 
@@ -1417,7 +1527,7 @@ a worktree`). In order:
 2. Run full `awm sensors run` on that commit, after binding, and get `pass`.
    A project whose committed manifest declares `opt-out` or `native-gate` skips
    this and seals as `not_certified`.
-3. Get the reviews of that commit accredited and clean, by reviewers that are
+3. Get clean reviews of that commit with native or declared provenance, by reviewers that are
    not implementers and with no blocker or pending dispatch. What is required
    follows the flow frozen at `open`:
    - `development-process`, a flow that declares a `qa` step that applies or
@@ -1448,7 +1558,7 @@ a worktree`). In order:
    the commit (`plan-invalid`); a new round of the review replaces the name it gave.
 
 A run that negotiated no protocol cannot be sealed. The output is
-`{"status":"sealed","level":"certified"|"limited",...}`. With a plan, seal
+`{"status":"sealed","level":"certified"|"declared"|"limited",...}`. With a plan, seal
 appends the `awm-qa-complete` mark to it; commit that change later with the
 other phase marks.
 
@@ -1459,7 +1569,7 @@ In this order:
 1. `awm cycle apply --run <id> --phase docs|retro --file <patch.json>` for the guides the approved policy grants, then `awm cycle finish --run <id> --phase docs` and `--phase retro`. Commit those changes.
 2. `awm cycle finish --run <id> --phase close [--delivery merged|pull-request|kept|discarded|unknown]` checks the delivery, records `run.close` and closes the run. A closed run takes no further phase writes and is not reopened. Run the same command again after step 3: on a closed run it checks that HEAD holds the complete record and that nothing else moved since the seal, and rejects by name otherwise. This is the delivery check of a `not_certified` run.
 3. Commit the complete record by its exact path: `git add -f -- docs/awm/audit/<id>.jsonl` and `git commit`. A missing or empty record is only warned about; one that lost lines (`audit-incomplete`) or is not committed (`audit-uncommitted`) blocks delivery.
-4. For a certified run: `awm change new <slug>`, then `awm cycle apply --run <id> --phase record --file <patch.json>` for the narrative (`title`, `summary_short`, `manual_validation`, `risks`, `rollback` and the four body sections; nothing else), commit the record alone, and `awm change validate --strict`. Pass the same `--base <ref>` to `change new`, `apply --phase record` and `change validate`: `apply` resolves and refuses it as `change new --refresh` does, holds the same coverage from it (without it, from the default delivery base), and takes it only for `--phase record`. The record holds the fields derived from one base: when the base given to `apply` derives another `type`, `scope`, `semver`, `breaking` or `modules`, the patch is refused (`record-base-mismatch`) and nothing is written. Pass the `--base` the record was derived from, or refresh it first with `awm change new <slug> --refresh --base <ref>`; any name of the same effective base is accepted.
+4. For a certified or declared run: `awm change new <slug>`, then `awm cycle apply --run <id> --phase record --file <patch.json>` for the narrative (`title`, `summary_short`, `manual_validation`, `risks`, `rollback` and the four body sections; nothing else), commit the record alone, and `awm change validate --strict`. Pass the same `--base <ref>` to `change new`, `apply --phase record` and `change validate`: `apply` resolves and refuses it as `change new --refresh` does, holds the same coverage from it (without it, from the default delivery base), and takes it only for `--phase record`. The record holds the fields derived from one base: when the base given to `apply` derives another `type`, `scope`, `semver`, `breaking` or `modules`, the patch is refused (`record-base-mismatch`) and nothing is written. Pass the `--base` the record was derived from, or refresh it first with `awm change new <slug> --refresh --base <ref>`; any name of the same effective base is accepted.
 
 Any change after the seal to the executable permission of a file is a technical change (`forbidden-change`), where the filesystem records it (not on Windows).
 
@@ -1497,7 +1607,7 @@ awm change new <slug> [--base <ref>] [--plan <path>] [--issue <url>] [--model <m
 
 The command requires a committed tree (changes under `docs/changes/` and the local `.awm` state excepted) and a valid receipt for HEAD, so the order is: commit, `awm sensors run`, `awm change new`.
 
-Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, certified and deliverable run that covers the branch (`cycle-not-sealed` when none does). Before writing they also ask the delivery check about the file they would write and refuse, leaving the disk as it is, a record that is [already delivered](#which-delivery-a-record-belongs-to) (`technical-change`), a delivered record the branch holds with other content (`delivered-record-changed`) and a second record of the branch (`second-change-record`), all as `cycle-not-deliverable`. Creating one counts the branch's own records, changed since the seal or carried from any earlier one; a delivered record does not count, and refreshing the branch's own record stays allowed.
+Where the [quality cycle is required](#when-a-sealed-run-is-required), `new` and `--refresh` need a sealed, closed, deliverable run with passing sensors (level `certified` or `declared`) that covers the branch (`cycle-not-sealed` when none does). Before writing they also ask the delivery check about the file they would write and refuse, leaving the disk as it is, a record that is [already delivered](#which-delivery-a-record-belongs-to) (`technical-change`), a delivered record the branch holds with other content (`delivered-record-changed`) and a second record of the branch (`second-change-record`), all as `cycle-not-deliverable`. Creating one counts the branch's own records, changed since the seal or carried from any earlier one; a delivered record does not count, and refreshing the branch's own record stays allowed.
 
 #### Which delivery a record belongs to
 

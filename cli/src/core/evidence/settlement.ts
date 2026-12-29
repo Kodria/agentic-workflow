@@ -8,10 +8,11 @@ import { contextDelivered, contextRequested, reviewEnded, roleUsage, type Observ
 import type { SessionProvider } from '../audit/schema';
 import { sanitized } from '../audit/store';
 import {
-    assertRunId, candidateNow, listRecords, readDispatch, readRecord, recordDir, refusal, saveRecord, sessionRef, view,
+    assertRunId, candidateNow, hasVerdict, listRecords, readDispatch, readRecord, recordDir, refusal, saveRecord, sessionRef, unknownCodexIdentity, view,
     type DispatchRecord, type DispatchState, type PendingTranscript, type ReturnSource, type VerdictView,
 } from './dispatch-record';
 import type { ReturnSummary, VerdictResult } from './native-verdict';
+import { childUnderLock } from './child-state';
 import { dropReceipt, publishReceipt } from './verdict-receipt';
 
 /** Lo que un adaptador de proveedor verificó sobre un retorno. */
@@ -23,7 +24,8 @@ export interface ReturnObservation {
     identity: string | null;
     /** Identidad física del archivo del hijo, donde el host solo da un archivo. */
     physical: string | null;
-    source: ReturnSource;
+    codexThread?: string;
+    source: ReturnSource | 'agent-declared';
     returned: ReturnSummary | null;
     /** Huella del retorno para reconocer un duplicado; `null` si no hubo retorno. */
     fingerprint: string | null;
@@ -53,11 +55,11 @@ const untouched = (view: VerdictView): Settled => ({ view, record: null, effects
 
 /** Cómo termina una revisión en cada estado; los que faltan no la han terminado. */
 const OUTCOME: Partial<Record<DispatchState, 'interrupted' | 'no-response' | 'unknown' | 'result'>> = {
-    accredited: 'result', interrupted: 'interrupted', 'presence-only': 'no-response', rejected: 'unknown', invalidated: 'unknown',
+    declared: 'result', accredited: 'result', interrupted: 'interrupted', 'presence-only': 'no-response', rejected: 'unknown', invalidated: 'unknown',
 };
 
 function endOf(record: DispatchRecord, outcome: VerdictResult | 'no-response' | 'unknown'): NonNullable<Effects['end']> {
-    const findingIds = record.state === 'accredited' ? record.findingIds : null;
+    const findingIds = hasVerdict(record) ? record.findingIds : null;
     return { outcome, ordinal: record.ends++, findingIds };
 }
 
@@ -100,7 +102,7 @@ function apply(record: DispatchRecord, observation: ReturnObservation, current: 
     };
     record.fingerprint = observation.fingerprint ?? record.fingerprint;
     // Sin versión del host no se sabe qué contrato cumplió el evento ni el transcript.
-    if (observation.provider === 'cursor' && !observation.hostVersion) return settle('rejected', 'unknown-host-version');
+    if (observation.provider === 'cursor' && observation.source !== 'agent-declared' && !observation.hostVersion) return settle('rejected', 'unknown-host-version');
     // La petición de contexto sigue pendiente hasta que un retorno nuevo la sustituya.
     if (record.reason === 'needs-context' && observation.fingerprint === null) {
         record.pending = observation.pending ?? record.pending;
@@ -115,6 +117,7 @@ function apply(record: DispatchRecord, observation: ReturnObservation, current: 
     if (current !== record.candidateDigest) return settle('rejected', 'stale-candidate');
     record.result = verdict.result;
     record.findingIds = verdict.findingIds;
+    if (observation.source === 'agent-declared') return settle('declared', 'native-capture-unavailable');
     settle('accredited', null);
     if (!publish(record)) invalidate('conflicting-receipt');
 }
@@ -141,15 +144,37 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
             if (record.provider !== observation.provider || record.session !== sessionRef(observation.provider, observation.sessionId)) {
                 return untouched(refusal(dispatchId, 'foreign-session'));
             }
+            if (record.managed !== undefined ? record.managed !== 'started' || observation.source !== 'codex-exec' : observation.source === 'codex-exec') {
+                return untouched(refusal(dispatchId, 'foreign-transport'));
+            }
+            // A declaration only fills an untouched reservation. It cannot replace a native result or pending capture.
+            if (observation.source === 'agent-declared' && (record.state !== 'reserved' || record.reason !== null || record.reuseRefused || !observation.identity)) {
+                return untouched(refusal(dispatchId, 'declaration-not-eligible'));
+            }
+            // Claude Handback may already be durable even with SubagentStop missing.
+            // Check it under the writer's lock before taking the controller's account.
+            if (observation.source === 'agent-declared' && observation.provider === 'claude-code' && observation.identity) {
+                const child = childUnderLock<{ handbackConflict: boolean; handback: { fingerprint: string } | null }>(
+                    directory, observation.identity.slice('child:'.length));
+                if (child && (child.handbackConflict !== false || (child.handback !== null && child.handback?.fingerprint !== observation.fingerprint))) {
+                    return untouched(refusal(dispatchId, 'conflicting-handback'));
+                }
+            }
             if (owner.state !== 'bound') return untouched(refusal(dispatchId, 'run-not-bound'));
             assertRootPresent(owner.root);
             const persist = (result: Settled): Settled => { assertHeld(); saveRecord(directory, record); return result; };
             // Invalidado o interrumpido es definitivo: nada posterior lo reabre.
             if (record.state === 'invalidated' || record.state === 'interrupted') return untouched(view(record));
-            const { identity, physical } = observation;
+            const { identity, physical, codexThread } = observation;
             // Un hijo, un encargo: ni el implementador como revisor ni un revisor reutilizado.
-            const reused = identity !== null && (record.implementers.includes(identity) || listRecords(directory, runId)
-                .some((other) => other.dispatchId !== dispatchId && (other.identity === identity || (physical !== null && other.physical === physical))));
+            const siblings = listRecords(directory, runId);
+            if (codexThread && !observation.interrupted && siblings.some(other => unknownCodexIdentity(other, record.session))) {
+                return untouched(refusal(dispatchId, 'legacy-identity-unverified'));
+            }
+            const reused = identity !== null && (record.implementers.includes(identity) || siblings
+                .some((other) => other.dispatchId !== dispatchId && (other.identity === identity
+                    || (codexThread !== undefined && (other.codexThread === codexThread || other.session === codexThread))
+                    || (physical !== null && other.physical === physical))));
             if (reused && !observation.interrupted) {
                 const refused = refusal(dispatchId, 'identity-reused');
                 if (record.kind !== 'review' || record.reuseRefused) return untouched(refused);
@@ -174,6 +199,7 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 return settledNow();
             }
             if (identity !== null && !reused) {
+                if (codexThread !== undefined) record.codexThread = codexThread;
                 record.identity = identity;
                 record.physical = physical;
             }
@@ -182,7 +208,8 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 record.state = 'implementer-registered';
                 return settledNow();
             }
-            const publish = (accepted: DispatchRecord): boolean => publishReceipt(owner.root.path, accepted, observation.source, assertHeld);
+            const publish = (accepted: DispatchRecord): boolean => observation.source !== 'agent-declared'
+                && publishReceipt(owner.root.path, accepted, observation.source, assertHeld);
             apply(record, observation, current, publish, invalidate);
             return settledNow();
         });
@@ -198,6 +225,6 @@ function writeFacts(cwd: string, { record: dispatch, effects }: Settled, observa
     const observedModel = observation.observedModel ?? null;
     if (effects.context) contextDelivered(cwd, dispatch, sessionId, observation.context!, observedModel, captureMs);
     if (effects.request !== null) contextRequested(cwd, dispatch, sessionId, observation.returned?.missingSources ?? [], effects.request, captureMs);
-    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { observedModel, ...effects.end, hostVersion: dispatch.hostVersion, captureMs });
+    if (effects.end) reviewEnded(cwd, dispatch, sessionId, { declared: observation.source === 'agent-declared', observedModel, ...effects.end, hostVersion: dispatch.hostVersion, captureMs });
     if (effects.usage !== null) roleUsage(cwd, dispatch, sessionId, observation.usage!, { ordinal: effects.usage, observedModel, captureMs });
 }

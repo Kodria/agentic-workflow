@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { collectCodexVerdict } from '../../../src/core/evidence/codex-verdict';
+import { sealCycle } from '../../../src/core/evidence/approval';
 import { readRun } from '../../../src/core/audit/read';
 import { block, implementationArgs, makeNativeRepo, receiptsAt, reserve, reviewArgs, runCli, verdictOf, writtenState, type NativeRepo, type Reserved } from '../../helpers/native-fixture';
 import { normalizeCodexChildThreadObservation, normalizeCodexModelCatalog, normalizeCodexRolloutSelection, queryCodexChildThreadObservation, queryCodexDispatchReturn, queryCodexModelCatalog, type ProcessHost } from '../../../src/core/model-policy/native-codex';
@@ -176,6 +177,220 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, parentThreadId,
             fake({ [PARENT]: parent, ...(child ? { [(child as { thread: { id: string } }).thread.id]: child, 'child-1': child } : {}) }));
 
+    test.each(['codex-turn-pending', 'codex-link-ambiguous', 'codex-link-missing'])('losing the channel preserves %s until native recollection', async reason => {
+        const r = review();
+        const parent = parentWith(spawned(r.header, ['child-1']));
+        const first = reason === 'codex-link-missing'
+            ? await collect(r, parent, thread('child-1', 'wrong-parent', childWith(r).thread.turns))
+            : reason === 'codex-turn-pending'
+            ? await collect(r, parent, childWith(r, [], 'inProgress'))
+            : await collect(r, parentWith(spawned(r.header, ['child-1']), spawned(r.header, ['child-2'], { id: 'other' })));
+        expect(first.reason).toBe(reason);
+        const missing = { ...fake({}), args: ['-e', serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded: parent'")] };
+        expect(await collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, missing))
+            .toMatchObject({ reason, acceptedAsVerdict: false });
+        expect((await collect(r, parent, childWith(r))).status).toBe('accredited');
+    });
+
+    test('only a missing parent channel permits a declared return, never an unreadable child', async () => {
+        const r = review();
+        const offline = (threads: Record<string, unknown>) => ({
+            ...fake(threads),
+            args: ['-e', serverScript(threads).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded: parent'")],
+        });
+        const read = (threads: Record<string, unknown>) =>
+            collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, offline(threads));
+        expect(await read({})).toMatchObject({ reason: 'native-capture-unavailable', acceptedAsVerdict: false });
+        await expect(read({ [PARENT]: parentWith(spawned(r.header, ['child-1'])) })).rejects.toThrow(/could not be read/);
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        expect((await read({})).reason).not.toBe('native-capture-unavailable');
+        expect((await collect(r, parentWith(spawned(r.header, ['child-1'])), childWith(r))).status).toBe('accredited');
+    });
+
+    describe('multi_agent_v2 (#260)', () => {
+        let file: string;
+        const original = process.env.CODEX_HOME;
+        const selectHome = () => {
+            process.env.CODEX_HOME = path.join(repo.home, 'codex');
+            file = path.join(process.env.CODEX_HOME, 'sessions', 'parent.jsonl');
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+        };
+        beforeEach(selectHome);
+        afterEach(() => {
+            if (original === undefined) delete process.env.CODEX_HOME;
+            else process.env.CODEX_HOME = original;
+        });
+        const start = (agentThreadId = 'child-1', id = 'call1') => ({ type: 'subAgentActivity', kind: 'started', agentThreadId, id });
+        const call = (header: string, id = 'call1', turnId = 'p1') => ({
+            type: 'response_item', metadata: { client_authored: false }, payload: {
+                type: 'function_call', namespace: 'collaboration', name: 'spawn_agent', call_id: id,
+                arguments: JSON.stringify({ message: header + '\nPRIVATE-BRIEF', task_name: 'review' }),
+                internal_chat_message_metadata_passthrough: { turn_id: turnId },
+            },
+        });
+        const parent = (events: unknown[], items: unknown[] = [start()], session = PARENT) => {
+            const rows = [{ type: 'session_meta', payload: { id: session } }, ...events];
+            fs.writeFileSync(file, rows.map((e) => JSON.stringify(e)).join('\n') + '\n');
+            return { thread: { ...parentWith(...items).thread, path: file } };
+        };
+        const child = (r: Reserved, id = 'child-1', status = 'completed', rootTurnId = 'p1') =>
+            thread(id, PARENT, [{ ...turn('t1', [agentItem(block(r.dispatchId))], status), rootTurnId }]);
+
+        it('binds encrypted tasks without a readable rollout only through both native threads and the independent verdict ID', async () => {
+            const r = review() as Reserved & { taskName: string };
+            expect(r.taskName).toMatch(/^awm_[a-f0-9]{32}$/);
+            expect(r.taskName).not.toContain(r.dispatchId.replace(/-/g, ''));
+            const agentPath = '/root/' + r.taskName;
+            const item = { ...start(), agentPath };
+            const c = (path = agentPath, owner = PARENT, reservation = r) => {
+                const response = child(reservation);
+                Object.assign(response.thread, { source: { subAgent: { thread_spawn: { parent_thread_id: owner, agent_path: path } } } });
+                return response;
+            };
+            const p = parent([call('encrypted')], [item]);
+            fs.truncateSync(file, 17 * 1024 * 1024);
+            const attempt = (a: unknown, b: unknown) => collect(r, a, b);
+            for (const [a, b] of [
+                [p, child(r)], [p, c('/root/other')], [p, c(agentPath, 'wrong')],
+                [parentWith({ ...item, agentPath: '/root/unrelated' }), c()],
+                [parentWith(item, { ...item, id: 'extra', agentThreadId: 'other' }), c()],
+                [parentWith(item, start('child-1', 'extra')), c()],
+                [parentWith(item, start('another')), c()],
+                [parentWith(item, spawned(r.header, ['other'])), c()],
+                [parentWith({ ...item, agentThreadId: PARENT }), c()],
+                [thread(PARENT, null, [{ ...turn('p1', [item]), itemsView: 'summary' }]), c()],
+            ]) expect((await attempt(a, b)).acceptedAsVerdict).toBe(false);
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            const contradictory = c();
+            Object.assign(contradictory.thread.turns[0] as object, { items: [
+                agentItem('AWM-VERDICT/1 ' + JSON.stringify({ dispatchId: r.dispatchId, result: 'changes-requested', findingIds: ['issue'] })),
+                agentItem(block(r.dispatchId)),
+            ] });
+            expect(await attempt(p, contradictory)).toMatchObject({ acceptedAsVerdict: false, reason: 'codex-link-ambiguous' });
+            expect((await attempt(p, c())).acceptedAsVerdict).toBe(true);
+            const other = review() as typeof r;
+            const otherPath = '/root/' + other.taskName;
+            expect(await collect(other, parentWith({ ...item, agentPath: otherPath, agentThreadId: 'child-2' }),
+                { thread: { ...c(otherPath).thread, id: 'child-2' } })).toMatchObject({ acceptedAsVerdict: false, reason: 'foreign-dispatch' });
+        }, 30000);
+
+        it('joins only the reserved call to its started activity and reads a promptless child once complete', async () => {
+            const r = review();
+            const p = parent([call('Other', 'call2'), call(r.header)], [
+                start('decoy', 'call2'), start(), { ...start(), kind: 'completed', id: 'done' },
+                spawned('', ['decoy'], { tool: 'wait', prompt: null }),
+            ]);
+            expect(await collect(r, p, child(r, 'child-1', 'inProgress'))).toMatchObject({
+                status: 'reserved', acceptedAsVerdict: false, reason: 'codex-turn-pending', next: expect.any(String),
+            });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            expect(await collect(r, p, child(r))).toMatchObject({ status: 'accredited', result: 'clean' });
+            expect(writtenState(repo.root, repo.bound)).not.toContain('PRIVATE-BRIEF');
+        });
+
+        it('keeps missing, conflicting or ambiguous evidence out of receipts', async () => {
+            const r = review();
+            const event = call(r.header);
+            const missing = { acceptedAsVerdict: false, reason: 'codex-link-missing', next: expect.any(String) };
+            const ambiguous = { acceptedAsVerdict: false, reason: 'codex-link-ambiguous', next: expect.any(String) };
+            const attempt = (p: unknown, c: unknown = child(r)) => collect(r, p, c);
+            const marked = { ...event, payload: { ...event.payload, arguments: JSON.stringify({ message: r.header, task_name: 'awm_' + 'a'.repeat(32) }) } };
+            expect(await attempt(parent([marked]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([{ ...event, payload: { ...event.payload, encrypted_function_args: ['message'] } }]))).toMatchObject(missing);
+            const different = child(r);
+            Object.assign(different.thread, { source: { subAgent: { thread_spawn: { parent_thread_id: PARENT, agent_path: '/root/awm_' + 'a'.repeat(32) } } } });
+            expect(await attempt(parent([event]), different)).toMatchObject(missing);
+            const partial = child(r);
+            Object.assign(partial.thread.turns[0] as object, { itemsView: 'summary' });
+            expect(await attempt(parent([event]), partial)).toMatchObject(missing);
+            expect(await attempt(parent([event, { type: 'session_meta', payload: { id: PARENT } }]))).toMatchObject(missing);
+            expect(await attempt(parent([{ ...event, payload: { ...event.payload, namespace: 'other' } }]))).toMatchObject(missing);
+            expect(await attempt(parent([event], [start(PARENT)]))).toMatchObject(missing);
+            expect(await attempt(parent([event], [start(), start('child-1', 'other')]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event], [start()], 'foreign'))).toMatchObject(missing);
+            expect(await attempt(parent([call(r.header, 'call1', 'foreign')]))).toMatchObject(missing);
+            expect(await attempt(parent([{ ...event, metadata: { client_authored: true } }]))).toMatchObject(missing);
+            expect(await attempt(parent([event], [start(), spawned(r.header, ['other'])], 'foreign'))).toMatchObject(missing);
+            expect(await attempt(parent([call('Other')]))).toMatchObject(missing);
+            expect(await attempt(parent([event], [{ ...start(), kind: 'completed' }]))).toMatchObject(missing);
+            expect(await attempt(parent([event, call('Other')]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event, call(r.header, 'other')]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event], [start(), start('other')]))).toMatchObject(ambiguous);
+            const foreign = 'AWM-DISPATCH/1 0b8f6f55-6a43-4f7a-9f55-1c6a0f9a2a11';
+            expect(await attempt(parent([event], [start(), spawned(foreign, ['other'], { id: 'call1' })]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([call(foreign)], [start(), spawned(r.header, ['other'], { id: 'call1' })]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([call(foreign)], [start(), spawned(r.header, ['child-1'])]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event], [start(), spawned(foreign, ['child-1'])]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event], [start(), spawned(r.header, ['other'])]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event]), child(r, 'child-1', 'completed', 'other'))).toMatchObject(missing);
+            const later = child(r);
+            later.thread.turns.push({ ...turn('t2', [agentItem(block(r.dispatchId))]), rootTurnId: 'p1' });
+            expect(await attempt(parent([event]), later)).toMatchObject(ambiguous);
+            const wrong = child(r);
+            wrong.thread.parentThreadId = 'foreign';
+            expect(await attempt(parent([event]), wrong)).toMatchObject(missing);
+            expect(await attempt(parent([event]), child(review()))).toMatchObject({ status: 'rejected', reason: 'foreign-dispatch' });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        });
+
+        it('rejects unsafe, malformed and incomplete sources and can recollect the same reservation', async () => {
+            const r = review();
+            const event = call(r.header);
+            const p = parent([event]);
+            const contents = fs.readFileSync(file, 'utf8');
+            const refused = async () => {
+                const view = await collect(r, p, child(r));
+                expect(view).toMatchObject({ acceptedAsVerdict: false, reason: 'codex-link-missing' });
+                expect(JSON.stringify(view)).not.toContain('PRIVATE-BRIEF');
+                expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            };
+            p.thread.path = path.join(repo.home, 'outside.jsonl');
+            fs.writeFileSync(p.thread.path, contents);
+            await refused();
+            p.thread.path = file;
+            fs.appendFileSync(file, '{"type":');
+            await refused();
+            fs.writeFileSync(file, contents.replace('"name":', '"name":"other","name":'));
+            await refused();
+            fs.writeFileSync(file, contents);
+            expect((await collect(r, p, child(r))).acceptedAsVerdict).toBe(true);
+        });
+
+        it('binds an implementer, refuses reuse and requires both independent branch verdicts to seal', async () => {
+            repo.cleanup();
+            repo = makeNativeRepo({ negotiated: true });
+            selectHome();
+            fs.mkdirSync(path.join(repo.root, '.awm'), { recursive: true });
+            fs.writeFileSync(path.join(repo.root, '.awm/sensors.json'), JSON.stringify({
+                schemaVersion: 3, mode: 'project-sensors', sensors: { unit: {
+                    source: 'project', enabled: true, fast: true, formatter: 'exit-code',
+                    command: { executable: 'node', resolution: 'path', args: ['-e', 'process.exit(0)'] },
+                } },
+            }));
+            repo.git('add', '-f', '.awm/sensors.json');
+            repo.git('commit', '-qm', 'candidate');
+            expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
+            const impl = reserve(repo.root, repo.runId, 'codex', PARENT, implementationArgs);
+            const deliver = (r: Reserved, id: string) => collect(r, parent([call(r.header)], [start(id)]), child(r, id));
+            const author = child(impl, 'author');
+            author.thread.turns.push(turn('fix', []));
+            expect((await collect(impl, parent([call(impl.header)], [start('author')]), author)).status).toBe('implementer-registered');
+            const qa = (role: string) => reserve(repo.root, repo.runId, 'codex', PARENT, [
+                '--kind', 'review', '--scope', 'branch', '--phase', 'qa', '--role', role,
+                '--round', '1', '--implementer', impl.dispatchId,
+            ]);
+            const first = qa('fidelity');
+            expect(await deliver(first, 'author')).toMatchObject({ acceptedAsVerdict: false, reason: 'identity-reused' });
+            expect((await deliver(first, 'fidelity')).acceptedAsVerdict).toBe(true);
+            const second = qa('quality-lens');
+            expect(await deliver(second, 'fidelity')).toMatchObject({ acceptedAsVerdict: false, reason: 'identity-reused' });
+            const seal = () => sealCycle(repo.root, repo.runId, {});
+            expect(seal()).toMatchObject({ status: 'rejected', reasons: expect.arrayContaining(['verdict-pending']) });
+            expect((await deliver(second, 'quality')).acceptedAsVerdict).toBe(true);
+            expect(seal().status).toBe('sealed');
+        }, 30000);
+    });
+
     it('accredits the completed reserved turn and leaves the backend model unknown', async () => {
         const reserved = review();
         const view = await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), childWith(reserved));
@@ -310,6 +525,24 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         await collect(reserved, parentWith(spawned(reserved.header, ['child-1'])), childWith(reserved, [agentItem(`PRIVATE-REVIEW-TEXT\n${block(reserved.dispatchId)}`)]));
         const written = writtenState(repo.root, repo.bound);
         for (const secret of ['PRIVATE-REVIEW-TEXT', 'child-1', PARENT, 'Review the slice']) expect(written).not.toContain(secret);
+    });
+
+    posixOnly('Codex CLI declares only after losing the parent, with no pending turn or foreign session', async () => {
+        const r = review();
+        const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-codex-declare-'));
+        try {
+            const script = serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded: parent'");
+            fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node\n${script}`, { mode: 0o755 });
+            const send = (id: string, session: string) => JSON.parse(runCli(['cycle', 'verdict', '--run', repo.runId,
+                '--dispatch', id, '--declare', 'reported-child'], repo.root, block(id),
+            { PATH: `${bin}${path.delimiter}${process.env.PATH}`, CODEX_THREAD_ID: session }).stdout);
+            expect(send(r.dispatchId, 'foreign').reason).toBe('foreign-session');
+            const pending = review();
+            await collect(pending, parentWith(spawned(pending.header, ['child-1'])), childWith(pending, [], 'inProgress'));
+            expect(send(pending.dispatchId, PARENT)).toMatchObject({ acceptedAsVerdict: false, reason: 'codex-turn-pending' });
+            expect(send(r.dispatchId, PARENT)).toMatchObject({ status: 'declared', assurance: 'declared', result: 'clean' });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        } finally { fs.rmSync(bin, { recursive: true, force: true }); }
     });
 
     // A POSIX executable on PATH stands in for `codex`; the collection itself is covered above on every platform.
