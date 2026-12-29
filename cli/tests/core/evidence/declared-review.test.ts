@@ -26,6 +26,15 @@ describe('review without native capture', () => {
         if (out.status !== 0) throw Error(out.stderr);
         return JSON.parse(out.stdout);
     }
+    test('a Cursor declaration needs no native hook version and creates no native receipt', () => {
+        const { dispatchId } = reserveDispatch(repo.root, repo.runId, {
+            provider: 'cursor', sessionId: 'parent', kind: 'review', phase: 'qa', scope: 'branch', role: 'fidelity', implementers: ['parent'],
+        });
+        const out = runCli(['cycle', 'verdict', '--run', repo.runId, '--dispatch', dispatchId,
+            '--declare', 'child', '--session', 'parent'], repo.root, block(dispatchId));
+        expect(JSON.parse(out.stdout)).toMatchObject({ status: 'declared', assurance: 'declared', result: 'clean' });
+        expect(fs.existsSync(path.join(repo.root, '.awm/evidence/cycles', repo.runId, 'verdicts', dispatchId + '.json'))).toBe(false);
+    });
     test('records declared results once without a provider receipt, still requires both roles', () => {
         const first = reserve('fidelity');
         const second = reserve('quality-lens');

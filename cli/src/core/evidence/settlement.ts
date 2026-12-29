@@ -101,7 +101,7 @@ function apply(record: DispatchRecord, observation: ReturnObservation, current: 
     };
     record.fingerprint = observation.fingerprint ?? record.fingerprint;
     // Sin versión del host no se sabe qué contrato cumplió el evento ni el transcript.
-    if (observation.provider === 'cursor' && !observation.hostVersion) return settle('rejected', 'unknown-host-version');
+    if (observation.provider === 'cursor' && observation.source !== 'agent-declared' && !observation.hostVersion) return settle('rejected', 'unknown-host-version');
     // La petición de contexto sigue pendiente hasta que un retorno nuevo la sustituya.
     if (record.reason === 'needs-context' && observation.fingerprint === null) {
         record.pending = observation.pending ?? record.pending;
@@ -147,7 +147,7 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 return untouched(refusal(dispatchId, 'foreign-transport'));
             }
             // A declaration only fills an untouched reservation. It cannot replace a native result or pending capture.
-            if (observation.source === 'agent-declared' && (record.state !== 'reserved' || record.reuseRefused || !observation.identity)) {
+            if (observation.source === 'agent-declared' && (record.state !== 'reserved' || record.reason !== null || record.reuseRefused || !observation.identity)) {
                 return untouched(refusal(dispatchId, 'declaration-not-eligible'));
             }
             if (owner.state !== 'bound') return untouched(refusal(dispatchId, 'run-not-bound'));

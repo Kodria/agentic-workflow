@@ -177,6 +177,19 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, parentThreadId,
             fake({ [PARENT]: parent, ...(child ? { [(child as { thread: { id: string } }).thread.id]: child, 'child-1': child } : {}) }));
 
+    test.each(['codex-turn-pending', 'codex-link-ambiguous'])('losing the channel preserves %s until native recollection', async reason => {
+        const r = review();
+        const parent = parentWith(spawned(r.header, ['child-1']));
+        const first = reason === 'codex-turn-pending'
+            ? await collect(r, parent, childWith(r, [], 'inProgress'))
+            : await collect(r, parentWith(spawned(r.header, ['child-1']), spawned(r.header, ['child-2'], { id: 'other' })));
+        expect(first.reason).toBe(reason);
+        const missing = { ...fake({}), args: ['-e', serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded: parent'")] };
+        expect(await collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, missing))
+            .toMatchObject({ reason, acceptedAsVerdict: false });
+        expect((await collect(r, parent, childWith(r))).status).toBe('accredited');
+    });
+
     test('only a missing parent channel permits a declared return, never an unreadable child', async () => {
         const r = review();
         const offline = (threads: Record<string, unknown>) => ({
