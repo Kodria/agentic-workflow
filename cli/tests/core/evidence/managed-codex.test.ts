@@ -19,7 +19,7 @@ const fixture = () => {
     repo.commit({ ...PLAN_FILES, 'src/unit.ts': 'export const n = 1;', '.awm/sensors.json':
         JSON.stringify({ schemaVersion: 3, mode: 'project-sensors', sensors: { unit: sensor } }) }, 'candidate');
     const counter = path.join(home, 'count');
-    const env = { PATH: home + path.delimiter + process.env.PATH };
+    const env = { CODEX_THREAD_ID: parent, PATH: home + path.delimiter + process.env.PATH };
     fs.writeFileSync(path.join(home, 'codex'), `#!/usr/bin/env node
 const fs = require('fs');
 const args = process.argv.slice(2);
@@ -69,6 +69,9 @@ posixOnly('managed Codex uses direct, independent turns, with no double launch o
         const first = reserve('fidelity');
         expect(cycle(['verdict', '--dispatch', first, '--parent-thread', parent]).stdout).toContain('cycle review');
         expect(review(first, '', 'foreign').status).not.toBe(0);
+        for (const caller of ['foreign', '']) {
+            expect(cycle(['review', '--dispatch', first, '--parent-thread', parent], { CODEX_THREAD_ID: caller }).status).not.toBe(0);
+        }
         expect(calls()).toBe(0);
         const result = review(first, 'reuse');
         expect(result.stderr).toBe('');
@@ -147,6 +150,7 @@ posixOnly('native implementation cannot review via a fresh controller or a diffe
 
 posixOnly('a change between capsule construction and the locked claim spends no model call', async () => {
     const repo = fixture();
+    const env = jest.replaceProperty(process, 'env', { ...process.env, CODEX_THREAD_ID: parent });
     const build = capsule.buildCapsule;
     const launch = jest.spyOn(codex, 'executeCodexReview').mockRejectedValue(new Error('unexpected launch'));
     const prepare = jest.spyOn(capsule, 'buildCapsule').mockImplementation((...args) => {
@@ -158,5 +162,5 @@ posixOnly('a change between capsule construction and the locked claim spends no 
         await expect(managedReview(repo.root, repo.runId, repo.reserve('fidelity'), parent)).rejects.toThrow(/fresh managed/);
         expect(prepare).toHaveBeenCalledTimes(1);
         expect(launch).not.toHaveBeenCalled();
-    } finally { jest.restoreAllMocks(); repo.cleanup(); }
+    } finally { env.restore(); jest.restoreAllMocks(); repo.cleanup(); }
 }, 30000);

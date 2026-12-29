@@ -1432,7 +1432,8 @@ Known limit: a worktree moved by hand, pruned, and holding no local cycle state 
 
 When the host does not expose either thread to App Server, a controller can
 explicitly reserve and launch a fresh, independent reviewer. Requires POSIX,
-a bound run, a native-dispatch compact plan, a trusted Codex binary on PATH,
+a bound run, the controller's own `CODEX_THREAD_ID` for reservation and launch,
+a native-dispatch compact plan, a trusted Codex binary on PATH,
 a login and network access to the model. Check these prerequisites before
 spending a round. Use the built CLI from the candidate during development.
 

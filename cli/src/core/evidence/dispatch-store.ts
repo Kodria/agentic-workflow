@@ -72,6 +72,9 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         if (review && (declared.length === 0 || declared.length > MAX_IMPLEMENTERS)) throw new AuditError('invalid-event', 'a review needs at least one --implementer (parent or an implementation dispatch id)');
         if (!review && declared.length > 0) throw new AuditError('invalid-event', '--implementer only applies to a review');
 
+        if (input.managed && (!input.sessionId || process.env.CODEX_THREAD_ID !== input.sessionId)) {
+            throw new AuditError('invalid-event', 'managed review requires the current CODEX_THREAD_ID as --session');
+        }
         if (input.managed && (process.platform === 'win32' || provider !== 'codex' || !review || !input.planRef || input.requestedModel
             || !(input.scope === 'branch'
                 ? input.phase === 'qa' && (role === 'quality-lens' ? lens !== null : role === 'fidelity' && lens === null)

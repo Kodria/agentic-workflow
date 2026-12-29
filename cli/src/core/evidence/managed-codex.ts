@@ -33,6 +33,7 @@ function claim(root: string, run: string, dispatch: string, parent: string, cand
 }
 
 export async function managedReview(cwd: string, run: string, dispatch: string, parent: string): Promise<VerdictView> {
+    if (!parent || process.env.CODEX_THREAD_ID !== parent) throw unavailable();
     const record = readDispatch(cwd, run, dispatch);
     if (!record || record.provider !== 'codex' || record.kind !== 'review' || record.managed !== 'ready'
         || !record.planRef || !reservedIn(record, parent) || record.state !== 'reserved') throw unavailable();

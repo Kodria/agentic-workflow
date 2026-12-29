@@ -268,6 +268,11 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
         return dispatchIdOf(first?.text);
     };
     /** The closing answer of a completed turn, when it can be told apart. */
+    const ambiguousAnswer = (turn: { items: Row[] }): boolean => {
+        const messages = turn.items.filter(item => item.type === 'agentMessage');
+        return messages.slice(0, -1).some(item => item.phase === 'final_answer'
+            || (typeof item.text === 'string' && /^AWM-VERDICT\//m.test(item.text)));
+    };
     const answer = (turn: { items: Row[] }): string | null => {
         const items = turn.items.filter((item) => item.type !== 'reasoning');
         const last = items.filter((item) => item.type === 'agentMessage').pop();
@@ -303,7 +308,7 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
         if (!asksForContext(chain[chain.length - 1]) || (addressed !== null && addressed !== input.dispatchId)) break;
         chain.push(next);
     }
-    if (matching.some((turn) => !chain.includes(turn))) return { status: 'ambiguous' };
+    if (chain.some(ambiguousAnswer) || matching.some((turn) => !chain.includes(turn))) return { status: 'ambiguous' };
     if (chain.some((turn) => turn.itemsView !== undefined && turn.itemsView !== 'full')) return { status: 'unlinked' };
     // The turn that received the dispatch identifies it; the last one of the exchange answers it.
     const origin = chain[0];

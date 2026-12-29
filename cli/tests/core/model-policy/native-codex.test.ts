@@ -231,6 +231,12 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
                 [thread(PARENT, null, [{ ...turn('p1', [item]), itemsView: 'summary' }]), c()],
             ]) expect((await attempt(a, b)).acceptedAsVerdict).toBe(false);
             expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            const contradictory = c();
+            Object.assign(contradictory.thread.turns[0] as object, { items: [
+                agentItem('AWM-VERDICT/1 ' + JSON.stringify({ dispatchId: r.dispatchId, result: 'changes-requested', findingIds: ['issue'] })),
+                agentItem(block(r.dispatchId)),
+            ] });
+            expect(await attempt(p, contradictory)).toMatchObject({ acceptedAsVerdict: false, reason: 'codex-link-ambiguous' });
             expect((await attempt(p, c())).acceptedAsVerdict).toBe(true);
             const other = review() as typeof r;
             const otherPath = '/root/' + other.taskName;
