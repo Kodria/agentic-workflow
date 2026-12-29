@@ -36,6 +36,7 @@ class Projection {
     private chars = 0;
     private fields = 0;
     private text = '';
+    private readonly blocks: string[] = [];
     private cap = 0;
     private header = false;
     private limit = '';
@@ -65,6 +66,14 @@ class Projection {
         }
     }
 
+    // Flatten in bounded blocks: one token per escaped character would
+    // otherwise keep millions of intermediate strings alive until endString.
+    // Copy UTF-16 verbatim so short IDs don't pin the original wire buffer.
+    private flush(): void {
+        if (this.text) this.blocks.push(Buffer.from(this.text, 'utf16le').toString('utf16le'));
+        this.text = '';
+    }
+
     token({ name, value }: Token): void {
         switch (name) {
             case 'startObject':
@@ -91,11 +100,11 @@ class Projection {
                 if (name === 'startKey') {
                     this.cap = 1024;
                     this.limit = 'JSON key exceeds 1024 characters';
-                } else if (!this.selected()) {
-                    this.cap = 0;
                 } else if (name === 'startNumber') {
                     this.cap = 128;
                     this.limit = 'number exceeds 128 characters';
+                } else if (!this.selected()) {
+                    this.cap = -1;
                 } else {
                     this.cap = this.header ? 128 : MAX_CHARS - this.chars;
                     this.limit = 'evidence text exceeds 8 Mi characters';
@@ -105,19 +114,25 @@ class Projection {
             }
             case 'stringChunk':
             case 'numberChunk':
-                if (!this.cap) break;
-                if (this.text.length + value!.length > this.cap && !this.header) throw new CodexReadLimit(this.limit);
-                this.text += value!.slice(0, this.cap - this.text.length);
+                if (value!.length > this.cap && !this.header && this.cap >= 0) throw new CodexReadLimit(this.limit);
+                if (this.cap > 0) {
+                    const part = value!.slice(0, this.cap);
+                    this.text += part;
+                    this.cap -= part.length;
+                    if (this.text.length >= 4096) this.flush();
+                }
                 break;
             case 'endKey':
                 this.stack.at(-1)!.key = this.text;
                 break;
             case 'endString':
+                if (this.cap < 0) break;
+                this.flush();
+                this.text = this.blocks.join('');
+                this.blocks.length = 0;
                 this.chars += this.text.length;
                 if (this.chars > MAX_CHARS) throw new CodexReadLimit(this.limit);
-                // A short ID sliced out of a large chunk must not pin the
-                // discarded conversation in V8. Preserve UTF-16 code units.
-                if (this.selected()) this.put(Buffer.from(this.text, 'utf16le').toString('utf16le'));
+                this.put(this.text);
                 break;
             case 'endNumber': this.put(Number(this.text)); break;
             case 'trueValue': this.put(true); break;
@@ -128,10 +143,27 @@ class Projection {
     }
 }
 
+// stream-json also accepts JavaScript whitespace outside strings. Such a
+// frame must never turn a corrupt error response into permission to declare.
+function whitespaceGuard() {
+    let quoted = false;
+    let escaped = false;
+    return (text: string): void => {
+        for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (escaped) escaped = false;
+            else if (ch === '"') quoted = !quoted;
+            else if (quoted) escaped = ch === '\\';
+            else if (/[^\S \t\r\n]/.test(ch)) throw new Error('invalid JSON whitespace');
+        }
+    };
+}
+
 /** One parser per JSONL message. Deliver only on successful parser EOF. */
 export function dispatchReader(isChild: () => boolean, receive: (value: unknown) => void, fail: (error: Error) => void) {
     let bytes = 0;
     let parser: Parser | undefined;
+    const checkWhitespace = whitespaceGuard();
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const reject = (error: unknown) => fail(error instanceof CodexReadLimit ? error : new Error('Codex protocol returned invalid data'));
     function open(): Parser {
@@ -152,6 +184,7 @@ export function dispatchReader(isChild: () => boolean, receive: (value: unknown)
             while (start < chunk.length) {
                 const end = chunk.indexOf(10, start);
                 const text = decoder.decode(chunk.subarray(start, end < 0 ? undefined : end), { stream: end < 0 });
+                checkWhitespace(text);
                 if (parser || text.trim()) (parser ??= open()).write(text);
                 if (end < 0) return;
                 parser?.end();

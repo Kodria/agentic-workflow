@@ -192,6 +192,17 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         expect((await collect(r, parent, childWith(r))).status).toBe('accredited');
     });
 
+    test('a corrupted missing-channel response cannot authorize a later declaration', async () => {
+        const r = review();
+        const lost = serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded'");
+        const read = (script: string) => collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT,
+            { command: process.execPath, args: ['-e', script], timeoutMs: 10000 });
+        const broken = lost.replace("JSON.stringify({ id: request.id, ...body })", "JSON.stringify({ id: request.id, ...body }) + (request.id === 2 ? String.fromCharCode(11) : '')");
+        await expect(read(broken)).rejects.toMatchObject({ code: 'io', message: expect.stringContaining('codex-read-incomplete') });
+        expect(await read(lost)).toMatchObject({ reason: 'codex-read-incomplete', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
     test('only a missing parent channel permits a declared return, never an unreadable child', async () => {
         const r = review();
         const offline = (threads: Record<string, unknown>) => ({
