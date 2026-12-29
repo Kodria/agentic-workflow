@@ -62,6 +62,15 @@ if(mode==='error') process.exit(1);
     return { ...repo, cycle, review, reserve, calls };
 };
 
+posixOnly('requires a higher round even when changing from managed to ordinary transport', () => {
+    const repo = fixture();
+    try {
+        repo.reserve('fidelity');
+        expect(() => repo.reserve('fidelity', 1, false)).toThrow(/higher round/);
+        expect(repo.reserve('fidelity', 2, false)).toBeTruthy();
+    } finally { repo.cleanup(); }
+});
+
 posixOnly('managed Codex uses direct, independent turns, with no double launch or early seal', () => {
     const repo = fixture();
     try {

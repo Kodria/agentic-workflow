@@ -177,10 +177,12 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, parentThreadId,
             fake({ [PARENT]: parent, ...(child ? { [(child as { thread: { id: string } }).thread.id]: child, 'child-1': child } : {}) }));
 
-    test.each(['codex-turn-pending', 'codex-link-ambiguous'])('losing the channel preserves %s until native recollection', async reason => {
+    test.each(['codex-turn-pending', 'codex-link-ambiguous', 'codex-link-missing'])('losing the channel preserves %s until native recollection', async reason => {
         const r = review();
         const parent = parentWith(spawned(r.header, ['child-1']));
-        const first = reason === 'codex-turn-pending'
+        const first = reason === 'codex-link-missing'
+            ? await collect(r, parent, thread('child-1', 'wrong-parent', childWith(r).thread.turns))
+            : reason === 'codex-turn-pending'
             ? await collect(r, parent, childWith(r, [], 'inProgress'))
             : await collect(r, parentWith(spawned(r.header, ['child-1']), spawned(r.header, ['child-2'], { id: 'other' })));
         expect(first.reason).toBe(reason);

@@ -47,6 +47,16 @@ describe('review without native capture', () => {
             expect.objectContaining({ receiptDigest: null }), expect.objectContaining({ receiptDigest: null }),
         ] } });
     });
+    test('declared reviews require an explicit null receipt digest', () => {
+        const id = reserve('fidelity');
+        expect(declare(id, 'one').status).toBe('declared');
+        const file = path.join(repo.root, '.git', 'awm', 'cycles', repo.runId, 'native', 'dispatch-' + id + '.json');
+        const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+        for (const receiptDigest of [undefined, 'a'.repeat(64)]) {
+            fs.writeFileSync(file, JSON.stringify({ ...record, receiptDigest }));
+            expect(() => consumeVerdict(repo.root, repo.runId, id)).toThrow(/not valid/);
+        }
+    });
     test('missing or foreign returns, the controller and reused identities cannot approve', () => {
         const first = reserve('fidelity');
         const second = reserve('quality-lens');

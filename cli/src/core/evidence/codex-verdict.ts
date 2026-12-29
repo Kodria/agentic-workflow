@@ -72,8 +72,10 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
         if (settled.status === 'refused') return settled;
         return consumeVerdict(cwd, runId, dispatchId);
     }
-    if (found.status === 'pending' || found.status === 'ambiguous') {
-        rememberNative(cwd, runId, dispatchId, found.status === 'pending' ? 'codex-turn-pending' : 'codex-link-ambiguous');
+    if (found.status !== 'unavailable') {
+        const reason = found.status === 'pending' ? 'codex-turn-pending'
+            : found.status === 'ambiguous' ? 'codex-link-ambiguous' : 'codex-link-missing';
+        rememberNative(cwd, runId, dispatchId, reason);
     }
     const current = consumeVerdict(cwd, runId, dispatchId);
     if (current.status !== 'reserved' && current.status !== 'pending') return current;

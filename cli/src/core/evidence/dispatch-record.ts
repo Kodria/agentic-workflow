@@ -91,6 +91,8 @@ function parseRecord(content: Buffer, runId: string): DispatchRecord {
     try { raw = parseJsonNoDuplicate(content.toString('utf8')); } catch { raw = null; }
     const record = raw as DispatchRecord | null;
     if (!record || typeof record !== 'object' || record.schema !== DISPATCH_SCHEMA || record.runId !== runId || !UUID.test(record.dispatchId)
+        || (record.state === 'declared' && (record.receiptDigest !== null || record.kind !== 'review'
+            || record.managed !== undefined || !record.identity || !record.candidateDigest))
         || (record.codexThread !== undefined && (record.provider !== 'codex' || typeof record.codexThread !== 'string' || !/^[0-9a-f]{64}$/.test(record.codexThread)))
         || (record.taskName !== undefined && (record.provider !== 'codex' || record.managed !== undefined
             || typeof record.taskName !== 'string' || !/^awm_[a-f0-9]{32}$/.test(record.taskName)))
