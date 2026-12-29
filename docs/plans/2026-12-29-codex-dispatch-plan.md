@@ -21,7 +21,7 @@
 <!-- AWM:PROTOCOL quality-evidence/v1 -->
 <!-- AWM:AUTHORING v1 -->
 <!-- AWM:COMPACT-SLICES:START v1 -->
-{"schema":"compact-slices/v1","planId":"codex-dispatch-recovery","requirements":["RF-1.1","RF-1.2","RF-1.3","RNF-1.1","RF-1.4"],"sources":[{"id":"SRC-DESIGN","path":"docs/plans/2026-12-29-codex-dispatch-design.md","locator":"## Contrato de acreditación","fact":"El encargo del padre, su inicio y el turno del hijo deben coincidir antes de acreditar."}],"commands":[{"id":"CMD-CODEX","program":"npm","args":["--prefix","cli","test","--","native-codex.test.ts"],"covers":["RF-1.1","RF-1.2","RF-1.3","RNF-1.1","RF-1.4"]}],"slices":[{"id":"S1","title":"Enlace nativo de Codex","requirements":["RF-1.1","RF-1.2","RF-1.3","RNF-1.1","RF-1.4"],"dependsOn":[],"sectionAnchor":"slice-s1","sources":["SRC-DESIGN"],"redCommands":["CMD-CODEX"],"greenCommands":["CMD-CODEX"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}],"closureCommands":["CMD-CODEX"]}
+{"schema":"compact-slices/v1","planId":"codex-dispatch-recovery","requirements":["RF-1.1","RF-1.2","RF-1.3","RNF-1.1","RF-1.4","RF-2.1","RF-2.2","RF-2.3","RF-2.4"],"sources":[{"id":"SRC-DESIGN","path":"docs/plans/2026-12-29-codex-dispatch-design.md","locator":"## Contrato de acreditación","fact":"El encargo del padre, su inicio y el turno del hijo deben coincidir antes de acreditar."}],"commands":[{"id":"CMD-CODEX","program":"npm","args":["--prefix","cli","test","--","native-codex.test.ts"],"covers":["RF-1.1","RF-1.2","RF-1.3","RNF-1.1","RF-1.4"]},{"id":"CMD-CLOUD","program":"npm","args":["--prefix","cli","test","--","managed-codex.test.ts"],"covers":["RF-2.1","RF-2.2","RF-2.3","RF-2.4"]}],"slices":[{"id":"S1","title":"Enlace nativo de Codex","requirements":["RF-1.1","RF-1.2","RF-1.3","RNF-1.1","RF-1.4"],"dependsOn":[],"sectionAnchor":"slice-s1","sources":["SRC-DESIGN"],"redCommands":["CMD-CODEX"],"greenCommands":["CMD-CODEX"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]},{"id":"S2","title":"Revisión Codex gestionada","requirements":["RF-2.1","RF-2.2","RF-2.3","RF-2.4"],"dependsOn":["S1"],"sectionAnchor":"slice-s2","sources":["SRC-DESIGN"],"redCommands":["CMD-CLOUD"],"greenCommands":["CMD-CLOUD"],"reviewEvidence":["specification","code-quality"],"risk":"full-context","fallback":["public-contract"]}],"closureCommands":["CMD-CODEX","CMD-CLOUD"]}
 <!-- AWM:COMPACT-SLICES:END v1 -->
 <a id="slice-s1"></a>
 ### Slice S1: Enlace nativo de Codex
@@ -43,3 +43,23 @@ Prueba | RF-1.4 | se sella sin todas las revisiones o no se reconoce el dictamen
 Exigir revisión de especificación y calidad independientes para la identidad admitida, pruebas, sensores y QA antes de certificar.
 #### Fallback
 El contrato público y la custodia exigen contexto completo pertinente. Ante discrepancia, detener la acreditación, registrar y revalidar el cambio de plan con las mismas garantías.
+
+<a id="slice-s2"></a>
+### Slice S2: Revisión Codex gestionada
+#### Surfaces
+RF-2.1 a RF-2.4 comparten una única frontera de custodia. Cambiar cli/src/commands/cycle/index.ts y cli/src/core/evidence/{dispatch-record,dispatch-store,codex-verdict,settlement,managed-codex}.ts. Usar el adaptador cli/src/core/model-policy/codex-exec.ts. Probar en cli/tests/core/evidence/managed-codex.test.ts y explicar en docs/cli-reference.md.
+Impacto | el CLI es responsable de lanzar al revisor | cycle reserve --managed y cycle review | agentes Codex en Cloud sin acceso al historial del padre
+#### Implementation
+- [ ] Compilar y ejecutar CMD-CLOUD RED ante la falta del verbo y de la prueba de procedencia. Usar procesos aislados y un plan compacto real de prueba.
+- [ ] Según SRC-DESIGN, reservar explícitamente, vincular la cápsula al candidato y reclamar la reserva bajo bloqueo antes de lanzar. Procesar el flujo JSONL del hijo directo y liquidar mediante settleReturn. No aceptar texto de entrada del controlador.
+- [ ] Recompilar, verificar CMD-CLOUD GREEN, revisar los contratos afectados y ejecutar sensores. Validar con agentes reales cuando la red lo permita y dejar abierto el sello si falta evidencia.
+#### Edge cases
+Rechazar reuso de identidad, intento doble, proveedor o sesión ajenos, salida incompleta o contradictoria, procesos fallidos y candidato obsoleto. No repetir el gasto por una lectura. No mezclar respuestas simuladas y reales.
+#### Evidence
+Prueba | RF-2.1 | un proceso controlado no acredita la reserva correcta o acepta respuestas importadas | CMD-CLOUD
+Prueba | RF-2.2 | una segunda ejecución de la misma reserva vuelve a invocar Codex | CMD-CLOUD
+Prueba | RF-2.3 | se acredita una salida parcial, inválida o de otra reserva | CMD-CLOUD
+Prueba | RF-2.4 | se sella sin las dos revisiones independientes o sin recibo de sensores | CMD-CLOUD
+Obtener dictámenes independientes sobre la versión actual del plan antes de certificar.
+#### Fallback
+El contrato público exige contexto completo pertinente. Si la red o el host rechazan la operación, comunicar el bloqueo sin cambiar el proveedor ni el nivel de garantía.

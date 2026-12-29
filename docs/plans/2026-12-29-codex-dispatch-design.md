@@ -17,3 +17,12 @@ Usar la ruta que devuelve thread/read para el padre reservado dentro de CODEX_HO
 ## Recuperación de ciclos abiertos
 
 Repetir `awm cycle verdict --run <runId> --dispatch <dispatchId> --parent-thread <parentThreadId>` desde el mismo checkout, con el hogar original de Codex. Si continúa trabajando, esperar. Si faltan datos, comprobar disponibilidad y sincronización local antes de reconsultar. Si la evidencia se perdió o es ambigua, reservar una nueva revisión con agente nuevo y cabecera propia. Nunca editar recibos, reutilizar un turno ni sellar por la sola respuesta. Un fallo de lectura de App Server se reintenta cuando esté disponible.
+
+## Ampliación solicitada para Cloud
+
+- RF-2.1 Cuando Cloud no expone el hilo al App Server, el controlador puede reservar una revisión Codex gestionada con plan. AWM debe construir la cápsula y lanzar un proceso Codex nuevo en modo de solo lectura. Solo el retorno directo y completo de ese proceso puede acreditar esa reserva.
+- RF-2.2 Si el solicitante no corresponde a la sesión, el candidato ya cambió o el encargo ya se lanzó, el CLI no debe iniciar un revisor. La consulta de un dictamen nunca inicia un proceso de revisión.
+- RF-2.3 Si falta la identidad nativa, el turno falla, hay múltiples respuestas finales, la red deniega acceso o el dictamen no concuerda, no se emite aprobación. Solo salen datos validados y diagnósticos acotados. Una reserva consumida exige ronda nueva para otro intento.
+- RF-2.4 Cuando el CLI recibe el resultado, debe mantener las comprobaciones de candidato, plan, autor, reutilización de hilo, recibos, revisiones pendientes y sensores. Nunca suplir el sello mediante el registro de auditoría.
+
+La vía directa usa el proceso hijo como canal de procedencia local. Un ID de hilo nuevo y un único turno completado por proceso identifican la ejecución. La salida no se importa desde archivos ni desde stdin del controlador. No se convierte una reserva anterior al modo gestionado. La selección es explícita para evitar cargos adicionales ante errores transitorios. Las revisiones simuladas solo demuestran el contrato en repositorios de prueba.
