@@ -140,6 +140,10 @@ describe('compact lifecycle proof and unused bootstrap archival', () => {
         expect(state.verdicts).toEqual([]);
     });
 
+    // This whole-cycle test launches hundreds of Git processes. On hosted Windows ARM
+    // the plan-inclusive case exceeded Jest's 30 s twice. Keep the same tick limits
+    // and assertions, allowing for process startup only on that platform.
+    const rebindDeadline = process.platform === 'win32' && process.arch === 'arm64' ? 60_000 : 30_000;
     test.each([
         ['source-scoped evidence', ['source.md'], 'complete'],
         ['plan-inclusive evidence', [], 'custody'],
@@ -205,7 +209,7 @@ describe('compact lifecycle proof and unused bootstrap archival', () => {
         expect(final.tasks[0].status).toBe('done');
         expect(final.verdicts).toHaveLength(2);
         expect(Object.values(final.jobs).every(job => job.executionState === 'exited' && job.verdict === 'pass')).toBe(true);
-    });
+    }, rebindDeadline);
 
     test('public current-branch status distinguishes missing, corrupt and unused without exporting bodies', () => {
         const present = cli(repo, 'watch', 'journal-status', '--json');

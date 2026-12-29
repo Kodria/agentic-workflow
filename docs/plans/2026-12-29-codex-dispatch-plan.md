@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `executing-plans` to implement this plan task-by-task.
 
-**Goal:** Recuperar el encargo original en Codex V2 sin relajar el sello.
+**Goal:** Recuperar el encargo original en Codex V2 y aceptar revisiones declaradas solo cuando falta captura, conservando las obligaciones de QA.
 
 **Architecture:** Cruzar la llamada del padre con su actividad nativa en el adaptador. Mantener la liquidación de dictámenes compartida.
 
@@ -29,9 +29,10 @@
 RF-1.1, RF-1.2, RF-1.3, RNF-1.1 y RF-1.4 pertenecen a S1 porque procedencia, consumo y diagnóstico comparten la misma decisión de acreditación. En cli/src/core/model-policy/ tocar native-codex.ts, native-codex-rollout.ts y el lector nuevo codex-dispatch-link.ts. Ajustar cli/src/core/evidence/codex-verdict.ts y dispatch-record.ts. Probar en cli/tests/core/model-policy/native-codex.test.ts.
 Impacto | el controlador consume diagnósticos nuevos y decide si reintentar | awm cycle verdict JSON | agentes Codex y revisores de QA
 #### Implementation
-- [ ] Compilar el CLI. Añadir fixtures de App Server y JSONL aislados. Ejecutar CMD-CODEX y comprobar RED por vínculo ausente.
-- [ ] Aplicar SRC-DESIGN. Compartir lectura segura, comprobar identidad de sesión y unir la primera línea de arguments.message con inicio por turno y call_id. Usar el lector actual de hijo y settleReturn. Dar motivo y siguiente paso sin persistir el diagnóstico transitorio.
-- [ ] Compilar, ejecutar CMD-CODEX GREEN y sensores desde la raíz. Documentar recuperación en docs/cli-reference.md. Verificar con Codex aislado y registrar límites antes de entregar el borrador.
+- [x] Compilar el CLI. Añadir fixtures de App Server y JSONL aislados. Ejecutar CMD-CODEX y comprobar RED por vínculo ausente.
+- [x] Aplicar SRC-DESIGN. Compartir lectura segura, comprobar identidad de sesión y unir la primera línea de arguments.message con inicio por turno y call_id. Usar el lector actual de hijo y settleReturn. Dar motivo y siguiente paso sin persistir el diagnóstico transitorio.
+- [x] Compilar, ejecutar CMD-CODEX GREEN y sensores desde la raíz. Documentar recuperación en docs/cli-reference.md. Verificar con Codex aislado y registrar límites antes de entregar el borrador.
+Enmienda S1 de RF-1.4 del 29 de diciembre de 2026. En commands/cycle/declare.ts y core/evidence separar la declaración de la acreditación sin crear recibos nativos. Respetar sesiones, roles, resultados y candidato. Validar nivel, evento y aviso al cerrar. Cubrir con cli/tests/core/evidence/declared-review.test.ts y CMD-CODEX. La recuperación nativa y la reserva gestionada de S2 no aceptan texto como prueba nativa.
 #### Edge cases
 No inferir por nombre, posición o respuesta. Fallar cerrado ante duplicados, enlaces simbólicos, sesión/turno ajenos, JSON truncado y origen incierto. Conservar títulos anteriores y rechazar revisores que implementaron.
 #### Evidence
@@ -50,9 +51,9 @@ El contrato público y la custodia exigen contexto completo pertinente. Ante dis
 RF-2.1 a RF-2.4 comparten una única frontera de custodia. Cambiar cli/src/commands/cycle/index.ts y cli/src/core/evidence/{dispatch-record,dispatch-store,codex-verdict,settlement,managed-codex}.ts. Usar el adaptador cli/src/core/model-policy/codex-exec.ts. Probar en cli/tests/core/evidence/managed-codex.test.ts y explicar en docs/cli-reference.md.
 Impacto | el CLI es responsable de lanzar al revisor | cycle reserve --managed y cycle review | agentes Codex en Cloud sin acceso al historial del padre
 #### Implementation
-- [ ] Compilar y ejecutar CMD-CLOUD RED ante la falta del verbo y de la prueba de procedencia. Usar procesos aislados y un plan compacto real de prueba.
-- [ ] Según SRC-DESIGN, reservar explícitamente, vincular la cápsula al candidato y reclamar la reserva bajo bloqueo antes de lanzar. Procesar el flujo JSONL del hijo directo y liquidar mediante settleReturn. No aceptar texto de entrada del controlador.
-- [ ] Recompilar, verificar CMD-CLOUD GREEN, revisar los contratos afectados y ejecutar sensores. Validar con agentes reales cuando la red lo permita y dejar abierto el sello si falta evidencia.
+- [x] Compilar y ejecutar CMD-CLOUD RED ante la falta del verbo y de la prueba de procedencia. Usar procesos aislados y un plan compacto real de prueba.
+- [x] Según SRC-DESIGN, reservar explícitamente, vincular la cápsula al candidato y reclamar la reserva bajo bloqueo antes de lanzar. Procesar el flujo JSONL del hijo directo y liquidar mediante settleReturn. No aceptar texto de entrada del controlador.
+- [x] Recompilar, verificar CMD-CLOUD GREEN, revisar los contratos afectados y ejecutar sensores. Comprobar en Cloud con agentes reales la vía disponible y documentar los límites de la gestionada sin pedir otra autenticación.
 #### Edge cases
 Rechazar reuso de identidad, intento doble, proveedor o sesión ajenos, salida incompleta o contradictoria, procesos fallidos y candidato obsoleto. No repetir el gasto por una lectura. No mezclar respuestas simuladas y reales.
 #### Evidence
