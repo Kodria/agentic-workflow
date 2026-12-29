@@ -3,7 +3,7 @@
 import { spawn } from 'child_process';
 import { AuditError } from '../audit/schema';
 import { parseJsonNoDuplicate } from '../plan/json';
-import { programLaunch } from '../program-path';
+import { programPath } from '../program-path';
 
 const MAX_OUTPUT = 4 * 1024 * 1024;
 const MAX_PROMPT = 256 * 1024;
@@ -51,10 +51,10 @@ function readTurn(output: Buffer): Turn {
 
 export function executeCodexReview(root: string, prompt: string): Promise<Turn> {
     if (process.platform === 'win32' || Buffer.byteLength(prompt) > MAX_PROMPT) throw failed();
-    const launch = programLaunch('codex', ['exec', '--json', '--ephemeral', '--sandbox', 'read-only',
-        '--ignore-user-config', '-c', 'approval_policy="never"', '--disable', 'multi_agent_v2', '--disable', 'multi_agent', '-']);
+    const args = ['exec', '--json', '--ephemeral', '--sandbox', 'read-only',
+        '--ignore-user-config', '-c', 'approval_policy="never"', '--disable', 'multi_agent_v2', '--disable', 'multi_agent', '-'];
     return new Promise((resolve, reject) => {
-        const child = spawn(launch.file, launch.args, { ...launch.options, cwd: root, detached: true,
+        const child = spawn(programPath('codex'), args, { cwd: root, detached: true,
             shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
         const chunks: Buffer[] = [];
         let size = 0;
