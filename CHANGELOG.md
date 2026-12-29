@@ -1,3 +1,8 @@
+## v9.26.0 - 2026-12-29
+
+### Features
+- **cli:** recuperar dictámenes de Codex y distinguir revisiones declaradas (#261)
+
 ## v9.25.0 - 2026-12-26
 
 ### Features
