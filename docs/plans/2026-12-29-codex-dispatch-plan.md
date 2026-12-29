@@ -67,3 +67,4 @@ El contrato público exige contexto completo pertinente. Si la red o el host rec
 
 Ajuste S1 tras auditoría de 806d841 | RF-1.1 y RF-1.2 | en dispatch-store y dispatch-record guardar una marca aleatoria independiente para Codex. Pasarla por codex-verdict, native-codex y codex-dispatch-link. CMD-CODEX debe cubrir mensaje cifrado, historial grande, origen del hijo, marca ajena o duplicada, turnos y dictamen de otra reserva. En S2 verificar en CMD-CLOUD los formatos de salida de ambas versiones y rechazar delegación o final múltiple.
 <!-- awm-qa-complete: 2026-12-29 -->
+<!-- awm-docs-complete: 2026-12-29 -->
