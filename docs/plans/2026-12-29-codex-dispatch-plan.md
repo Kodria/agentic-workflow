@@ -63,3 +63,5 @@ Prueba | RF-2.4 | se sella sin las dos revisiones independientes o sin recibo de
 Obtener dictámenes independientes sobre la versión actual del plan antes de certificar.
 #### Fallback
 El contrato público exige contexto completo pertinente. Si la red o el host rechazan la operación, comunicar el bloqueo sin cambiar el proveedor ni el nivel de garantía.
+
+Ajuste S1 tras auditoría de 806d841 | RF-1.1 y RF-1.2 | en dispatch-store y dispatch-record guardar una marca aleatoria independiente para Codex. Pasarla por codex-verdict, native-codex y codex-dispatch-link. CMD-CODEX debe cubrir mensaje cifrado, historial grande, origen del hijo, marca ajena o duplicada, turnos y dictamen de otra reserva. En S2 verificar en CMD-CLOUD los formatos de salida de ambas versiones y rechazar delegación o final múltiple.
