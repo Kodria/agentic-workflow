@@ -47,6 +47,9 @@ function findSpawn(file: string, parent: string, dispatch: string): Spawn | 'amb
         if (typeof payload.arguments !== 'string') throw new Error('invalid spawn arguments');
         const args = row(parseJsonNoDuplicate(payload.arguments));
         if (dispatchIdOf(args.message) !== dispatch) continue;
+        if (typeof args.task_name === 'string' && /^awm_[a-f0-9]{32}$/.test(args.task_name)) return 'ambiguous';
+        const encrypted = payload.encrypted_function_args;
+        if (encrypted != null && (!Array.isArray(encrypted) || encrypted.includes('message'))) throw new Error('encrypted header');
         if (row(event.metadata).client_authored !== false) throw new Error('unverified call origin');
         if (found) return 'ambiguous';
         found = { id: callId, turnId: id(row(payload.internal_chat_message_metadata_passthrough).turn_id) };

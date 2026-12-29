@@ -46,6 +46,8 @@ export interface DispatchRecord {
     /** El plan de la cápsula que el CLI entregó a esta reserva (`capsule --dispatch`): el sello exige que sea el suyo. */
     capsulePlan?: DeliveredPlan | null;
     implementers: string[];
+    /** Provider thread identity, independent of controller and observation channel. */
+    codexThread?: string;
     taskName?: string;
     managed?: 'ready' | 'started';
     createdAt: string;
@@ -84,6 +86,7 @@ function parseRecord(content: Buffer, runId: string): DispatchRecord {
     try { raw = parseJsonNoDuplicate(content.toString('utf8')); } catch { raw = null; }
     const record = raw as DispatchRecord | null;
     if (!record || typeof record !== 'object' || record.schema !== DISPATCH_SCHEMA || record.runId !== runId || !UUID.test(record.dispatchId)
+        || (record.codexThread !== undefined && (record.provider !== 'codex' || typeof record.codexThread !== 'string' || !/^[0-9a-f]{64}$/.test(record.codexThread)))
         || (record.taskName !== undefined && (record.provider !== 'codex' || record.managed !== undefined
             || typeof record.taskName !== 'string' || !/^awm_[a-f0-9]{32}$/.test(record.taskName)))
         || (record.managed !== undefined && ((record.managed !== 'ready' && record.managed !== 'started')
@@ -136,18 +139,21 @@ function candidateBase(owner: Owner): string {
  */
 export function boundRun(cwd: string, runId: string): Bound {
     const checkout = checkoutAt(cwd);
-    return lockedRun(checkout, runId, ({ owner }) => {
-        if (owner.state !== 'bound') throw new AuditError('invalid-state', 'the run is not bound to a worktree');
-        assertRootPresent(owner.root);
-        const file = auditFileAt(owner.root, runId, false);
-        const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
-        const normalized = content === null ? null : toLf(content);
-        const attributable = normalized === null || (normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor));
-        return {
-            root: owner.root.path, base: candidateBase(owner), openedAt: owner.openedAt ?? owner.base,
-            auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null, withoutQa: owner.withoutQa === true,
-        };
-    });
+    return lockedRun(checkout, runId, ({ owner }) => boundUnderLock(owner, runId));
+}
+
+/** Caller must already hold this run's custody lock. */
+export function boundUnderLock(owner: Owner, runId: string): Bound {
+    if (owner.state !== 'bound') throw new AuditError('invalid-state', 'the run is not bound to a worktree');
+    assertRootPresent(owner.root);
+    const file = auditFileAt(owner.root, runId, false);
+    const content = file === null ? null : readBounded(file, MAX_AUDIT_BYTES);
+    const normalized = content === null ? null : toLf(content);
+    const attributable = normalized === null || (normalized.length === owner.cursor.bytes && verifiesPrefix(normalized, owner.cursor));
+    return {
+        root: owner.root.path, base: candidateBase(owner), openedAt: owner.openedAt ?? owner.base,
+        auditExclude: attributable ? `docs/awm/audit/${runId}.jsonl` : null, withoutQa: owner.withoutQa === true,
+    };
 }
 
 export function candidateNow(cwd: string, runId: string): string {

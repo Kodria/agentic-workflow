@@ -1,3 +1,9 @@
+import * as capsule from '../../../src/core/evidence/capsule';
+import * as codex from '../../../src/core/model-policy/codex-exec';
+import { managedReview } from '../../../src/core/evidence/managed-codex';
+import { childIdentity, sessionRef } from '../../../src/core/evidence/dispatch-record';
+import { settleReturn } from '../../../src/core/evidence/settlement';
+import { validatePlanFile } from '../../../src/core/plan/validate';
 import fs from 'fs';
 import path from 'path';
 import { makeNativeRepo, receiptsAt, runCli, verdictOf, writtenState } from '../../helpers/native-fixture';
@@ -70,10 +76,12 @@ posixOnly('managed Codex uses direct, independent turns, with no double launch o
         expect(verdictOf(root, runId, first).acceptedAsVerdict).toBe(true);
         review(first);
         expect(calls()).toBe(1);
+        expect(() => reserve('fidelity', 1)).toThrow(/higher round/);
         const second = reserve('quality-lens');
         expect(JSON.parse(review(second, 'reuse').stdout).reason).toBe('identity-reused');
         const seal = () => JSON.parse(cycle(['seal', '--plan', PLAN]).stdout);
         expect(seal().reasons).toContain('verdict-pending');
+        expect(() => reserve('quality-lens', 1)).toThrow(/higher round/);
         const replacement = reserve('quality-lens', 2);
         expect(JSON.parse(review(replacement).stdout).acceptedAsVerdict).toBe(true);
         expect(seal().reasons).toContain('sensors-receipt-missing');
@@ -102,5 +110,44 @@ posixOnly('rejects foreign and incomplete answers, stale work and attempts to re
         expect(review(stale).status).not.toBe(0);
         expect(calls()).toBe(7);
         expect(receiptsAt(root, runId)).toEqual([]);
+        const v2 = PLAN_FILES[PLAN].replace(/ v1 -->/g, ' v2 -->').replace('compact-slices/v1', 'compact-slices/v2')
+            .replace(/"title":/g, '"implementerProfile": "judgment", "title":');
+        fs.writeFileSync(path.join(root, PLAN), v2);
+        expect(validatePlanFile(PLAN, root).state).toBe('valid');
+        expect(review(reserve('fidelity', 10)).status).not.toBe(0);
+        expect(calls()).toBe(7);
     } finally { repo.cleanup(); }
 }, 90000);
+
+posixOnly('native implementation cannot review via a fresh controller or a different transport', () => {
+    const repo = fixture();
+    try {
+        const thread = '00000000-0000-4000-8000-000000000001';
+        const author = JSON.parse(repo.cycle(['reserve', '--kind', 'implementation', '--scope', 'S1',
+            '--provider', 'codex', '--session', 'other']).stdout);
+        const result = settleReturn(repo.root, repo.runId, {
+            dispatchId: author.dispatchId, provider: 'codex', sessionId: 'other', source: 'codex-thread-read',
+            identity: childIdentity('codex', 'other', thread), physical: null, codexThread: sessionRef('codex', thread),
+            returned: null, fingerprint: null, conflict: false, interrupted: false,
+        });
+        expect(result.status).toBe('implementer-registered');
+        expect(JSON.parse(repo.review(repo.reserve('fidelity'), 'reuse').stdout).reason).toBe('identity-reused');
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    } finally { repo.cleanup(); }
+}, 30000);
+
+posixOnly('a change between capsule construction and the locked claim spends no model call', async () => {
+    const repo = fixture();
+    const build = capsule.buildCapsule;
+    const launch = jest.spyOn(codex, 'executeCodexReview').mockRejectedValue(new Error('unexpected launch'));
+    const prepare = jest.spyOn(capsule, 'buildCapsule').mockImplementation((...args) => {
+        const result = build(...args);
+        fs.appendFileSync(path.join(repo.root, 'src/unit.ts'), '\n// edit before claim');
+        return result;
+    });
+    try {
+        await expect(managedReview(repo.root, repo.runId, repo.reserve('fidelity'), parent)).rejects.toThrow(/fresh managed/);
+        expect(prepare).toHaveBeenCalledTimes(1);
+        expect(launch).not.toHaveBeenCalled();
+    } finally { jest.restoreAllMocks(); repo.cleanup(); }
+}, 30000);

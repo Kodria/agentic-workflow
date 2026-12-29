@@ -258,6 +258,9 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
             const missing = { acceptedAsVerdict: false, reason: 'codex-link-missing', next: expect.any(String) };
             const ambiguous = { acceptedAsVerdict: false, reason: 'codex-link-ambiguous', next: expect.any(String) };
             const attempt = (p: unknown, c: unknown = child(r)) => collect(r, p, c);
+            const marked = { ...event, payload: { ...event.payload, arguments: JSON.stringify({ message: r.header, task_name: 'awm_' + 'a'.repeat(32) }) } };
+            expect(await attempt(parent([marked]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([{ ...event, payload: { ...event.payload, encrypted_function_args: ['message'] } }]))).toMatchObject(missing);
             const partial = child(r);
             Object.assign(partial.thread.turns[0] as object, { itemsView: 'summary' });
             expect(await attempt(parent([event]), partial)).toMatchObject(missing);
@@ -330,7 +333,9 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
             expect(runCli(['sensors', 'run'], repo.root).status).toBe(0);
             const impl = reserve(repo.root, repo.runId, 'codex', PARENT, implementationArgs);
             const deliver = (r: Reserved, id: string) => collect(r, parent([call(r.header)], [start(id)]), child(r, id));
-            expect((await deliver(impl, 'author')).status).toBe('implementer-registered');
+            const author = child(impl, 'author');
+            author.thread.turns.push(turn('fix', []));
+            expect((await collect(impl, parent([call(impl.header)], [start('author')]), author)).status).toBe('implementer-registered');
             const qa = (role: string) => reserve(repo.root, repo.runId, 'codex', PARENT, [
                 '--kind', 'review', '--scope', 'branch', '--phase', 'qa', '--role', role,
                 '--round', '1', '--implementer', impl.dispatchId,

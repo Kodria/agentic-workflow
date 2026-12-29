@@ -23,6 +23,7 @@ export interface ReturnObservation {
     identity: string | null;
     /** Identidad física del archivo del hijo, donde el host solo da un archivo. */
     physical: string | null;
+    codexThread?: string;
     source: ReturnSource;
     returned: ReturnSummary | null;
     /** Huella del retorno para reconocer un duplicado; `null` si no hubo retorno. */
@@ -149,10 +150,12 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
             const persist = (result: Settled): Settled => { assertHeld(); saveRecord(directory, record); return result; };
             // Invalidado o interrumpido es definitivo: nada posterior lo reabre.
             if (record.state === 'invalidated' || record.state === 'interrupted') return untouched(view(record));
-            const { identity, physical } = observation;
+            const { identity, physical, codexThread } = observation;
             // Un hijo, un encargo: ni el implementador como revisor ni un revisor reutilizado.
             const reused = identity !== null && (record.implementers.includes(identity) || listRecords(directory, runId)
-                .some((other) => other.dispatchId !== dispatchId && (other.identity === identity || (physical !== null && other.physical === physical))));
+                .some((other) => other.dispatchId !== dispatchId && (other.identity === identity
+                    || (codexThread !== undefined && (other.codexThread === codexThread || other.session === codexThread))
+                    || (physical !== null && other.physical === physical))));
             if (reused && !observation.interrupted) {
                 const refused = refusal(dispatchId, 'identity-reused');
                 if (record.kind !== 'review' || record.reuseRefused) return untouched(refused);
@@ -177,6 +180,7 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
                 return settledNow();
             }
             if (identity !== null && !reused) {
+                if (codexThread !== undefined) record.codexThread = codexThread;
                 record.identity = identity;
                 record.physical = physical;
             }

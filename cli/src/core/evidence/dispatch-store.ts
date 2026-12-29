@@ -91,6 +91,10 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
             const directory = recordDir(checkout, runId, true)!;
             const existing = listRecords(directory, runId);
             if (existing.length >= MAX_DISPATCHES) throw new AuditError('limit-exceeded', 'too many dispatches for one run');
+            if (input.managed && existing.some(previous => previous.phase === input.phase && previous.scope === input.scope
+                && previous.role === role && previous.lens === lens && previous.candidateDigest === candidateDigest && previous.round >= round)) {
+                throw new AuditError('invalid-event', 'use a higher round for this review obligation');
+            }
             const implementers = declared.map((value) => {
                 if (value === 'parent') return parentIdentity(session);
                 const implementation = readRecord(directory, runId, value);

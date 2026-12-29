@@ -6,7 +6,7 @@
 // de modelos y no inicia hilos ni turnos.
 import { AuditError, sha256 } from '../audit/schema';
 import { queryCodexDispatchReturn, type CodexCatalogQuery, type CodexDispatchReturn } from '../model-policy/native-codex';
-import { childIdentity, readDispatch, reservedIn, type DispatchRecord, type VerdictView } from './dispatch-record';
+import { childIdentity, readDispatch, reservedIn, sessionRef, type DispatchRecord, type VerdictView } from './dispatch-record';
 import { consumeVerdict } from './dispatch-store';
 import { settleReturn } from './settlement';
 import { assessReturn, messageDigest } from './native-verdict';
@@ -17,6 +17,7 @@ function observed(record: DispatchRecord, parentThreadId: string, found: Extract
     const returned = found.text === null ? null : assessReturn(found.text);
     return {
         provider: 'codex' as const, sessionId: parentThreadId, dispatchId: record.dispatchId,
+        codexThread: sessionRef('codex', found.childThreadId),
         identity: childIdentity('codex', parentThreadId, found.childThreadId),
         physical: found.turnId === null ? null : `turn:${sha256(`${found.childThreadId}\0${found.turnId}`)}`,
         source: 'codex-thread-read' as const, returned, fingerprint: found.text === null ? null : messageDigest(found.text),
