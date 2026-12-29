@@ -184,7 +184,7 @@ export interface ProcessHost extends ProgramHost { platform: NodeJS.Platform; sp
 
 const thisHost = (): ProcessHost => ({ platform: os.platform(), spawn, execFileSync });
 
-export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string };
+export type CodexDispatchQuery = CodexCatalogQuery & { parentThreadId: string; dispatchId: string; taskName?: string; implementation?: boolean };
 
 export type CodexDispatchReturn =
     /** No single parent-child-turn relation can be established for the dispatch. */
@@ -209,7 +209,7 @@ function turnsOf(thread: Row): Array<Row & { id: string; items: Row[] }> {
 }
 
 /** The single child the parent's tool calls handed this dispatch to. */
-export function linkCodexDispatch(value: unknown, parentThreadId: string, dispatchId: string): DispatchLink {
+export function linkCodexDispatch(value: unknown, parentThreadId: string, dispatchId: string, taskName?: string): DispatchLink {
     const thread = record(record(value, 'Codex thread/read response').thread, 'Codex parent thread');
     if (thread.id !== parentThreadId) throw new Error('Codex parent thread id mismatch');
     const turns = turnsOf(thread);
@@ -218,7 +218,7 @@ export function linkCodexDispatch(value: unknown, parentThreadId: string, dispat
         && (item.tool === 'spawnAgent' || item.tool === 'sendInput')
         && item.status === 'completed' && item.senderThreadId === parentThreadId);
     const legacy = linkLegacyCalls(assignments, parentThreadId, dispatchId);
-    const link = linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy, assignments);
+    const link = linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy, assignments, taskName);
     if (link.status !== 'linked') return link;
     // Check the receiver in both formats, even when the competing header
     // belongs to another reservation and was filtered out of the lookup.
@@ -246,13 +246,18 @@ function linkLegacyCalls(items: Row[], parentThreadId: string, dispatchId: strin
 }
 
 /** The exact turn of the child that received the dispatch, and its final answer. */
-export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: string; childThreadId: string; dispatchId: string; spawned: boolean; rootTurnId?: string }): CodexDispatchReturn {
+export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: string; childThreadId: string; dispatchId: string; spawned: boolean; rootTurnId?: string; agentPath?: string; implementation?: boolean }): CodexDispatchReturn {
     const thread = record(record(value, 'Codex thread/read response').thread, 'Codex child thread');
     if (thread.id !== input.childThreadId || thread.parentThreadId !== input.parentThreadId) return { status: 'unlinked' };
+    if (input.agentPath) {
+        const source = thread.source as { subAgent?: { thread_spawn?: Row } } | undefined;
+        const origin = source?.subAgent?.thread_spawn;
+        if (origin?.parent_thread_id !== input.parentThreadId || origin.agent_path !== input.agentPath) return { status: 'unlinked' };
+    }
     const turns = turnsOf(thread);
     // V2 proves the spawn, never a later task on the same child.
     if (input.rootTurnId !== undefined && turns.length > 0) {
-        if (turns.length !== 1) return { status: 'ambiguous' };
+        if (turns.length !== 1 && !input.implementation) return { status: 'ambiguous' };
         if (turns[0].rootTurnId !== input.rootTurnId || turns[0].itemsView !== 'full') return { status: 'unlinked' };
     }
     const prompt = (turn: { items: Row[] }): Row | undefined => turn.items.find((item) => item.type === 'userMessage');
@@ -273,6 +278,12 @@ export function readCodexDispatchTurn(value: unknown, input: { parentThreadId: s
         const text = turn.status === 'completed' ? answer(turn) : null;
         return text !== null && assessReturn(text).issue === 'needs-context';
     };
+    // Implementation only identifies the author of the original spawn. Do not
+    // consume a later answer as the verdict of that assignment.
+    if (input.implementation && input.rootTurnId !== undefined) {
+        if (!turns.length || (prompt(turns[0]) && header(turns[0]) !== input.dispatchId)) return { status: 'unlinked' };
+        return { status: 'pending', childThreadId: input.childThreadId, turnId: null, text: null, context: null, durationMs: null };
+    }
     let matching = turns.filter((turn) => header(turn) === input.dispatchId);
     // A spawned child whose only turn exposes no prompt is still the turn the parent opened.
     if (matching.length === 0 && input.spawned && turns.length === 1 && !prompt(turns[0])) matching = turns;
@@ -369,13 +380,13 @@ export function queryCodexDispatchReturn(input: CodexDispatchQuery): Promise<Cod
                 return;
             }
             if (!link) {
-                const found = linkCodexDispatch(message.result, parentThreadId, dispatchId);
+                const found = linkCodexDispatch(message.result, parentThreadId, dispatchId, input.taskName);
                 if (found.status !== 'linked') return finish(undefined, { status: found.status });
                 link = found;
                 readThread(found.childThreadId);
                 return;
             }
-            finish(undefined, readCodexDispatchTurn(message.result, { parentThreadId, dispatchId, ...link }));
+            finish(undefined, readCodexDispatchTurn(message.result, { parentThreadId, dispatchId, implementation: input.implementation, ...link }));
         };
         const timer = setTimeout(() => finish(new Error('Codex dispatch query timed out')), input.timeoutMs);
         child.on('error', () => finish(new Error('Codex app-server could not be started')));

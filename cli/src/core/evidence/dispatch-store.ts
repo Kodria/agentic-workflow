@@ -26,11 +26,12 @@ export type { DispatchKind } from './dispatch-record';
 const MAX_IMPLEMENTERS = 16;
 
 export interface ReservationInput {
-    kind: DispatchKind; provider: SessionProvider; sessionId: string; scope: string;
+    managed?: boolean; kind: DispatchKind; provider: SessionProvider; sessionId: string; scope: string;
     phase?: string; role?: string; lens?: string; round?: number; implementers?: readonly string[]; planRef?: string; requestedModel?: string;
 }
 
 export interface Reservation {
+    taskName?: string;
     dispatchId: string; header: string; kind: DispatchKind; reviewId: string | null; candidateDigest: string | null;
     implementers: number; assurance: 'local-bound';
 }
@@ -71,6 +72,12 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         if (review && (declared.length === 0 || declared.length > MAX_IMPLEMENTERS)) throw new AuditError('invalid-event', 'a review needs at least one --implementer (parent or an implementation dispatch id)');
         if (!review && declared.length > 0) throw new AuditError('invalid-event', '--implementer only applies to a review');
 
+        if (input.managed && (process.platform === 'win32' || provider !== 'codex' || !review || !input.planRef || input.requestedModel
+            || !(input.scope === 'branch'
+                ? input.phase === 'qa' && (role === 'quality-lens' ? lens !== null : role === 'fidelity' && lens === null)
+                : input.phase === 'build' && (role === 'specification' || role === 'code-quality')))) {
+            throw new AuditError('invalid-event', '--managed requires a POSIX Codex review with a plan, supported role and default model');
+        }
         const bound = boundRun(cwd, runId);
         const candidateDigest = review ? reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) : null;
         const plan = reservedPlan(bound.root, input.planRef);
@@ -93,6 +100,8 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
                 return implementation.identity;
             });
             const created: DispatchRecord = {
+                ...(provider === 'codex' && !input.managed ? { taskName: 'awm_' + crypto.randomBytes(16).toString('hex') } : {}),
+                ...(input.managed ? { managed: 'ready' as const } : {}),
                 schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
                 candidateDigest, planDigest: plan?.digest ?? null, planRef: input.planRef ?? null, planVersion: plan?.version ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
@@ -105,6 +114,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         });
         if (review) reviewStarted(cwd, record, input.sessionId);
         return {
+            ...(record.taskName ? { taskName: record.taskName } : {}),
             dispatchId, header: dispatchHeader(dispatchId), kind, reviewId: review ? dispatchId : null, candidateDigest,
             implementers: record.implementers.length, assurance: 'local-bound',
         };

@@ -206,6 +206,38 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         const child = (r: Reserved, id = 'child-1', status = 'completed', rootTurnId = 'p1') =>
             thread(id, PARENT, [{ ...turn('t1', [agentItem(block(r.dispatchId))], status), rootTurnId }]);
 
+        it('binds encrypted tasks without a readable rollout only through both native threads and the independent verdict ID', async () => {
+            const r = review() as Reserved & { taskName: string };
+            expect(r.taskName).toMatch(/^awm_[a-f0-9]{32}$/);
+            expect(r.taskName).not.toContain(r.dispatchId.replace(/-/g, ''));
+            const agentPath = '/root/' + r.taskName;
+            const item = { ...start(), agentPath };
+            const c = (path = agentPath, owner = PARENT, reservation = r) => {
+                const response = child(reservation);
+                Object.assign(response.thread, { source: { subAgent: { thread_spawn: { parent_thread_id: owner, agent_path: path } } } });
+                return response;
+            };
+            const p = parent([call('encrypted')], [item]);
+            fs.truncateSync(file, 17 * 1024 * 1024);
+            const attempt = (a: unknown, b: unknown) => collect(r, a, b);
+            for (const [a, b] of [
+                [p, child(r)], [p, c('/root/other')], [p, c(agentPath, 'wrong')],
+                [parentWith({ ...item, agentPath: '/root/unrelated' }), c()],
+                [parentWith(item, { ...item, id: 'extra', agentThreadId: 'other' }), c()],
+                [parentWith(item, start('child-1', 'extra')), c()],
+                [parentWith(item, start('another')), c()],
+                [parentWith(item, spawned(r.header, ['other'])), c()],
+                [parentWith({ ...item, agentThreadId: PARENT }), c()],
+                [thread(PARENT, null, [{ ...turn('p1', [item]), itemsView: 'summary' }]), c()],
+            ]) expect((await attempt(a, b)).acceptedAsVerdict).toBe(false);
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            expect((await attempt(p, c())).acceptedAsVerdict).toBe(true);
+            const other = review() as typeof r;
+            const otherPath = '/root/' + other.taskName;
+            expect(await collect(other, parentWith({ ...item, agentPath: otherPath, agentThreadId: 'child-2' }),
+                { thread: { ...c(otherPath).thread, id: 'child-2' } })).toMatchObject({ acceptedAsVerdict: false, reason: 'foreign-dispatch' });
+        }, 30000);
+
         it('joins only the reserved call to its started activity and reads a promptless child once complete', async () => {
             const r = review();
             const p = parent([call('Other', 'call2'), call(r.header)], [
@@ -226,6 +258,13 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
             const missing = { acceptedAsVerdict: false, reason: 'codex-link-missing', next: expect.any(String) };
             const ambiguous = { acceptedAsVerdict: false, reason: 'codex-link-ambiguous', next: expect.any(String) };
             const attempt = (p: unknown, c: unknown = child(r)) => collect(r, p, c);
+            const partial = child(r);
+            Object.assign(partial.thread.turns[0] as object, { itemsView: 'summary' });
+            expect(await attempt(parent([event]), partial)).toMatchObject(missing);
+            expect(await attempt(parent([event, { type: 'session_meta', payload: { id: PARENT } }]))).toMatchObject(missing);
+            expect(await attempt(parent([{ ...event, payload: { ...event.payload, namespace: 'other' } }]))).toMatchObject(missing);
+            expect(await attempt(parent([event], [start(PARENT)]))).toMatchObject(missing);
+            expect(await attempt(parent([event], [start(), start('child-1', 'other')]))).toMatchObject(ambiguous);
             expect(await attempt(parent([event], [start()], 'foreign'))).toMatchObject(missing);
             expect(await attempt(parent([call(r.header, 'call1', 'foreign')]))).toMatchObject(missing);
             expect(await attempt(parent([{ ...event, metadata: { client_authored: true } }]))).toMatchObject(missing);

@@ -15,6 +15,7 @@ import { AuditError, MAX_EVENT_BYTES, isRunId, sha256, type SessionProvider } fr
 import { consumeVerdict, reserveDispatch, type DispatchKind } from '../../core/evidence/dispatch-store';
 import { refreshPendingCursor } from '../../core/evidence/cursor-verdict';
 import { computeHookStatus } from '../hooks/status';
+import { managedReview } from '../../core/evidence/managed-codex';
 import { collectCodexVerdict } from '../../core/evidence/codex-verdict';
 import { parseJsonNoDuplicate } from '../../core/plan/json';
 import { buildCapsule, type CapsuleRequest, type JournalRepair } from '../../core/evidence/capsule';
@@ -64,6 +65,7 @@ function optional(value: string | undefined, flag: string): string | undefined {
 const collect = (value: string, previous: string[]): string[] => [...previous, value];
 
 interface ReserveOptions {
+    managed?: boolean;
     run?: string; kind?: string; provider?: string; session?: string; scope?: string; phase?: string; role?: string; lens?: string; round?: string;
     implementer: string[]; plan?: string; requestedModel?: string;
 }
@@ -229,6 +231,7 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .description('reserve one delegated dispatch (implementation or review) and print its prompt header')
         .requiredOption('--run <id>', 'run id returned by open')
         .requiredOption('--scope <id>', 'slice or task the dispatch is about')
+        .option('--managed', 'reserve a single direct Codex review via cycle review')
         .option('--kind <kind>', 'implementation | review', 'review')
         .option('--provider <provider>', 'claude-code | codex | cursor (default claude-code)')
         .option('--session <id>', 'host session, thread or conversation that will dispatch (default: CLAUDE_CODE_SESSION_ID)')
@@ -244,13 +247,13 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
             if (!/^[0-9]{1,4}$/.test(round)) throw new AuditError('invalid-event', '--round must be an integer between 0 and 1000');
             const { provider, sessionId } = reservationSession(options);
             const reservation = reserveDispatch(process.cwd(), continuing(options.run), {
-                kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
+                managed: options.managed, kind: required(options.kind, '--kind') as DispatchKind, provider, sessionId, scope: required(options.scope, '--scope'),
                 phase: optional(options.phase, '--phase'), role: optional(options.role, '--role'), lens: optional(options.lens, '--lens'), round: Number(round),
                 implementers: options.implementer.map((value) => required(value, '--implementer')), planRef: optional(options.plan, '--plan'),
                 requestedModel: optional(options.requestedModel, '--requested-model'),
             });
             // Antes de despachar: sin captura el encargo puede hacerse, pero quedará pendiente.
-            emit({ ...reservation, capture: captureCapability(provider) });
+            emit({ ...reservation, capture: options.managed ? 'managed' : captureCapability(provider) });
         }));
 
     cycle
@@ -278,6 +281,19 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
                 slice: optional(options.slice, '--slice'), plan: optional(options.plan, '--plan'), base: optional(options.base, '--base'),
                 lens: optional(options.lens, '--lens'), dispatch: optional(options.dispatch, '--dispatch'), report: optional(options.report, '--report'),
             }));
+        }));
+
+    cycle
+        .command('review')
+        .description('launch one read-only Codex reviewer for a managed reservation')
+        .requiredOption('--run <id>', 'run id returned by open')
+        .requiredOption('--dispatch <id>', 'managed review reservation')
+        .requiredOption('--parent-thread <id>', 'controller thread that made the reservation')
+        .action((options: { run?: string; dispatch?: string; parentThread?: string }) => guarded('review', async () => {
+            const result = await managedReview(process.cwd(), continuing(options.run), required(options.dispatch, '--dispatch'),
+                required(options.parentThread, '--parent-thread'));
+            emit(result);
+            if (!result.acceptedAsVerdict || result.result !== 'clean') process.exitCode = 1;
         }));
 
     cycle

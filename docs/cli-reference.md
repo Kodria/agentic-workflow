@@ -1308,12 +1308,21 @@ awm cycle verdict --run <runId> --dispatch <dispatchId> --parent-thread <parentT
 
 A completed answer alone cannot establish who received the assignment. The CLI
 supports the original collaboration call with its prompt. For Codex multi-agent
-V2, it matches the exact first line of the original `collaboration.spawn_agent`
+V2, pass the new reservation's `taskName` unchanged as `task_name` to
+`spawn_agent`, and the separate `header` as the first line of its message.
+The opaque transport nonce is independent of the dispatch UUID. App Server
+must show exactly one matching start and the same spawn path and parent on
+the receiving thread. AWM checks the full views and root turn. The child's
+verdict must independently match the dispatch UUID. This works with encrypted
+messages and does not open the private rollout (App Server responses are
+still bounded to 32 MiB).
+
+For earlier V2 calls without the nonce, it matches the exact first line of the original `collaboration.spawn_agent`
 message to a unique start by call ID and parent turn. It checks the child's
 parent, single full turn and root turn before consuming the return. Names,
 waits and final messages cannot replace this evidence.
 
-This is local evidence. The parent rollout must be a readable regular file under
+Only that last fallback needs private history. The parent rollout must be a readable regular file under
 `$CODEX_HOME/sessions` (default `~/.codex/sessions`), located by App Server.
 The reader rejects symlinks, invalid data and files over 16 MiB or 100,000
 records. It does not export conversation text. A remote host may not expose
@@ -1324,9 +1333,10 @@ For an open reservation, check `acceptedAsVerdict`, `reason` and `next`:
 - `codex-turn-pending` — wait and run the same command again.
 - `codex-link-missing` — check the original session and local history, then
   retry the same reservation. If the evidence cannot be recovered, reserve
-  the next round for the same obligation with a fresh child.
+  the next round with a fresh child and the new taskName. If the host
+  cannot expose either thread, use a managed review.
 - `codex-link-ambiguous` — use a new reservation and child. Multiple turns
-  on a V2 child cannot prove which turn fulfilled that assignment.
+  on a V2 reviewer cannot prove which turn fulfilled that assignment.
 
 For a transient server error, retry once App Server is available. Start each
 new assignment with its own exact `AWM-DISPATCH/1 <dispatchId>` line.
@@ -1414,12 +1424,48 @@ An abandoned run is terminal: it never completes a seal, the docs or retro phase
 
 Known limit: a worktree moved by hand, pruned, and holding no local cycle state cannot be told apart from a deleted one. If it reappears, its run stays abandoned.
 
+### Managed Codex review in Cloud
+
+When the host does not expose either thread to App Server, a controller can
+explicitly reserve and launch a fresh, independent reviewer. Requires POSIX,
+a bound run, a native-dispatch compact plan, a trusted Codex binary on PATH,
+a login and network access to the model. Check these prerequisites before
+spending a round. Use the built CLI from the candidate during development.
+
+```sh
+awm cycle reserve --managed --provider codex --session "$CODEX_THREAD_ID" \
+  --run "$run" --plan "$plan" --scope S1 --phase build --role specification \
+  --implementer parent --round 1
+# Set dispatch to the returned dispatchId. Only this explicit call starts a model.
+awm cycle review --run "$run" --dispatch "$dispatch" --parent-thread "$CODEX_THREAD_ID"
+awm cycle verdict --run "$run" --dispatch "$dispatch"
+```
+
+Declare the actual implementers. Use separate reservations for specification
+and code-quality on a slice. QA uses `--scope branch --phase qa` with
+`--role fidelity` or `--role quality-lens --lens <lens>` for each required
+lens. Do not substitute this command for implementation, design reviews,
+routed jobs or the other QA obligations.
+
+The controller builds the capsule and supplies the prompt directly to a
+fresh ephemeral read-only Codex process, using its default model. It consumes
+only that process's single completed turn. The process is limited to ten
+minutes and 4 MiB of events. Access failures, incomplete turns and ambiguous
+output cannot issue a clean receipt. Assurance remains local-bound. No
+transcript import, manual verdict or automatic fallback is supported.
+
+A reservation pays for at most one launch. Reading the verdict never launches
+a model. If interrupted after launch, check the cause before reserving a new
+round. Use the same obligation and a higher round. A clean return applies to
+that obligation and candidate only. The normal independent reviews, sensors
+and `cycle seal` gates still apply.
+
 ### `awm cycle reserve`
 
 ```
 awm cycle reserve --run <id> --scope <id> [--kind implementation|review] [--provider claude-code|codex|cursor]
                   [--session <id>] [--phase <phase>] [--role <role>] [--lens <lens>] [--round <n>]
-                  [--implementer parent|<dispatchId>] [--plan <path>] [--requested-model <id>]
+                  [--implementer parent|<dispatchId>] [--plan <path>] [--requested-model <id>] [--managed]
 ```
 
 The default kind is `review`, which requires `--phase`, `--role` and at least
@@ -1428,7 +1474,7 @@ branch`; only that scope, with `--phase qa`, covers a QA track at the
 [seal](#awm-cycle-seal). `--session` defaults to `CLAUDE_CODE_SESSION_ID`; pass it
 on other hosts. The output carries `dispatchId`, `header`
 (`AWM-DISPATCH/1 <dispatchId>`) and `capture` (`installed`, `missing`,
-`on-collection` or `unknown`: whether the host hook that collects the verdict is
+`on-collection`, `managed` or `unknown`: whether the host hook that collects the verdict is
 there). The header must be the first line of the delegated prompt, and the
 reviewer's final message ends with one line:
 

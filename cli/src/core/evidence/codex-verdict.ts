@@ -38,9 +38,11 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     if (!reservedIn(record, parentThreadId)) {
         return { ...consumeVerdict(cwd, runId, dispatchId), acceptedAsVerdict: false, reason: 'foreign-session' };
     }
+    if (record.managed) return { ...consumeVerdict(cwd, runId, dispatchId), next: record.managed === 'ready'
+        ? 'Run cycle review for this managed reservation.' : 'Await the running review. If it failed, reserve a new round.' };
     let found: CodexDispatchReturn;
     try {
-        found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId });
+        found = await queryCodexDispatchReturn({ ...server, parentThreadId, dispatchId, taskName: record.taskName, implementation: record.kind === 'implementation' });
     } catch {
         throw new AuditError('io', 'the Codex app-server could not be read; collect again once it is available');
     }
@@ -57,5 +59,5 @@ export async function collectCodexVerdict(cwd: string, runId: string, dispatchId
     if (found.status === 'ambiguous') return { ...current, reason: 'codex-link-ambiguous',
         next: 'Conflicting dispatch evidence. Reserve a new round with a fresh child.' };
     return { ...current, reason: 'codex-link-missing',
-        next: 'Check the original Codex home and parent history, then collect again. If unavailable, reserve a fresh round.' };
+        next: 'Check the original Codex home and parent history, then collect again. For encrypted or large histories use a fresh taskName reservation. For inaccessible threads use cycle reserve --managed.' };
 }

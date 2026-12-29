@@ -141,6 +141,9 @@ export function settleReturn(cwd: string, runId: string, observation: ReturnObse
             if (record.provider !== observation.provider || record.session !== sessionRef(observation.provider, observation.sessionId)) {
                 return untouched(refusal(dispatchId, 'foreign-session'));
             }
+            if (record.managed !== undefined ? record.managed !== 'started' || observation.source !== 'codex-exec' : observation.source === 'codex-exec') {
+                return untouched(refusal(dispatchId, 'foreign-transport'));
+            }
             if (owner.state !== 'bound') return untouched(refusal(dispatchId, 'run-not-bound'));
             assertRootPresent(owner.root);
             const persist = (result: Settled): Settled => { assertHeld(); saveRecord(directory, record); return result; };

@@ -1,5 +1,5 @@
-// Codex multi_agent_v2 omits the task from thread/read. Only the parent's local
-// function call ties an exact dispatch header to a started activity in that turn.
+// V2 can encrypt the task. A fresh transport nonce is visible on both
+// sides of the native spawn. Older clients need the local cleartext call.
 import { dispatchIdOf } from '../evidence/native-verdict';
 import { providerConfigHome } from '../paths';
 import { parseJsonNoDuplicate } from '../plan/json';
@@ -10,7 +10,7 @@ type Turn = Row & { id: string; items: Row[] };
 type Spawn = { id: string; turnId: string };
 export type DispatchLink =
     | { status: 'ambiguous' | 'unlinked' }
-    | { status: 'linked'; childThreadId: string; spawned: boolean; rootTurnId?: string };
+    | { status: 'linked'; childThreadId: string; spawned: boolean; rootTurnId?: string; agentPath?: string };
 
 function row(value: unknown): Row {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid rollout record');
@@ -56,14 +56,33 @@ function findSpawn(file: string, parent: string, dispatch: string): Spawn | 'amb
 }
 
 export function linkStartedActivity(file: unknown, turns: Turn[], parent: string, dispatch: string,
-    legacy: DispatchLink, assignments: Row[]): DispatchLink {
+    legacy: DispatchLink, assignments: Row[], taskName?: string): DispatchLink {
     const starts = turns.flatMap(turn => turn.items
         .filter(item => item.type === 'subAgentActivity' && item.kind === 'started')
         .map(item => ({ turn, item })));
     if (!starts.length || legacy.status === 'ambiguous') return legacy;
     const missing = { status: 'unlinked' } as const;
-    if (typeof file !== 'string') return missing;
     try {
+        // This nonce is NOT the dispatch UUID. An agent cannot derive the
+        // required verdict header from its path. Never choose among matches.
+        if (taskName) {
+            const marked = starts.filter(({ item }) => typeof item.agentPath === 'string' && item.agentPath.endsWith('/' + taskName));
+            if (marked.length > 1) return { status: 'ambiguous' };
+            if (marked.length === 1) {
+                const { turn, item } = marked[0];
+                const agentPath = id(item.agentPath);
+                const childThreadId = id(item.agentThreadId);
+                const call = id(item.id);
+                if (!/^\/root\/(?:[a-z0-9_]+\/)*awm_[a-f0-9]{32}$/.test(agentPath)
+                    || childThreadId === parent || turns.some(t => t.itemsView !== 'full')) return missing;
+                if (legacy.status === 'linked' || assignments.some(a => a.id === call)
+                    || starts.some(other => other.item !== item && (other.item.agentThreadId === childThreadId || other.item.id === call))) {
+                    return { status: 'ambiguous' };
+                }
+                return { status: 'linked', childThreadId, spawned: true, rootTurnId: id(turn.rootTurnId ?? turn.id), agentPath };
+            }
+        }
+        if (typeof file !== 'string') return missing;
         const spawn = findSpawn(file, parent, dispatch);
         if (!spawn) {
             if (legacy.status === 'linked') {
@@ -83,6 +102,7 @@ export function linkStartedActivity(file: unknown, turns: Turn[], parent: string
         if (matches.length > 1) return { status: 'ambiguous' };
         if (!matches.length) return missing;
         const { turn, item } = matches[0];
+        if (typeof item.agentPath === 'string' && /\/awm_[a-f0-9]{32}$/.test(item.agentPath)) return { status: 'ambiguous' };
         if (turn.id !== spawn.turnId || turn.itemsView !== 'full') return missing;
         const childThreadId = id(item.agentThreadId);
         if (childThreadId === parent) return missing;

@@ -23,7 +23,7 @@ export const MAX_DISPATCHES = 512;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export type DispatchKind = 'implementation' | 'review';
-export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-thread-read' | 'cursor-subagent-stop';
+export type ReturnSource = 'claude-subagent-stop' | 'claude-handback' | 'codex-thread-read' | 'codex-exec' | 'cursor-subagent-stop';
 export type DispatchState = 'reserved' | 'implementer-registered' | 'presence-only' | 'pending' | 'accredited' | 'rejected' | 'invalidated' | 'interrupted';
 
 /** Transcript de Cursor aún sin final: ruta privada y prefijo ya verificado. Se borra al resolver. */
@@ -46,6 +46,8 @@ export interface DispatchRecord {
     /** El plan de la cápsula que el CLI entregó a esta reserva (`capsule --dispatch`): el sello exige que sea el suyo. */
     capsulePlan?: DeliveredPlan | null;
     implementers: string[];
+    taskName?: string;
+    managed?: 'ready' | 'started';
     createdAt: string;
     identity: string | null; physical: string | null;
     state: DispatchState; reason: string | null; fingerprint: string | null; receiptDigest: string | null;
@@ -82,6 +84,10 @@ function parseRecord(content: Buffer, runId: string): DispatchRecord {
     try { raw = parseJsonNoDuplicate(content.toString('utf8')); } catch { raw = null; }
     const record = raw as DispatchRecord | null;
     if (!record || typeof record !== 'object' || record.schema !== DISPATCH_SCHEMA || record.runId !== runId || !UUID.test(record.dispatchId)
+        || (record.taskName !== undefined && (record.provider !== 'codex' || record.managed !== undefined
+            || typeof record.taskName !== 'string' || !/^awm_[a-f0-9]{32}$/.test(record.taskName)))
+        || (record.managed !== undefined && ((record.managed !== 'ready' && record.managed !== 'started')
+            || record.provider !== 'codex' || record.kind !== 'review' || typeof record.planRef !== 'string'))
         || !Array.isArray(record.implementers) || !Array.isArray(record.findingIds)) {
         throw new AuditError('invalid-state', 'a dispatch record is not valid');
     }
