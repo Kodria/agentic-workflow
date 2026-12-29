@@ -192,6 +192,17 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         expect((await collect(r, parent, childWith(r))).status).toBe('accredited');
     });
 
+    test('a corrupted missing-channel response cannot authorize a later declaration', async () => {
+        const r = review();
+        const lost = serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded'");
+        const read = (script: string) => collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT,
+            { command: process.execPath, args: ['-e', script], timeoutMs: 10000 });
+        const broken = lost.replace("JSON.stringify({ id: request.id, ...body })", "JSON.stringify({ id: request.id, ...body }) + (request.id === 2 ? String.fromCharCode(11) : '')");
+        await expect(read(broken)).rejects.toMatchObject({ code: 'io', message: expect.stringContaining('codex-read-incomplete') });
+        expect(await read(lost)).toMatchObject({ reason: 'codex-read-incomplete', acceptedAsVerdict: false });
+        expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+    });
+
     test('only a missing parent channel permits a declared return, never an unreadable child', async () => {
         const r = review();
         const offline = (threads: Record<string, unknown>) => ({
@@ -235,6 +246,65 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         };
         const child = (r: Reserved, id = 'child-1', status = 'completed', rootTurnId = 'p1') =>
             thread(id, PARENT, [{ ...turn('t1', [agentItem(block(r.dispatchId))], status), rootTurnId }]);
+
+        // Generate the history in the server, never in argv or the Jest worker.
+        function padded(threads: Record<string, unknown>, mib: number) {
+            const script = serverScript(threads).replace("process.stdout.write(JSON.stringify({ id: request.id, ...body }) + '\\n')", `{
+                const [head, tail] = JSON.stringify({ id: request.id, ...body }).split('HISTORY_HERE');
+                process.stdout.write(head);
+                if (tail !== undefined) {
+                    const part = 'x'.repeat(65536);
+                    for (let n = 0; n < ${mib} * 16; n++) process.stdout.write(part);
+                    process.stdout.write(tail);
+                }
+                process.stdout.write('\\n');
+            }`);
+            expect(script).toContain("split('HISTORY_HERE')");
+            return { command: process.execPath, args: ['-e', script], timeoutMs: 30000 };
+        }
+
+        test.each([1, 64, 128])('reads the original V2 verdict across a %i MiB parent', async mib => {
+            const r = review() as Reserved & { taskName: string };
+            const agentPath = '/root/' + r.taskName;
+            const history = { type: 'agentMessage', text: 'HISTORY_HERE' };
+            const c = child(r);
+            Object.assign(c.thread, { source: { subAgent: { thread_spawn: { parent_thread_id: PARENT, agent_path: agentPath } } } });
+            const server = padded({ [PARENT]: parentWith(history, { ...start(), agentPath }), 'child-1': c }, mib);
+            expect(await collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, server))
+                .toMatchObject({ status: 'accredited', assurance: 'local-bound', result: 'clean' });
+        }, 45000);
+
+        it('rejects a competing assignment beyond the old cap instead of trusting the prefix', async () => {
+            const r = review();
+            const server = padded({ [PARENT]: parentWith(spawned(r.header, ['child-1']),
+                { type: 'commandExecution', aggregatedOutput: 'HISTORY_HERE' }, spawned(r.header, ['child-2'])),
+            'child-1': childWith(r) }, 33);
+            expect(await collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, server))
+                .toMatchObject({ reason: 'codex-link-ambiguous', acceptedAsVerdict: false });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        });
+
+        it('streams child tool output and preserves the complete verdict including contradictory text', async () => {
+            const r = review();
+            const server = padded({ [PARENT]: parentWith(spawned(r.header, ['child-1'])),
+                'child-1': childWith(r, [{ type: 'commandExecution', aggregatedOutput: 'HISTORY_HERE' },
+                    agentItem('verdict: issues\n' + block(r.dispatchId))]) }, 34);
+            expect(await collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, server))
+                .toMatchObject({ reason: 'contradiction', acceptedAsVerdict: false });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+        });
+
+        it('keeps a resource refusal distinct from a missing channel and permits native retry', async () => {
+            const r = review();
+            const p = parentWith(spawned(r.header, ['child-1']));
+            const server = padded({ [PARENT]: p, 'child-1': childWith(r, [agentItem('HISTORY_HERE')]) }, 9);
+            const attempt = (query: typeof server) => collectCodexVerdict(repo.root, repo.runId, r.dispatchId, PARENT, query);
+            await expect(attempt(server)).rejects.toMatchObject({ code: 'limit-exceeded', message: expect.stringContaining('codex-read-limit') });
+            expect(receiptsAt(repo.root, repo.runId)).toEqual([]);
+            const lost = serverScript({}).replace("code: -1, message: 'unknown thread'", "code: -32600, message: 'thread not loaded'");
+            expect(await attempt({ ...server, args: ['-e', lost] })).toMatchObject({ reason: 'codex-read-limit', acceptedAsVerdict: false });
+            expect((await collect(r, p, childWith(r))).status).toBe('accredited');
+        });
 
         it('binds encrypted tasks without a readable rollout only through both native threads and the independent verdict ID', async () => {
             const r = review() as Reserved & { taskName: string };
@@ -514,7 +584,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         const reserved = review();
         const broken = { command: process.execPath, args: ['-e', "process.stdin.once('data', () => process.stdout.write('PRIVATE-REVIEW-TEXT\\n'))"], timeoutMs: 10000 };
         await expect(collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, PARENT, broken))
-            .rejects.toMatchObject({ code: 'io', message: 'the Codex app-server could not be read; collect again once it is available' });
+            .rejects.toMatchObject({ code: 'io', message: 'codex-read-incomplete: the Codex app-server could not be read; collect again once it is available' });
         await expect(collectCodexVerdict(repo.root, repo.runId, reserved.dispatchId, PARENT, { ...broken, command: path.join(repo.home, 'no-such-codex'), args: [] }))
             .rejects.toMatchObject({ code: 'io' });
         expect(verdictOf(repo.root, repo.runId, reserved.dispatchId)).toMatchObject({ status: 'reserved' });

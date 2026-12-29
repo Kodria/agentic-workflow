@@ -1314,8 +1314,23 @@ The opaque transport nonce is independent of the dispatch UUID. App Server
 must show exactly one matching start and the same spawn path and parent on
 the receiving thread. AWM checks the full views and root turn. The child's
 verdict must independently match the dispatch UUID. This works with encrypted
-messages and does not open the private rollout (App Server responses are
-still bounded to 32 MiB).
+messages and does not open the private rollout.
+
+The dispatch reader processes UTF-8 JSONL incrementally. It reads the entire
+parent before selecting a child, including any conflicting calls at the end.
+It retains the fields used for linkage, the first 128 characters of legacy
+assignment prompts (more than the full dispatch header), and the child
+fields used to check the original prompt, answer, and turn. Large parent
+messages and tool output are discarded during parsing. The client still
+requests full views in one snapshot per thread. Paging by turn would not
+bound a single oversized turn and would require a consistent snapshot
+across pages. App Server itself may still load the full history.
+
+The 30-second query budget covers initialization and both threads. A separate
+512 MiB wire budget limits total work. Each message is limited to 96 levels,
+1,024 code units per key, 128 characters per numeric field, 300,000 retained
+values and 8 Mi UTF-16 code units of retained text. Existing limits on turns,
+items and verdicts still apply. No transcript is written to disk by the reader.
 
 For earlier V2 calls without the nonce, it matches the exact first line of the original `collaboration.spawn_agent`
 message to a unique start by call ID and parent turn. It checks the child's
@@ -1330,6 +1345,14 @@ its history to a local App Server.
 
 For an open reservation, check `acceptedAsVerdict`, `reason` and `next`:
 
+- `codex-read-limit` (limit-exceeded) — a resource bound was reached. The
+  message identifies the bound. Keep the reservation and retry native
+  collection when the complete response can be read.
+- `codex-read-incomplete` (io) — an invalid, interrupted or timed-out read.
+  Check App Server availability and retry the same dispatch. Neither this nor
+  a resource limit permits declaration, even if the channel later disappears.
+- `contradiction` — the returned body disagrees with the terminal verdict.
+  Resolve the conflict before approval. A declaration cannot override it.
 - `codex-turn-pending` — wait and run the same command again.
 - `codex-link-missing` — check the original session and local history, then
   retry the same reservation. If the evidence cannot be recovered, reserve
