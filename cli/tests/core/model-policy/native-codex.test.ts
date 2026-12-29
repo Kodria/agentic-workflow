@@ -235,6 +235,9 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
             expect(await attempt(parent([event, call('Other')]))).toMatchObject(ambiguous);
             expect(await attempt(parent([event, call(r.header, 'other')]))).toMatchObject(ambiguous);
             expect(await attempt(parent([event], [start(), start('other')]))).toMatchObject(ambiguous);
+            const foreign = 'AWM-DISPATCH/1 0b8f6f55-6a43-4f7a-9f55-1c6a0f9a2a11';
+            expect(await attempt(parent([call(foreign)], [start(), spawned(r.header, ['child-1'])]))).toMatchObject(ambiguous);
+            expect(await attempt(parent([event], [start(), spawned(foreign, ['child-1'])]))).toMatchObject(ambiguous);
             expect(await attempt(parent([event], [start(), spawned(r.header, ['other'])]))).toMatchObject(ambiguous);
             expect(await attempt(parent([event]), child(r, 'child-1', 'completed', 'other'))).toMatchObject(missing);
             const later = child(r);

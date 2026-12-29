@@ -213,13 +213,26 @@ export function linkCodexDispatch(value: unknown, parentThreadId: string, dispat
     const thread = record(record(value, 'Codex thread/read response').thread, 'Codex parent thread');
     if (thread.id !== parentThreadId) throw new Error('Codex parent thread id mismatch');
     const turns = turnsOf(thread);
-    const legacy = linkLegacyCalls(turns.flatMap(turn => turn.items), parentThreadId, dispatchId);
-    return linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy);
+    const items = turns.flatMap(turn => turn.items);
+    const assignments = items.filter(item => item.type === 'collabAgentToolCall'
+        && (item.tool === 'spawnAgent' || item.tool === 'sendInput')
+        && item.status === 'completed' && item.senderThreadId === parentThreadId);
+    const legacy = linkLegacyCalls(assignments, parentThreadId, dispatchId);
+    const link = linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy);
+    if (link.status !== 'linked') return link;
+    // Check the receiver in both formats, even when the competing header
+    // belongs to another reservation and was filtered out of the lookup.
+    for (const call of assignments) {
+        const other = dispatchIdOf(call.prompt);
+        if (other && other !== dispatchId && Array.isArray(call.receiverThreadIds) && call.receiverThreadIds.includes(link.childThreadId)) {
+            return { status: 'ambiguous' };
+        }
+    }
+    return link;
 }
 
 function linkLegacyCalls(items: Row[], parentThreadId: string, dispatchId: string): DispatchLink {
-    const calls = items.filter((item) => item.type === 'collabAgentToolCall'
-        && item.status === 'completed' && item.senderThreadId === parentThreadId && dispatchIdOf(item.prompt) === dispatchId);
+    const calls = items.filter(item => dispatchIdOf(item.prompt) === dispatchId);
     if (calls.length === 0) return { status: 'unlinked' };
     const receivers = new Set<unknown>();
     for (const call of calls) {

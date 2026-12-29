@@ -64,7 +64,12 @@ export function linkStartedActivity(file: unknown, turns: Turn[], parent: string
     if (typeof file !== 'string') return missing;
     try {
         const spawn = findSpawn(file, parent, dispatch);
-        if (!spawn) return legacy;
+        if (!spawn) {
+            if (legacy.status === 'linked' && starts.some(({ item }) => item.agentThreadId === legacy.childThreadId)) {
+                return { status: 'ambiguous' };
+            }
+            return legacy;
+        }
         if (spawn === 'ambiguous' || legacy.status === 'linked') return { status: 'ambiguous' };
         const matches = starts.filter(({ item }) => item.id === spawn.id);
         if (matches.length > 1) return { status: 'ambiguous' };
