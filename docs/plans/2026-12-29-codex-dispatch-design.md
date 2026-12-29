@@ -1,0 +1,19 @@
+# #260 · Recuperación local de encargos Codex
+
+## Contrato de acreditación
+
+- RF-1.1 Cuando el padre registra una llamada nativa única con la cabecera exacta de la reserva y una actividad de inicio con el mismo ID de llamada y turno, AWM debe consultar exclusivamente ese hijo. Conservar el formato anterior. Hoy una actividad sin prompt deja la reserva en `reserved` aunque el hijo haya terminado.
+- RF-1.2 Si la procedencia es incompleta, contradictoria o ambigua, AWM debe abstenerse de acreditar. Exigir el padre y el hijo correctos, el turno de origen inequívoco, independencia y un dictamen de esa reserva. Rechazar el uso repetido del mismo turno para otra reserva. Una implementación identifica al autor y nunca cuenta como dictamen.
+- RF-1.3 Si el encargo sigue abierto, `cycle verdict --parent-thread` debe distinguir espera, vínculo ausente y ambigüedad, con causa y acción. Conservar el estado durable para poder reconsultar sin repetir el trabajo.
+- RNF-1.1 Si el historial no está en el árbol local de sesiones, es ilegible, incompleto, inseguro o excede los límites, no usarlo. No persistir texto, rutas ni errores del proveedor en el resultado.
+- RF-1.4 Cuando el ciclo exige revisiones, solo sus dictámenes válidos pueden satisfacer esas obligaciones. El sello conserva sus demás requisitos.
+
+## Decisión
+
+El propietario eligió recuperar evidencia nativa existente. En Codex 0.180.0 y 0.172.0-alpha.2 con multi_agent_v2, App Server conserva el inicio sin el prompt. El registro local del padre contiene la llamada. El nombre y el resultado de la herramienta no identifican al receptor. No instalar hooks, invocar modelos ni aceptar declaraciones.
+
+Usar la ruta que devuelve thread/read para el padre reservado dentro de CODEX_HOME/sessions. Reutilizar el lector seguro de selección de modelos. Verificar session_meta, arguments.message de collaboration.spawn_agent y su call_id contra subAgentActivity.started del mismo turno. Una sola asociación autoriza consultar al hijo. No mezclar asignaciones contradictorias. Procesar solo evidencia local acotada en memoria. Conservar el contrato local-bound y la liquidación común por identidad, candidato y turno. No extender el formato privado a otros proveedores.
+
+## Recuperación de ciclos abiertos
+
+Repetir `awm cycle verdict --run <runId> --dispatch <dispatchId> --parent-thread <parentThreadId>` desde el mismo checkout, con el hogar original de Codex. Si continúa trabajando, esperar. Si faltan datos, comprobar disponibilidad y sincronización local antes de reconsultar. Si la evidencia se perdió o es ambigua, reservar una nueva revisión con agente nuevo y cabecera propia. Nunca editar recibos, reutilizar un turno ni sellar por la sola respuesta. Un fallo de lectura de App Server se reintenta cuando esté disponible.
