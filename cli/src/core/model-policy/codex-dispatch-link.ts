@@ -55,7 +55,8 @@ function findSpawn(file: string, parent: string, dispatch: string): Spawn | 'amb
     return found;
 }
 
-export function linkStartedActivity(file: unknown, turns: Turn[], parent: string, dispatch: string, legacy: DispatchLink): DispatchLink {
+export function linkStartedActivity(file: unknown, turns: Turn[], parent: string, dispatch: string,
+    legacy: DispatchLink, assignments: Row[]): DispatchLink {
     const starts = turns.flatMap(turn => turn.items
         .filter(item => item.type === 'subAgentActivity' && item.kind === 'started')
         .map(item => ({ turn, item })));
@@ -65,12 +66,19 @@ export function linkStartedActivity(file: unknown, turns: Turn[], parent: string
     try {
         const spawn = findSpawn(file, parent, dispatch);
         if (!spawn) {
-            if (legacy.status === 'linked' && starts.some(({ item }) => item.agentThreadId === legacy.childThreadId)) {
-                return { status: 'ambiguous' };
+            if (legacy.status === 'linked') {
+                const ids = new Set(assignments.filter(call => dispatchIdOf(call.prompt) === dispatch).map(call => call.id));
+                if (starts.some(({ item }) => item.agentThreadId === legacy.childThreadId || ids.has(item.id))) {
+                    return { status: 'ambiguous' };
+                }
             }
             return legacy;
         }
-        if (spawn === 'ambiguous' || legacy.status === 'linked') return { status: 'ambiguous' };
+        // A call ID identifies one assignment. A second representation cannot
+        // independently claim that ID, even for another receiver or dispatch.
+        if (spawn === 'ambiguous' || legacy.status === 'linked' || assignments.some(call => call.id === spawn.id)) {
+            return { status: 'ambiguous' };
+        }
         const matches = starts.filter(({ item }) => item.id === spawn.id);
         if (matches.length > 1) return { status: 'ambiguous' };
         if (!matches.length) return missing;

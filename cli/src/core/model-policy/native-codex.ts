@@ -218,7 +218,7 @@ export function linkCodexDispatch(value: unknown, parentThreadId: string, dispat
         && (item.tool === 'spawnAgent' || item.tool === 'sendInput')
         && item.status === 'completed' && item.senderThreadId === parentThreadId);
     const legacy = linkLegacyCalls(assignments, parentThreadId, dispatchId);
-    const link = linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy);
+    const link = linkStartedActivity(thread.path, turns, parentThreadId, dispatchId, legacy, assignments);
     if (link.status !== 'linked') return link;
     // Check the receiver in both formats, even when the competing header
     // belongs to another reservation and was filtered out of the lookup.
