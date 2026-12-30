@@ -322,11 +322,12 @@ export function sameReservations(records: readonly DispatchRecord[], ext: Extern
 export function slicesReviewed(root: string, ext: ExternalPlan, records: readonly DispatchRecord[], ids: string[]): boolean {
     const builds = latestByObligation(records.filter(record => record.kind === 'review' && record.phase === 'build'));
     const implementers = new Set(records.flatMap(record => record.implementers));
-    const latest = builds.reduce((time, r) => ids.includes(r.scope) && r.createdAt > time ? r.createdAt : time, '');
+    const branchQA = records.filter(r => r.kind === 'review' && r.phase === 'qa' && r.scope === BRANCH_SCOPE);
+    const latest = branchQA.concat(builds.filter(r => ids.includes(r.scope))).reduce((time, r) => r.createdAt > time ? r.createdAt : time, '');
     return sliceOrder(builds) === null && ids.every(id => {
         const pair = builds.filter(record => record.scope === id);
         if (!['specification', 'code-quality'].every(role => pair.some(record => record.role === role))) return false;
-        // Earlier pairs cover their own slice. Only the last pair can vouch for today's tree.
+        // Once branch QA starts, its own verdicts govern corrections. Sealing still checks the current candidate.
         const historical = pair.every(record => record.createdAt < latest);
         return pair.every(record => {
             if (!hasVerdict(record) || record.result !== 'clean' || !record.identity || implementers.has(record.identity)

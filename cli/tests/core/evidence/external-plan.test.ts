@@ -1,3 +1,4 @@
+import { symlinkTest } from '../../helpers/platform';
 import fs from 'fs';
 import { spawnSync } from 'child_process';
 import { resumeRun } from '../../../src/core/audit/binding';
@@ -56,6 +57,18 @@ describe('external approval', () => {
             expect(runCli(['cycle','import-plan','--run',repo.runId,'--ref','--digest','x'],repo.root,JSON.stringify(pkg)).status).not.toBe(0);
         } finally {repo.cleanup();}
     });
+    symlinkTest('refuses linked state when an external binding already exists', () => {
+        const repo = makeNativeRepo({negotiated:true, branch:'feature'});
+        try {
+            const { root, runId } = repo;
+            repo.commit({'src/dep.ts': PLAN_FILES['src/dep.ts'], 'docs/history/unrelated-history.md':'unrelated history'}, 'feat: sources');
+            importPackage(root, runId, 'feature', previewPackage(pkg).bundleDigest, pkg);
+            const state = path.join(root, '.awm');
+            fs.renameSync(state, path.join(root, 'moved'));
+            fs.symlinkSync('moved', state, 'dir');
+            expect(() => loadExternal(root, runId)).toThrow(expect.objectContaining({code:'unsafe-path'}));
+        } finally { repo.cleanup(); }
+    });
     it('binds idempotently, checks version and never falls back to a local namesake', () => {
         const repo = makeNativeRepo({negotiated:true, branch:'feature'});
         try {
@@ -67,9 +80,10 @@ describe('external approval', () => {
             expect(() => importPackage(root,runId,'sk-private',bundleDigest,pkg)).toThrow();
             const cli = runCli(['cycle','import-plan','--run',runId,'--ref','helix:p@1','--digest',bundleDigest],root,JSON.stringify(pkg));
             expect(cli.status).toBe(0);
+            const {planPath} = JSON.parse(cli.stdout);
+            expect(JSON.parse(runCli(['cycle','resume','--run',runId,'--status-only'],root).stdout)).toMatchObject({planPath,bundleDigest});
             const ext = bind(bundleDigest);
             expect(JSON.parse(cli.stdout)).toMatchObject({runId,planPath:ext.planPath,bundleDigest});
-            expect(JSON.parse(runCli(['cycle','resume','--run',runId,'--status-only'],root).stdout)).toMatchObject({planPath:ext.planPath});
             const link = path.join(root,'copy');
             fs.linkSync(path.join(root,ext.documents.get(doc.path)!.path),link);
             try { expect(() => bind(bundleDigest)).toThrow(); } finally { fs.unlinkSync(link); }

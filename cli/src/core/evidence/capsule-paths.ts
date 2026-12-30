@@ -65,7 +65,7 @@ export function roleAccess(root: string, role: CapsuleRole, plan: VerifiedPlan, 
             return forms(file).every(permitted);
         },
         // Git no lista nada a través de un enlace: a lo que cambió le basta su propio nombre.
-        disclosed: (file) => allow.plan || permitted(file),
+        disclosed: (file) => allow.plan || granted.has(file) || !isWithin(file, planTree),
         local: (file) => forms(file).some((form) => isWithin(form, state)),
     };
 }

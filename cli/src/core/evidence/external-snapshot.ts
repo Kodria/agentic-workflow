@@ -77,7 +77,12 @@ export function loadExternal(root: string, runId: string): ExternalPlan | undefi
     const checkout = checkoutAt(root);
     const directory = runDir(checkout, runId);
     const anchor = readBounded(path.join(directory, 'external-binding'), 64);
-    const dir = cycleDir(root, runId, false);
+    let dir: string | null;
+    try { dir = cycleDir(root, runId, false); } catch (error) {
+        // Local capsules may ignore inaccessible state, but a bound snapshot must never fall back.
+        if (anchor === null && error instanceof AuditError && error.code === 'unsafe-path') return undefined;
+        throw error;
+    }
     if (!dir) { ensure(!anchor); return undefined; }
     const file = path.join(dir, 'external-plan.json');
     const data = readBounded(file, 2 * MAX_TEXT);

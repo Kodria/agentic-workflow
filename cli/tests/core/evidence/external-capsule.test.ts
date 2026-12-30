@@ -87,6 +87,21 @@ it('opens approved citations, partial warnings and repeated retrievals from inde
     } finally { docs.cleanup(); }
 }, 30000);
 
+it('discloses changed local namesakes without granting the external source', () => {
+    const repo = makeNativeRepo({ negotiated: true, beforeOpen: r => r.commit(kernel, 'project') });
+    try {
+        const {root, runId} = repo;
+        const ref = bind(root, runId, threeSlices(), design, approved);
+        repo.commit({ [design]: local }, 'docs: project change');
+        for (const request of [{role:'quality-lens', branch:true}, {role:'code-quality', slice:'S3'}] as const) {
+            const { capsule } = buildCapsule(root, runId, { ...request, retrieve: ['SRC-1'] });
+            expect(capsule).toContain('  ' + design);
+            expect(capsule).not.toContain(ref);
+            expect(capsule).not.toContain('UNRELATED PARAGRAPH');
+        }
+    } finally { repo.cleanup(); }
+});
+
 it('recovers an approved manifest ID outside the telemetry vocabulary and retains it on recall', () => {
     const repo = makeNativeRepo({ negotiated: true, beforeOpen: r => r.commit(kernel, 'project') });
     try {

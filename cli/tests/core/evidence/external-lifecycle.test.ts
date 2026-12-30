@@ -57,6 +57,25 @@ describe('external lifecycle', () => {
         expect(cycleStatus(root, runId).next).toBe('execution');
     });
 
+    it('resumes branch QA after a correction without repeating the last slice', () => {
+        const { root, runId } = repo;
+        const {planPath: planRef} = importPackage(root, runId, 'example', previewPackage(pkg).bundleDigest, pkg);
+        for (const scope of ['S1', 'S2']) {
+            repo.commit({[scope + '.ts']: 'export const n = 1;'}, 'feat: ' + scope);
+            for (const role of ['specification', 'code-quality']) accreditReview(root, runId, { role, scope, phase: 'build', planRef });
+        }
+        accreditReview(root, runId, {role: 'fidelity', planRef});
+        accreditReview(root, runId, {role: 'quality-lens', planRef, result: 'changes-requested'});
+        expect(cycleStatus(root, runId).next).toBe('qa');
+        repo.commit({'S2.ts': 'export const n = 2;'}, 'fix: QA finding');
+        expect(cycleStatus(root, runId).next).toBe('qa');
+        expect(runCli(['sensors', 'run'], root).status).toBe(0);
+        expect(sealCycle(root, runId).status).toBe('rejected');
+        for (const role of ['fidelity', 'quality-lens']) accreditReview(root, runId, {role, round: 2, planRef});
+        expect(cycleStatus(root, runId).next).toBe('qa');
+        expect(sealCycle(root, runId).status).toBe('sealed');
+    }, 60000);
+
     it('publishes the descriptor only after recording the binding and allows retry', () => {
         const { root, runId } = repo;
         const bind = () => importPackage(root, runId, 'example', previewPackage(pkg).bundleDigest, pkg);
