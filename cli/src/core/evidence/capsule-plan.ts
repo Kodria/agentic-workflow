@@ -6,25 +6,31 @@ import path from 'path';
 import { readRun } from '../audit/read';
 import { AuditError } from '../audit/schema';
 import type { PlanSlice, PlanSource, PlanValidationReport, SupportedPlanManifest } from '../plan/types';
-import { validatePlanFile, verifiedPlanSnapshot, withoutFencedCode } from '../plan/validate';
+import { validateExternalSnapshot, validatePlanFile, verifiedPlanSnapshot, withoutFencedCode } from '../plan/validate';
 import { clauseOf, type SourceDocument } from './capsule-clauses';
 import { readText } from './capsule-files';
 import { line, usage } from './capsule-request';
 import { indented } from './capsule-text';
+import { externalRunId, loadExternal, type ExternalPlan } from './external-snapshot';
 import type { Bound } from './dispatch-record';
 
-export interface VerifiedPlan { path: string; text: string; manifest: SupportedPlanManifest; planDigest: string; executionDigest: string; }
+export interface VerifiedPlan { external?: ExternalPlan; path: string; text: string; manifest: SupportedPlanManifest; planDigest: string; executionDigest: string; }
 
 export function verifiedPlan(run: Bound, runId: string, declared: string | undefined): VerifiedPlan {
-    const planned = declared ?? [...readRun(run.root, runId).events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
+    const external = loadExternal(run.root, runId);
+    const planned = declared ?? external?.planPath ?? [...readRun(run.root, runId).events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
     if (planned === undefined) throw usage('--plan is required: the run has no bound plan');
-    const report: PlanValidationReport = validatePlanFile(line(planned, '--plan'), run.root);
+    const relative = path.relative(run.root, path.resolve(run.root, line(planned, '--plan'))).replace(/\\/g, '/');
+    if (external ? relative !== external.planPath : externalRunId(relative) !== undefined || planned.startsWith('external:')) {
+        throw new AuditError('invalid-state', 'recover the approved external plan for this run before dispatching');
+    }
+    const report: PlanValidationReport = external ? validateExternalSnapshot(run.root, external) : validatePlanFile(planned, run.root);
     if (report.state !== 'valid') {
         const codes = report.state === 'migration-required' ? report.reason : report.diagnostics.map((diagnostic) => diagnostic.code).join(', ');
         throw new AuditError('invalid-state', `the plan is not valid (${codes}): fix the plan before dispatching`);
     }
     return {
-        path: path.relative(run.root, path.resolve(run.root, planned)).replace(/\\/g, '/'),
+        path: relative, external,
         text: verifiedPlanSnapshot(report), manifest: report.manifest, planDigest: report.planDigest, executionDigest: report.executionDigest!,
     };
 }
@@ -50,6 +56,10 @@ function subsection(plan: VerifiedPlan, slice: PlanSlice, name: string): string 
 
 const TEXT_DOCUMENT = /\.(?:md|mdx|markdown|txt)$/i;
 
+// Los permisos y las menciones parciales se resuelven por nombre lógico. Solo la cita usa la ruta privada.
+const sourceText = (root: string, plan: VerifiedPlan, file: string): string =>
+    plan.external?.documents.get(file)?.text ?? readText(path.join(root, file)) ?? '';
+
 interface Clauses { lines: string[]; unresolved: boolean; partialIn: string[]; }
 
 /**
@@ -60,7 +70,7 @@ interface Clauses { lines: string[]; unresolved: boolean; partialIn: string[]; }
 function clausesOf(root: string, plan: VerifiedPlan, ids: readonly string[]): Clauses {
     const documents: SourceDocument[] = [...new Set(plan.manifest.sources.map((source) => source.path))]
         .filter((file) => file !== plan.path && TEXT_DOCUMENT.test(file))
-        .map((file) => ({ path: file, text: readText(path.join(root, file)) ?? '' }));
+        .map((file) => ({ path: file, text: sourceText(root, plan, file) }));
     const result: Clauses = { lines: [], unresolved: false, partialIn: [] };
     for (const id of ids) {
         const { blocks, partialIn } = clauseOf(id, documents);
@@ -70,10 +80,10 @@ function clausesOf(root: string, plan: VerifiedPlan, ids: readonly string[]): Cl
             for (const block of blocks) {
                 const [first, ...rest] = block.lines;
                 // Las continuaciones van sangradas: ninguna puede pasar por un campo de la cápsula.
-                result.lines.push(`    ${block.path} | ${first.trim()}`, ...rest.map((row) => `      ${row}`));
+                result.lines.push(`    ${sourcePath(plan, block.path)} | ${first.trim()}`, ...rest.map((row) => `      ${row}`));
             }
         }
-        if (partialIn.length > 0) result.lines.push(`  ${id} | partial: also named outside these clauses in ${partialIn.join(', ')}; read the source`);
+        if (partialIn.length > 0) result.lines.push(`  ${id} | partial: also named outside these clauses in ${partialIn.map((file) => sourcePath(plan, file)).join(', ')}; read the source`);
         result.unresolved = result.unresolved || blocks.length === 0 || partialIn.length > 0;
         result.partialIn.push(...partialIn);
     }
@@ -106,7 +116,8 @@ export function declaredSurfaces(plan: VerifiedPlan, slices: readonly PlanSlice[
 
 /** Un plan, por ser el de la ejecución, por su nombre o por llevar un manifiesto de slices. */
 export function isPlanFile(root: string, plan: VerifiedPlan, file: string): boolean {
-    return file === plan.path || file.endsWith('-plan.md') || /^<!-- AWM:COMPACT-SLICES:START v\d+ -->\s*$/m.test(readText(path.join(root, file)) ?? '');
+    return file === plan.path || file.endsWith('-plan.md') || /^<!-- AWM:COMPACT-SLICES:START v\d+ -->\s*$/m.test(sourceText(root, plan, file));
 }
 
-export const sourceLine = (source: PlanSource): string => `${source.id} | ${source.path} | ${source.locator}`;
+export const sourcePath = (plan: VerifiedPlan, file: string): string => plan.external?.documents.get(file)?.path ?? file;
+export const sourceLine = (plan: VerifiedPlan, source: PlanSource): string => `${source.id} | ${sourcePath(plan, source.path)} | ${source.locator}`;

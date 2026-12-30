@@ -5,16 +5,21 @@
 // estado las escribe el sello, no este lector. Ante la duda no se ejecuta nada.
 import fs from 'fs';
 import path from 'path';
-import { checkoutAt, cyclesDir, runDir } from '../audit/custody';
+import { checkoutAt, cyclesDir, lockedRun, runDir } from '../audit/custody';
 import { neverBound, readOwner, samePlace, type Checkout } from '../audit/owner';
 import { readRun } from '../audit/read';
 import { AuditError, isRunId } from '../audit/schema';
-import { safeDirectory } from '../audit/store';
+import { readBounded, safeDirectory } from '../audit/store';
 import { isRegularFileInside, type Listings } from '../changes/fs-safe';
 import { currentBranch, headSha, isAncestor, mergeBase, repoRoot, resolveBaseCommit, runGit } from '../changes/git';
-import { phaseIn, readApproval, readPhaseName, type Approval, type PhaseName } from './approval-record';
+import { phaseIn, readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type PhaseName } from './approval-record';
 import { keepsCandidate } from './delivery';
-import { markersIn } from './plan-markers';
+import { recordsOf, sameReservations, slicesReviewed } from './approval';
+import { loadExternal } from './external-snapshot';
+import { agreesWithSeal, externalCompleted, sameJournal } from './external-progress';
+import { readJournal } from '../journal/store';
+import { validateExternalSnapshot } from '../plan/validate';
+import { markerPhases, markersIn } from './plan-markers';
 
 export type FrozenState = 'sealing' | 'sealed' | 'closed' | 'legacy-complete' | 'recovery';
 /**
@@ -466,4 +471,66 @@ export function launchHold(cwd: string): Extract<PhaseReading, { frozen: true }>
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
     const phase = readPhaseState(cwd);
     return phase.frozen && !phase.unproven && phase.state !== 'closed' && phase.state !== 'legacy-complete' ? phase : null;
+}
+
+/** Consulta administrativa. No llama a resumeRun ni registra sesión, tampoco refresca retornos. */
+export function cycleStatus(cwd: string, runId: string) {
+    const checkout = checkoutAt(cwd);
+    const root = checkout.root.path;
+    const owner = lockedRun(checkout, runId, run => run.owner);
+    if (!samePlace(owner.root, checkout.root) || owner.abandoned || (owner.state !== 'bound' && owner.state !== 'closed')) {
+        throw new AuditError('wrong-root', 'this run must be bound to this checkout');
+    }
+    const phase = readPhaseName(root, runId);
+    const approval = readApproval(root, runId);
+    const ext = loadExternal(root, runId);
+    if (phase === 'sealing' || (owner.state === 'closed') !== (phase === 'closed')
+        || !!approval !== (phase === 'sealed' || phase === 'closed')
+        || (approval && (approval.rootDigest !== rootDigest(root) || !agreesWithSeal(root, approval) || !readWorktree(root, approval)))) {
+        throw new AuditError('invalid-state', 'recover the approval and its matching phase state');
+    }
+    const header = { runId, generation: owner.generation, state: owner.state };
+    if (approval && !approval.plan) {
+        const completed = externalCompleted(root, approval);
+        return { ...header, planKind: 'none', planPath: null, bundleDigest: null,
+            completed, next: phase === 'closed' ? 'done' : completed.includes('retro') ? 'close' : completed.includes('docs') ? 'retro' : 'docs' };
+    }
+    if (ext && approval) {
+        const completed = externalCompleted(root, approval);
+        return { ...header, planKind: 'external', planPath: ext.planPath, bundleDigest: ext.bundleDigest,
+            completed, next: ['qa', 'docs', 'retro', 'close', 'done'][completed.length] };
+    }
+    const events = approval ? [] : readRun(root, runId, checkout).events;
+    const binding = [...events].reverse().find(event => event.type === 'plan.bound')?.data;
+    const branch = currentBranch(root);
+    const read = branch ? readJournal(root, branch) : null;
+    const journal = read?.state;
+    const records = approval ? [] : recordsOf(root, runId);
+    if (ext) {
+        const report = validateExternalSnapshot(root, ext);
+        if (report.state !== 'valid' || !sameReservations(records, ext) || read?.corrupt
+            || (phase === null && events.some(event => event.type === 'qa.approved'))
+            || (binding && (binding.planRef !== ext.planRef || binding.planDigest !== 'sha256:' + ext.bundleDigest))
+            || (journal && journal.cycle.status !== 'COMPLETE' && !sameJournal(journal, ext))) {
+            throw new AuditError('invalid-state', 'recover the approved external plan, journal and reservations');
+        }
+        const ids = report.manifest.slices.map(slice => slice.id);
+        const ready = journal && sameJournal(journal, ext)
+            ? journal.cycle.status === 'COMPLETE' || (journal.cycle.status === 'IN_PROGRESS'
+                && ids.every(id => journal.tasks.some(task => task.id === id && task.status === 'done')))
+            : slicesReviewed(root, ext, records, ids);
+        return { ...header, planKind: 'external', planPath: ext.planPath, bundleDigest: ext.bundleDigest, completed: [],
+            ...(ready ? { next: 'qa' } : { next: 'execution', reason: 'reconcile outstanding slice obligations' }) };
+    }
+    const planPath = approval ? approval.plan?.ref ?? null
+        : binding?.planRef as string | undefined ?? records.find(record => record.planRef)?.planRef ?? journal?.planBinding?.path ?? null;
+    if (planPath && !planPath.startsWith('docs/plans/')) throw new AuditError('invalid-state', 'recover the approved plan');
+    const completed: string[] = approval ? ['qa'] : [];
+    if (approval && planPath && isRegularFileInside(root, planPath)) {
+        const markers = markerPhases(readBounded(path.join(root, planPath), MAX_PLAN_BYTES)?.toString('utf8') ?? '');
+        for (const marker of ['docs', 'retro']) if (markers.includes(marker)) completed.push(marker);
+    }
+    if (phase === 'closed') completed.push('close');
+    return { ...header, planKind: planPath ? 'local' : 'none', planPath, bundleDigest: null, completed,
+        next: phase === 'closed' ? 'done' : !approval ? 'execution' : ['qa', 'docs', 'retro', 'close'][completed.length] };
 }

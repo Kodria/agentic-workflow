@@ -20,7 +20,7 @@ export const MAX_STATE_BYTES = 4096;
 export type SealLevel = 'certified' | 'declared' | 'limited';
 export type PhaseName = 'active' | 'sealing' | 'sealed' | 'closed';
 
-export interface SealedPlan { ref: string; executionDigest: string; planDigest: string; marked: boolean; }
+export interface SealedPlan { alias?: string; bundleDigest?: string; ref: string; executionDigest: string; planDigest: string; marked: boolean; }
 export interface SealedVerdict {
     dispatchId: string; role: string; lens: string | null; scope: string; round: number; identity: string; receiptDigest: string | null; candidateDigest: string;
 }
@@ -108,19 +108,28 @@ export function publishApproval(root: string, approval: Approval): void {
     }
 }
 
-/** El registro de la retro que ya guarda `state.json`, sin interpretarlo; ilegible, no hay ninguno. */
-function keptRetro(file: string): unknown {
-    try {
-        return (JSON.parse(readBounded(file, MAX_STATE_BYTES)?.toString('utf8') ?? 'null') as { retro?: unknown } | null)?.retro;
-    } catch {
-        return undefined;
-    }
+/** Conserva los hitos al publicar otra fase. Reabrir descarta los del sello anterior. */
+function keptProgress(file: string): { retro?: unknown; docsSeal?: unknown } {
+    const value = parseJsonNoDuplicate(readBounded(file, MAX_STATE_BYTES)?.toString('utf8') ?? '{}');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AuditError('invalid-state', 'invalid phase progress');
+    return value;
 }
 
 /** Escribe la fase. El registro de la retro (`retro`, o el que hubiera) viaja con ella hasta el cierre. */
-export function writePhase(root: string, runId: string, state: PhaseName, retro?: unknown): void {
+export function writePhase(root: string, runId: string, state: PhaseName, retro?: unknown, docsSeal?: string): void {
     const file = path.join(cycleDir(root, runId, true)!, 'state.json');
-    replaceFile(file, `${JSON.stringify({ schema: PHASE_SCHEMA, runId, state, retro: retro ?? keptRetro(file) })}\n`);
+    const prior = state === 'active' ? {} : keptProgress(file);
+    replaceFile(file, `${JSON.stringify({ schema: PHASE_SCHEMA, runId, state, docsSeal: docsSeal ?? prior.docsSeal, retro: retro ?? prior.retro })}\n`);
+}
+
+export function readDocsSeal(root: string, runId: string): string | undefined {
+    const directory = cycleDir(root, runId, false);
+    if (!directory) return undefined;
+    const { docsSeal } = keptProgress(path.join(directory, 'state.json'));
+    if (docsSeal !== undefined && (typeof docsSeal !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(docsSeal))) {
+        throw new AuditError('invalid-state', 'invalid docs progress');
+    }
+    return docsSeal;
 }
 
 const PHASES: readonly PhaseName[] = ['active', 'sealing', 'sealed', 'closed'];

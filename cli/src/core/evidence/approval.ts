@@ -21,6 +21,9 @@ import { readReceipt } from '../changes/receipt';
 import { gitState } from '../changes/worktree';
 import { computeFingerprint } from '../journal/fingerprint';
 import { readJournal } from '../journal/store';
+import { validateExternalSnapshot } from '../plan/validate';
+import { externalRunId, externalVersion, loadExternal, type ExternalPlan } from './external-snapshot';
+import { agreesWithSeal, externalIdentity, sameJournal } from './external-progress';
 import { executionPlanDigest, fullPlanDigest } from '../plan/identity';
 import { computeGate } from '../../commands/job/gate';
 import { resolveSensorProject } from '../../commands/sensors/project';
@@ -79,11 +82,11 @@ function custodyRoot(cwd: string, runId: string): Start & { root: string } {
 // ---------------------------------------------------------------------------
 // Obligaciones
 
-function reviewsOf(root: string, runId: string): DispatchRecord[] {
+export function recordsOf(root: string, runId: string): DispatchRecord[] {
     const checkout = checkoutAt(root);
     return lockedRun(checkout, runId, () => {
         const directory = recordDir(checkout, runId, false);
-        return directory === null ? [] : listRecords(directory, runId).filter((record) => record.kind === 'review');
+        return directory === null ? [] : listRecords(directory, runId);
     });
 }
 
@@ -192,21 +195,27 @@ const sealablePlan = (root: string, ref: string): boolean => PLAN_REF.test(ref) 
  * Lo que el sello rechazaría después en el plan de una cápsula, para no llegar a entregarlo: otro plan u otra versión
  * que la del journal que gobierna y, si la cápsula es de una reserva, un plan que el sello no puede tomar.
  */
-export function capsulePlanRefusal(root: string, plan: { path: string; executionDigest: string }, reserved: boolean): string | null {
+export function capsulePlanRefusal(root: string, plan: { path: string; executionDigest: string; external?: ExternalPlan }, reserved: boolean): string | null {
     const bound = governingJournal(root)?.state?.planBinding;
     if (bound && (bound.path !== plan.path || (bound.executionDigest !== undefined && bound.executionDigest !== plan.executionDigest))) {
         return 'the journal of this branch is bound to another plan or another version of it, and the seal takes that one: ask for the capsule of the bound plan';
+    }
+    const runId = externalRunId(plan.path);
+    if (runId) {
+        const ext = plan.external;
+        return ext?.runId === runId && externalVersion(ext.plan, ext.bundleDigest) === plan.executionDigest ? null : 'recover the approved external plan';
     }
     return reserved && !sealablePlan(root, plan.path) ? 'the seal only takes a plan under docs/plans/: move the plan there before reviewing it' : null;
 }
 
 /** Con un journal en curso en la rama conserva su autoridad: manda su gate. */
-function journalAuthority(root: string): { revision: number | null; planRef: string | null; executionDigest: string | null; reasons: string[] } {
+function journalAuthority(root: string, ext?: ExternalPlan): { revision: number | null; planRef: string | null; executionDigest: string | null; reasons: string[] } {
     const none = { revision: null, planRef: null, executionDigest: null, reasons: [] };
     const read = governingJournal(root);
     if (read === null) return none;
     if (read.corrupt) return { ...none, reasons: ['journal-corrupt'] };
     const state = read.state!;
+    if (ext && !sameJournal(state, ext)) return { ...none, reasons: ['plan-mismatch'] };
     const gate = computeGate(state, false, (argv, paths, cwd) => {
         try { return computeFingerprint(root, argv, paths, cwd).fingerprint; } catch { return null; }
     });
@@ -252,8 +261,13 @@ function sensorsFor(root: string, runId: string, commit: string): { sensors: Sea
  * El plan que la ejecución nombra: el pedido, el ya vinculado, el del journal, los de sus reservas y los entregados
  * en cápsulas a sus revisiones, que tienen que ser uno solo; nunca uno inferido. Omitir `--plan` no lo quita.
  */
-function planFor(root: string, openedAt: string, named: readonly string[], commit: string): { plan: SealedPlan | null; reasons: string[] } {
+function planFor(root: string, openedAt: string, named: readonly string[], commit: string, ext?: ExternalPlan): { plan: SealedPlan | null; reasons: string[] } {
     const refused = (reason: string) => ({ plan: null, reasons: [reason] });
+    if (ext) {
+        if (named.some(name => name !== ext.planPath)) return refused('plan-mismatch');
+        if (validateExternalSnapshot(root, ext).state !== 'valid') return refused('plan-invalid');
+        return { plan: externalIdentity(ext), reasons: [] };
+    }
     if (new Set(named).size > 1) return refused('plan-mismatch');
     const ref = named[0];
     if (ref === undefined) return { plan: null, reasons: [] };
@@ -297,6 +311,24 @@ function sensorPath(reason: string, commit: string): string {
     return reason.startsWith('sensors-receipt-') ? `.awm/sensors/runs/${commit}.json` : '.awm/sensors.json';
 }
 
+export function sameReservations(records: readonly DispatchRecord[], ext: ExternalPlan): boolean {
+    const version = externalVersion(ext.plan, ext.bundleDigest);
+    const digest = 'sha256:' + sha256(ext.plan);
+    return records.every(record => record.planRef === ext.planPath && record.planVersion === version && record.planDigest === digest
+        && (!record.capsulePlan || (record.capsulePlan.ref === ext.planPath && record.capsulePlan.version === version)));
+}
+
+/** Consulta sin refrescar ni redisparar roles. */
+export function slicesReviewed(root: string, ext: ExternalPlan, records: readonly DispatchRecord[], ids: string[]): boolean {
+    const builds = latestByObligation(records.filter(record => record.kind === 'review' && record.phase === 'build'));
+    const implementers = new Set(records.flatMap(record => record.implementers));
+    return sliceOrder(builds) === null && ids.every(id => ['specification', 'code-quality'].every(role => {
+        const matching = builds.filter(record => record.scope === id && record.role === role);
+        return matching.length > 0 && matching.every(record => hasVerdict(record) && record.result === 'clean'
+            && record.identity && !implementers.has(record.identity) && consumeVerdict(root, ext.runId, record.dispatchId).status === record.state);
+    }));
+}
+
 type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;
 
 function assess(root: string, runId: string, { base, openedAt, withoutQa }: Start, options: SealOptions): { reasons: string[]; paths?: ReasonPaths } | { reasons: []; draft: Draft; bound: string | null } {
@@ -315,15 +347,23 @@ function assess(root: string, runId: string, { base, openedAt, withoutQa }: Star
 
     const events = readRun(root, runId).events;
     const flow = flowFromEvents(events);
-    const bound = [...events].reverse().find((event) => event.type === 'plan.bound')?.data.planRef as string | undefined;
-    const journal = journalAuthority(root);
-    const records = reviewsOf(root, runId);
+    let ext: ExternalPlan | undefined;
+    try { ext = loadExternal(root, runId); } catch { return { reasons: ['plan-invalid'] }; }
+    const binding = [...events].reverse().find((event) => event.type === 'plan.bound')?.data;
+    const bound = binding?.planRef === ext?.planRef ? ext?.planPath : binding?.planRef as string | undefined;
+    const journal = journalAuthority(root, ext);
+    const all = recordsOf(root, runId);
+    if (ext) {
+        if (binding && (binding.planRef !== ext.planRef || binding.planDigest !== 'sha256:' + ext.bundleDigest)) return { reasons: ['plan-mismatch'] };
+        if (!sameReservations(all, ext)) return { reasons: ['plan-mismatch'] };
+    }
+    const records = all.filter(record => record.kind === 'review');
     const authority = journal.revision !== null || journal.reasons.length > 0 ? { reasons: journal.reasons, verdicts: [], handed: [] }
         // El registro versionado solo puede añadir: lo que relaja lo fijó la custodia al abrir.
         : nativeVerdicts(root, runId, records, !withoutQa || asksForQa(flow));
     const named = [options.plan, bound, journal.planRef, ...reservedPlans(records), ...authority.handed.map((plan) => plan.ref)]
         .filter((ref): ref is string => typeof ref === 'string');
-    const planned = planFor(root, openedAt, named, commit);
+    const planned = planFor(root, openedAt, named, commit, ext);
     const sensors = sensorsFor(root, runId, commit);
     const policy = policyAt(root, commit);
     const reasons = [...planned.reasons, ...authority.reasons, ...sensors.reasons];
@@ -373,7 +413,7 @@ export function appendMarker(current: string, phase: 'qa' | 'docs' | 'retro', da
 /** Añade el marcador de QA al plan sellado, una sola vez y solo sobre el contenido que se selló. */
 function markPlan(root: string, approval: Approval): string | null {
     const plan = approval.plan;
-    if (plan === null || plan.marked) return null;
+    if (plan === null || plan.marked || plan.bundleDigest) return null;
     if (!isRegularFileInside(root, plan.ref)) return 'the bound plan is no longer a regular file: the QA marker was not written';
     const file = path.join(root, ...plan.ref.split('/'));
     // Se escribe sobre los bytes del disco, con sus finales de línea; se compara sin ellos.
@@ -391,7 +431,7 @@ function record(root: string, approval: Approval): string[] {
     try {
         const events = readRun(root, approval.runId).events;
         const inputs: Record<string, unknown>[] = [];
-        if (approval.plan !== null && !events.some((event) => event.type === 'plan.bound' && event.data.planRef === approval.plan!.ref)) {
+        if (approval.plan !== null && !approval.plan.bundleDigest && !events.some((event) => event.type === 'plan.bound' && event.data.planRef === approval.plan!.ref)) {
             inputs.push({ type: 'plan.bound', operationId: operationOf('qa-seal', approval.digest), data: { planRef: approval.plan.ref, planDigest: `sha256:${approval.plan.planDigest}` } });
         }
         if (!events.some((event) => event.type === 'qa.approved' && event.data.identity === approval.commit)) {
@@ -466,6 +506,8 @@ export function sealCycle(cwd: string, runId: string, options: SealOptions = {})
         if (existing !== null) {
             if (phase !== 'sealing' && phase !== 'sealed') return rejected(runId, ['seal-incoherent']);
             // Se retoma la transacción, sin juzgar de nuevo: basta que siga siendo este checkout y esta historia.
+            if (!agreesWithSeal(root, existing)) return rejected(runId, ['plan-invalid']);
+            if (existing.plan?.bundleDigest && options.plan && options.plan !== existing.plan.ref) return rejected(runId, ['plan-mismatch']);
             if (existing.rootDigest !== rootDigest(root)) return rejected(runId, ['seal-foreign-checkout']);
             const head = headSha(root);
             if (head === null || !isAncestor(root, existing.commit, head)) return rejected(runId, ['history-rewritten']);
@@ -495,6 +537,10 @@ function take(root: string, runId: string, start: Start, options: SealOptions, p
     const worktreeDigest = writeWorktree(root, runId, captureWorktree(root, assessed.draft.commit, `${AUDIT_DIR}/${runId}.jsonl`));
     const body = { ...assessed.draft, worktreeDigest, sealedAt: (options.now ?? (() => new Date()))().toISOString(), captureMs: Math.max(0, Date.now() - started) };
     const approval: Approval = { ...body, digest: approvalDigest(body) };
+    if (!agreesWithSeal(root, approval)) {
+        writePhase(root, runId, 'active');
+        return rejected(runId, ['plan-invalid']);
+    }
     publishApproval(root, approval);
     return finish(root, approval, false);
 }
@@ -520,7 +566,7 @@ export function reopenCycle(cwd: string, runId: string): { state: 'active'; mark
         const approval = path.join(directory, 'approval.json');
         if (fs.existsSync(approval)) fs.renameSync(approval, path.join(directory, `superseded-${Date.now()}-${process.pid}.json`));
         let markerRemoved = false;
-        if (plan !== undefined && isRegularFileInside(root, plan)) {
+        if (plan !== undefined && PLAN_REF.test(plan) && isRegularFileInside(root, plan)) {
             const inherited = markerPhases(contentAt(root, openedAt, plan) ?? '');
             const file = path.join(root, ...plan.split('/'));
             const text = readBounded(file, MAX_PLAN_BYTES)!.toString('utf8');

@@ -1,3 +1,4 @@
+import { externalOf } from '../plan/validate';
 import fs from 'fs';
 import { sameExistingPath } from '../paths';
 import path from 'path';
@@ -114,6 +115,11 @@ export function consumedRegistryContracts(report: PlanValidationReport, cwd: str
     const consumed = new Set<string>();
     const identities: string[] = [];
     for (const source of report.manifest.sources) {
+        const external = externalOf(report)?.documents.get(source.path);
+        if (external) {
+            identities.push(JSON.stringify(['external', source.id, external.digest]));
+            continue;
+        }
         try {
             const file = fs.realpathSync.native(path.resolve(root, source.path));
             if (!within(root, file)) return unknown(`Plan source ${source.path} escapes its physical project root.`);

@@ -89,12 +89,15 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
         try { selection = selectContextReferences(run.root, { paths: sources.map((source) => source.path), chosen: request.context ?? [] }); }
         catch { throw usage('--context names a CTX id that the index does not hold'); }
         const indexed = [...sources.map((source) => source.path), '.awm/context/index.json', ...selection.all.map((card) => card.split(' | ')[1])]
-            .map((file) => [file, fileDigest(path.join(run.root, file))]);
+            .map((file) => {
+                const document = plan.external?.documents.get(file);
+                return [file, document ? `sha256:${document.digest}` : fileDigest(path.join(run.root, file))];
+            });
         const artifacts = (request.design ?? []).map((artifact) => [artifact, fileDigest(path.resolve(run.root, artifact))]);
         const versions = [...indexed, ...artifacts];
         const records = reservationsOf(run, runId);
         const trees = journalTrees(run.root);
-        const access = roleAccess(run.root, role, plan, sources);
+
         const head = execGit(run.root, ['rev-parse', 'HEAD'], { stderr: 'ignore' }).trim();
 
         const built = withCapsuleStore(run.root, runId, ({ state, manifest, save }): { delivered: Capsule; fact: CapsuleFact } => {
@@ -117,6 +120,10 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
             const obligation = `${scope}|${role}|${request.lens ?? ''}`;
             const refs = request.retrieve ?? [];
             const reviewer = reviewerHistory(records, { scope, role, lens: request.lens, candidate });
+            // Solo se recuperan requisitos del alcance. Sus menciones parciales amplían los documentos que se pueden pedir por ID.
+            const clauses = requirementSection(run.root, plan, allow, slices, requirements);
+            const partial = plan.manifest.sources.filter((source) => plan.external?.documents.has(source.path) && clauses.partialIn.includes(source.path));
+            const access = roleAccess(run.root, role, plan, [...sources, ...partial]);
             const { history, retrieved, batches, requests } = recall(state.obligations[obligation], { verdicts: reviewer.verdicts, candidate, refs },
                 { root: run.root, plan, role, requirements, cards: selection.all, access });
             // Con archivos vedados el diff se pide por los visibles: excluirlos obligaría a nombrarlos.
@@ -141,8 +148,6 @@ export function buildCapsule(cwd: string, runId: string, request: CapsuleRequest
                     ...repair.consumers.filter(access.disclosed).map((file) => `consumer: ${file}`));
             }
 
-            const extra = retrieved.map((item) => item.requirement).filter((id): id is string => id !== null && !requirements.includes(id));
-            const clauses = requirementSection(run.root, plan, allow, slices, [...requirements, ...new Set(extra)]);
             const surfaces = role === 'implementer' ? declaredSurfaces(plan, slices) : { lines: visible.map((file) => `  ${file}`), emptySection: false };
             // El informe del implementador es evidencia de la revisión de especificación: sin el vigente, se amplía.
             const report = request.report === undefined ? { line: null, excluded: false } : currentReport(run.root, request.report, state.reports, scope, candidate);

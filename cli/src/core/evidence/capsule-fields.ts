@@ -21,16 +21,18 @@ export function referenceLines(input: {
 }): string[] {
     const { root, role, plan, slices, sources, selection, readable } = input;
     const allow = ALLOW[role];
+    const reference = (source: PlanSource): string => sourceLine(plan, source);
     const lines = [
-        ...(allow.planSources ? sources.map(sourceLine) : []),
+        ...(allow.planSources ? sources.map(reference) : []),
         ...selection.references,
         ...(allow.planSources ? slices.map((slice) => `SLICE | ${plan.path} | ${slice.sectionAnchor}`) : []),
     ];
     if (input.widened) {
         lines.push(...selection.all, ...ROOT_CONTEXT.filter((file) => isRegularFileInside(root, file)).map((file) => `ROOT | ${file} | full`));
         // Calidad recibe las fuentes que amplían; las perspectivas de rama siguen sin prosa de requisitos.
-        if (role === 'code-quality') lines.push(...sources.filter((source) => readable(source.path)).map(sourceLine));
-        if (allow.planSources) lines.push(...plan.manifest.sources.filter((source) => input.partialIn.includes(source.path) && readable(source.path)).map(sourceLine));
+        if (role === 'code-quality') lines.push(...sources.filter((source) => readable(source.path)).map(reference));
+        if (allow.planSources) lines.push(...plan.manifest.sources.filter((source) =>
+            input.partialIn.includes(source.path) && readable(source.path)).map(reference));
         if (allow.plan) lines.push(`PLAN | ${plan.path} | full`);
     }
     return [...new Set(lines)];

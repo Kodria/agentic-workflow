@@ -9,8 +9,9 @@ import { checkoutAt } from '../audit/custody';
 import { operationOf } from '../audit/events';
 import { readBounded, replaceFile } from '../audit/store';
 import { isRegularFileInside } from '../changes/fs-safe';
-import { appendMarker } from './approval';
-import { readApproval, readPhaseName } from './approval-record';
+import { externalCompleted } from './external-progress';
+import { appendMarker, sealLocked } from './approval';
+import { readApproval, readPhaseName, writePhase } from './approval-record';
 import { verifyDelivery } from './delivery';
 import { detailsFor, type ReasonDetail } from './reasons';
 import { markerPhases, markersIn } from './plan-markers';
@@ -55,15 +56,14 @@ export function closedRejection(runId: string, paths: string[] = []): PostQaOutc
  */
 export function finishPhase(cwd: string, runId: string, phase: 'docs', now: () => Date = () => new Date()): PostQaOutcome {
     const marked = insertMarker(cwd, runId, phase, now);
-    const planless = marked.status === 'rejected' && marked.reasons.join() === 'no-bound-plan';
-    if (marked.status === 'rejected' && !planless) return marked;
+    if (marked.status === 'rejected') return marked;
     const root = checkoutAt(cwd).root.path;
     if (readPhaseName(root, runId) !== 'closed') {
         try {
             appendRunEvents(root, runId, 'cli', [{ type: 'phase.end', phase, operationId: operationOf(`${phase}-finish`, readApproval(root, runId)!.digest), data: { outcome: 'completed' } }]);
         } catch { /* un registro perdido lo avisa la retro; la fase no depende de la auditoría */ }
     }
-    return planless ? { status: 'applied', path: null } : marked;
+    return marked;
 }
 
 /** Inserta la marca exacta de la fase en el plan sellado, una sola vez. */
@@ -73,7 +73,17 @@ export function insertMarker(
     const delivery = verifyDelivery(cwd, runId);
     if (!delivery.reasons.every((reason) => tolerated.includes(reason))) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const root = checkoutAt(cwd).root.path;
-    const ref = readApproval(root, runId)!.plan?.ref;
+    const approval = readApproval(root, runId)!;
+    if (!approval.plan || approval.plan.bundleDigest) {
+        if (phase === 'retro') return { status: 'applied', path: null };
+        return sealLocked(root, runId, (): PostQaOutcome => {
+            if (readApproval(root, runId)?.digest !== approval.digest) return { status: 'rejected', reasons: ['seal-lost'] };
+            if (!approval.plan && readPhaseName(root, runId) === 'closed') return { status: 'applied', path: null };
+            if (!externalCompleted(root, approval).includes('docs')) writePhase(root, runId, 'sealed', undefined, approval.digest);
+            return { status: 'applied', path: null };
+        });
+    }
+    const ref = approval.plan?.ref;
     if (ref === undefined) return { status: 'rejected', reasons: ['no-bound-plan'] };
     if (!isRegularFileInside(root, ref)) return { status: 'rejected', reasons: ['plan-changed'] };
     const file = path.join(root, ...ref.split('/'));

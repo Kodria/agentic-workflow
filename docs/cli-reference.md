@@ -1512,6 +1512,36 @@ round. Use the same obligation and a higher round. A clean return applies to
 that obligation and candidate only. The normal independent reviews, sensors
 and `cycle seal` gates still apply.
 
+### Plans stored outside the checkout
+
+Keep the approved Markdown at its source. Supply a UTF-8 JSON object with exactly
+`plan` (Markdown text) and `documents` (an array of `{"path":"docs/design.md","text":"…"}`).
+Use the paths declared in the compact manifest. Omitted sources are project files.
+The CLI reads at most 16 MiB on stdin and 1 MiB per text. It never fetches a URL.
+
+```sh
+awm cycle import-plan --preview < "$package"
+# After approval, open and bind a cycle in each target checkout.
+awm cycle import-plan --run "$run" --ref helix:plan-42@7 --digest "$approvedDigest" < "$package"
+awm cycle resume --run "$run" --status-only
+```
+
+Approve the preview's `bundleDigest` once. It covers the plan and the sorted document
+paths and content hashes. Preview checks the package only. Import before the first
+dispatch, using an active quality-evidence/v1 cycle and a short nonsecret alias.
+Use the returned `planPath` for admission and review in that checkout. The CLI
+verifies the immutable copies before use, including when a local namesake exists.
+The audit record uses the run ID, alias and bundle digest. Never commit private
+copies or pass them to `change new --plan`. Link the issue instead.
+
+After interruption, consult `--status-only` from the bound checkout and follow
+`next`. An ordinary resume registers the session. Restore missing approved bytes
+before continuing. Changed content requires fresh approval and a new cycle.
+For external plans the seal and local phase records take the place of Markdown
+completion marks. Finish docs, retro and close in order without further sensors
+or tests. A clean clone can run ordinary `change validate`. Strict validation
+requires the original local receipt. Do not commit it or regenerate it after QA.
+
 ### `awm cycle reserve`
 
 ```

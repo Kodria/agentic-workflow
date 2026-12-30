@@ -1,3 +1,5 @@
+import { importPackage, previewPackage } from '../../../src/core/evidence/external-plan';
+import { PLAN_FILES, PLAN } from '../../helpers/capsule-fixture';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -36,7 +38,7 @@ describe('awm change validate after the QA seal', () => {
     function delivered(options: Parameters<typeof makeSealedRepo>[0] = {}, before: () => void = () => undefined): { qa: string; administrative: string } {
         cycle = makeSealedRepo({ certified: true, negotiated: true, branch: 'feat/x', ...options });
         before();
-        const { qa, audit: administrative } = closeCycle(cycle);
+        const { qa, audit: administrative } = closeCycle(cycle, {external: options.external});
         expect(runChangeNew(cycle.root, 'feature', { base: 'main' }, { now })).toMatchObject({ code: 0 });
         const narrative = text().split(PENDING_MARKER).join('filled');
         const applied = applyCli(cycle, 'record', { path: rel, priorDigest: bytesDigest(fs.readFileSync(target())), content: narrative });
@@ -52,6 +54,19 @@ describe('awm change validate after the QA seal', () => {
     const codes = (report: Report): string[] => report.records.flatMap((record) => record.diagnostics.map((d) => d.code));
     const messages = (report: Report): string => report.records.flatMap((record) => record.diagnostics.map((d) => d.message)).join('\n');
 
+    test('rejects links into private state including physical aliases before writing a record', () => {
+        cycle = makeSealedRepo({ certified: true, negotiated: true, branch: 'feat/x' });
+        closeCycle(cycle);
+        const privatePlan = '.awm/evidence/cycles/' + cycle.runId + '/private.md';
+        fs.writeFileSync(path.join(cycle.root, privatePlan), 'private');
+        fs.symlinkSync(path.join(cycle.root, '.awm'), path.join(cycle.root, 'alias'), 'junction');
+        for (const plan of [privatePlan, privatePlan.replace('.awm/', 'alias/')]) {
+            const result = runChangeNew(cycle.root, 'feature', { base: 'main', plan }, { now });
+            expect(result.stderr).toContain('--plan');
+            expect(fs.existsSync(target())).toBe(false);
+        }
+    });
+
     test('is valid at the origin with a strict receipt, without running anything', () => {
         const { qa } = delivered();
         const launched = cycle.spawned();
@@ -61,6 +76,32 @@ describe('awm change validate after the QA seal', () => {
         expect(source).toMatchObject({ code: 0, report: { state: 'valid' } });
         expect(text()).toContain(`commit: ${qa}`);
         expect(cycle.spawned()).toBe(launched);
+    });
+
+    test('an external approval travels by issue, without publishing private state or the receipt', () => {
+        const pkg = {plan: PLAN_FILES[PLAN], documents: [{path:'docs/design.md', text:PLAN_FILES['docs/design.md']}]};
+        const {qa} = delivered({
+            external: true, untrackedRecord: true,
+            files: {'src/dep.ts': PLAN_FILES['src/dep.ts'], 'docs/history/unrelated-history.md':'unrelated history'},
+            beforeSeal: ({root,runId}) => { importPackage(root,runId,'helix:1',previewPackage(pkg).bundleDigest,pkg); },
+        });
+        expect(text()).not.toContain('.awm/evidence/');
+        expect(validate().code).toBe(0);
+        const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'awm-external-'));
+        clones.push(parent);
+        const clone = path.join(parent, 'copy');
+        cycle.git('clone','-q',cycle.root,clone);
+        cycle.git('-C',clone,'branch','-q','main','origin/main');
+        expect(validate(clone,{strict:false}).code).toBe(0);
+        expect(codes(validate(clone).report)).toEqual(['receipt-missing']);
+        const receipt = path.join('.awm','sensors','runs',qa+'.json');
+        fs.mkdirSync(path.dirname(path.join(clone,receipt)),{recursive:true});
+        fs.copyFileSync(path.join(cycle.root,receipt),path.join(clone,receipt));
+        expect(validate(clone).code).toBe(0);
+        fs.appendFileSync(path.join(clone, audit()), '{}\n');
+        cycle.git('-C',clone,'commit','-qam','docs: change audit after closure');
+        expect(codes(validate(clone).report)).toContain('code-changed-after-verification');
+        expect(cycle.spawned()).toBe(1);
     });
 
     test('a clone keeps the record readable and is not certified for lack of the local receipt', () => {

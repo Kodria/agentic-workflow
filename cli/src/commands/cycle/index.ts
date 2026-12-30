@@ -1,3 +1,4 @@
+import { previewPackage, importPackage, MAX_PACKAGE } from '../../core/evidence/external-plan';
 // cli/src/commands/cycle/index.ts
 //
 // `awm cycle open|bind|resume|abandon|observe|reserve|capsule|verdict`. La custodia la decide el checkout desde el
@@ -27,6 +28,7 @@ import { affectedEvidence } from '../job/reconcile';
 import { registerPolicyVerbs, registerSealVerbs } from './quality';
 import { assertPair, negotiatePair } from '../../core/evidence/protocol';
 import { declareReturn } from './declare';
+import { cycleStatus } from '../../core/evidence/phase-state';
 import { abandonRun } from '../../core/evidence/abandon';
 
 /** Sesión que Claude Code expone a sus comandos; solo enruta la observación, no otorga custodia. */
@@ -161,6 +163,28 @@ async function guarded(verb: string, action: () => void | Promise<void>): Promis
 export function registerCycleCommand(program: Command, stdin: () => Readable = () => process.stdin): void {
     const cycle = program.command('cycle').description('execution record of one run: open, move its custody and observe facts');
 
+    cycle.command('import-plan').description('preview or bind an approved external plan from stdin')
+        .option('--preview').option('--run <id>').option('--ref <alias>').option('--digest <sha256>')
+        .action((opts: {preview?: boolean; run?: string; ref?: string; digest?: string}) => guarded('import-plan', async () => {
+            if (opts.preview && (opts.run || opts.ref || opts.digest)) throw new AuditError('invalid-event', '--preview takes no binding options');
+            const binding = opts.preview ? null : {id: continuing(opts.run), alias: required(opts.ref, '--ref'), digest: required(opts.digest, '--digest')};
+            const chunks: Buffer[] = [];
+            let length = 0;
+            for await (const chunk of stdin()) {
+                const bytes = Buffer.from(chunk as Buffer);
+                length += bytes.length;
+                if (length > MAX_PACKAGE) throw new AuditError('limit-exceeded', 'package exceeds 16 MiB');
+                chunks.push(bytes);
+            }
+            let input: unknown;
+            try { input = parseJsonNoDuplicate(new TextDecoder('utf8', {fatal:true}).decode(Buffer.concat(chunks))); }
+            catch { throw new AuditError('invalid-event', 'expected UTF-8 package JSON with unique keys'); }
+            if (!binding) return emit(previewPackage(input));
+            const ext = importPackage(process.cwd(), binding.id, binding.alias, binding.digest, input);
+            emit({runId: ext.runId, planPath: ext.planPath, alias: ext.alias, bundleDigest: ext.bundleDigest,
+                documents: [...ext.documents].map(([name, doc]) => ({path: name, digest: doc.digest}))});
+        }));
+
     registerPolicyVerbs(cycle, { guarded, required, emit });
     registerSealVerbs(cycle, { guarded, required, emit });
 
@@ -201,8 +225,11 @@ export function registerCycleCommand(program: Command, stdin: () => Readable = (
         .command('resume')
         .description('continue a run from its bound root')
         .requiredOption('--run <id>', 'run id returned by open')
-        .action((options: { run?: string }) => guarded('resume', () => {
-            const run = resumeRun(process.cwd(), continuing(options.run));
+        .option('--status-only', 'read progress without resuming or registering this session')
+        .action((options: { run?: string; statusOnly?: boolean }) => guarded('resume', () => {
+            const id = continuing(options.run);
+            if (options.statusOnly) return emit(cycleStatus(process.cwd(), id));
+            const run = resumeRun(process.cwd(), id);
             registerSession(run);
             emit({ runId: run.runId, generation: run.generation, state: run.state });
         }));
