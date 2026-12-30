@@ -2,7 +2,7 @@ import { operationOf } from '../audit/events';
 import path from 'path';
 import { assertBranch, assertCustody, checkoutAt, lockedRun, write } from '../audit/custody';
 import { AuditError, sha256 } from '../audit/schema';
-import { publishExclusive, readBounded, safeDirectory } from '../audit/store';
+import { leafStat, publishExclusive, readBounded, safeDirectory } from '../audit/store';
 import { currentBranch } from '../changes/git';
 import { readJournal } from '../journal/store';
 import { validateExternalSnapshot } from '../plan/validate';
@@ -20,7 +20,7 @@ export function previewPackage(input: unknown) {
 
 function publish(file: string, text: string): void {
     const bytes = Buffer.from(text);
-    if (publishExclusive(file, bytes, 0o600) === 'exists') ensure(readBounded(file, bytes.length)?.equals(bytes));
+    if (publishExclusive(file, bytes, 0o600) === 'exists') ensure(leafStat(file)?.nlink === 1n && readBounded(file, bytes.length)?.equals(bytes));
 }
 
 export function importPackage(cwd: string, runId: string, alias: string, digest: string, input: unknown): ExternalPlan {

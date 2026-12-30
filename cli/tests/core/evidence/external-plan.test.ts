@@ -35,7 +35,7 @@ describe('external approval', () => {
         const history = {path:'docs/history/unrelated-history.md',text:'unrelated history'};
         expect(previewPackage({plan, documents:[doc, history]}).bundleDigest)
             .toEqual(previewPackage({plan, documents:[history, doc]}).bundleDigest);
-        for (const invalid of [{...doc,text:'x'.repeat(1048577)}, {...doc,path:'.awm/plan.md'}, {...doc,text:doc.text+'\0'}]) {
+        for (const invalid of [{...doc,text:doc.text+'x'.repeat(1048577)}, {...doc,path:'.awm/plan.md'}, {...doc,text:doc.text+'\0'}]) {
             expect(() => previewPackage({plan,documents:[invalid]})).toThrow();
         }
         expect(() => previewPackage({...pkg,plan:plan+'\n<!-- awm-qa-complete -->'})).toThrow();
@@ -49,8 +49,10 @@ describe('external approval', () => {
             malformed[malformed.indexOf('Contract')] = 0xff;
             expect(spawnSync(process.execPath,[CLI,...args],{cwd:repo.root,env:cliEnv(),input:malformed}).status).toBe(1);
             const result = runCli(args, repo.root, JSON.stringify(pkg));
+            const oversized = runCli(args,repo.root,JSON.stringify(pkg)+' '.repeat(16 * 1024 * 1024));
+            expect(oversized.stderr).toContain('16 MiB');
             expect(JSON.parse(result.stdout)).toMatchObject({bundleDigest:previewPackage(pkg).bundleDigest});
-            expect(runCli(args,repo.root,'{"plan":"a","plan":"b"}').status).not.toBe(0);
+            expect(runCli(args,repo.root,'{"plan":"a",'+JSON.stringify(pkg).slice(1)).status).not.toBe(0);
             expect(runCli(['cycle','import-plan','--run',repo.runId,'--ref','--digest','x'],repo.root,JSON.stringify(pkg)).status).not.toBe(0);
         } finally {repo.cleanup();}
     });
@@ -63,7 +65,14 @@ describe('external approval', () => {
             const bind = (digest:string) => importPackage(root,runId,'helix:p@1',digest,pkg);
             expect(() => bind('0'.repeat(64))).toThrow();
             expect(() => importPackage(root,runId,'sk-private',bundleDigest,pkg)).toThrow();
+            const cli = runCli(['cycle','import-plan','--run',runId,'--ref','helix:p@1','--digest',bundleDigest],root,JSON.stringify(pkg));
+            expect(cli.status).toBe(0);
             const ext = bind(bundleDigest);
+            expect(JSON.parse(cli.stdout)).toMatchObject({runId,planPath:ext.planPath,bundleDigest});
+            expect(JSON.parse(runCli(['cycle','resume','--run',runId,'--status-only'],root).stdout)).toMatchObject({planPath:ext.planPath});
+            const link = path.join(root,'copy');
+            fs.linkSync(path.join(root,ext.documents.get(doc.path)!.path),link);
+            try { expect(() => bind(bundleDigest)).toThrow(); } finally { fs.unlinkSync(link); }
             const foreign = ext.planPath.replace(runId, 'dfbf561c-3a01-44cb-9880-ab99dd9e91df');
             expect(validatePlanFile(foreign,root).state).toBe('invalid');
             expect(() => importPackage(root,runId,'other',bundleDigest,pkg)).toThrow();

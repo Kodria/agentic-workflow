@@ -67,6 +67,19 @@ describe('external lifecycle', () => {
         expect(cycleStatus(root, runId).next).toBe('execution');
     });
 
+    it('ignores completed journals from an earlier cycle without inheriting their plan', () => {
+        const {root, runId} = repo;
+        initJournal(root, 'feature');
+        const journal = readJournal(root, 'feature').state!;
+        journal.schema = 2;
+        journal.cycle.status = 'COMPLETE';
+        journal.cycle.completedAt = journal.cycle.startedAt;
+        journal.planBinding = {path: PLAN, digest: fullPlanDigest(plan), executionDigest: '0'.repeat(64),
+            executionIdentitySchema: 'awm-plan-execution/v1', executionMode: 'desatendido', boundAt: journal.cycle.startedAt, schema: 'compact-slices/v1'};
+        writeJournal(root, 'feature', journal);
+        expect(cycleStatus(root, runId)).toMatchObject({planKind:'none', planPath:null});
+    });
+
     it('reconciles slice reviews, resumes each phase read-only and projects captures without launching quality processes', () => {
         const { root, runId } = repo;
         const { planPath, bundleDigest, alias } = prepare();

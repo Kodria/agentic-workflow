@@ -523,7 +523,7 @@ export function cycleStatus(cwd: string, runId: string) {
             ...(ready ? { next: 'qa' } : { next: 'execution', reason: 'reconcile outstanding slice obligations' }) };
     }
     const planPath = approval ? approval.plan?.ref ?? null
-        : binding?.planRef as string | undefined ?? records.find(record => record.planRef)?.planRef ?? journal?.planBinding?.path ?? null;
+        : binding?.planRef as string | undefined ?? records.find(record => record.planRef)?.planRef ?? (journal?.cycle.status === 'COMPLETE' ? null : journal?.planBinding?.path ?? null);
     if (planPath && !planPath.startsWith('docs/plans/')) throw new AuditError('invalid-state', 'recover the approved plan');
     const completed: string[] = approval ? ['qa'] : [];
     if (approval && planPath && isRegularFileInside(root, planPath)) {
@@ -532,5 +532,5 @@ export function cycleStatus(cwd: string, runId: string) {
     }
     if (phase === 'closed') completed.push('close');
     return { ...header, planKind: planPath ? 'local' : 'none', planPath, bundleDigest: null, completed,
-        next: phase === 'closed' ? 'done' : !approval ? 'execution' : ['qa', 'docs', 'retro', 'close'][completed.length] };
+        next: phase === 'closed' ? 'done' : !approval ? 'execution' : !completed.includes('docs') ? 'docs' : !completed.includes('retro') ? 'retro' : 'close' };
 }
