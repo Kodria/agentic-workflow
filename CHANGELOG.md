@@ -1,3 +1,8 @@
+## v9.27.0 - 2026-12-30
+
+### Features
+- consultar registries grandes y ejecutar planes externos aprobados (#267)
+
 ## v9.26.1 - 2026-12-29
 
 ### Fixes
