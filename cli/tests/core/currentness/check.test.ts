@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import type { GitTransport } from '../../../src/core/currentness/types';
 
 describe('checkCurrentness', () => {
     let root: string;
@@ -239,6 +240,65 @@ describe('checkCurrentness', () => {
         expect(JSON.stringify(result)).not.toContain('git@');
     });
 
+    function tagListing(bytes: number): string {
+        const sha = 'a'.repeat(40);
+        const older = Array.from({ length: 762 }, (_, i) => `${sha}\trefs/tags/v1.0.${i}\n`).join('');
+        const latest = `${'b'.repeat(40)}\trefs/tags/v1.2.3\n${sha}\trefs/tags/v1.2.3^{}\n`;
+        const auxiliary = `${sha}\trefs/tags/é`;
+        const padding = bytes - Buffer.byteLength(older + auxiliary + '\n' + latest);
+        return older + auxiliary + 'x'.repeat(padding) + '\n' + latest;
+    }
+
+    async function checkTags(output: string | Error, installed = 'v1.2.3', head = 'a'.repeat(40)) {
+        const { checkCurrentness } = require('../../../src/core/currentness/check');
+        const local = deps().git;
+        const git = jest.fn<ReturnType<GitTransport>, Parameters<GitTransport>>(async (cwd, args, options) => {
+            if (args[0] === 'describe') return installed;
+            if (args[0] === 'rev-parse') return head;
+            if (args[0] !== 'ls-remote') return local(cwd, args, options);
+            if (output instanceof Error) throw output;
+            return output;
+        });
+        const result = await checkCurrentness(root, deps({ git }));
+        const small = { timeoutMs: 2000, maxOutputBytes: 65536 };
+        expect(git.mock.calls.map(([, args, options]) => [args[0], options])).toEqual([
+            ['config', small], ['rev-parse', small], ['describe', small],
+            ['ls-remote', { timeoutMs: 2000, maxOutputBytes: 1048576 }],
+        ]);
+        expect(git.mock.calls[3][1][1]).toBe('--tags');
+        return result.components[1];
+    }
+
+    it.each([
+        ['v1.2.3', 'a', 'current'],
+        ['v1.2.2', 'a', 'stale'],
+        ['v1.2.3', 'b', 'unverifiable'],
+    ])('RF-1.1 compares the final peeled tag of 764 tags against %s at %s', async (installed, sha, status) => {
+        const component = await checkTags(tagListing(93_260), installed, sha.repeat(40));
+        expect(component).toMatchObject({ installed, status, latest: 'v1.2.3' });
+    });
+
+    it('RF-1.1 accepts exactly 1 MiB of UTF-8 tag data', async () => {
+        expect(await checkTags(tagListing(1048576))).toMatchObject({ status: 'current', latest: 'v1.2.3' });
+    });
+
+    it('RF-1.2 rejects one excess UTF-8 byte without comparing partial tags', async () => {
+        expect(await checkTags(tagListing(1048577))).toMatchObject({
+            status: 'unverifiable', latest: null, detail: expect.stringMatching(/tags.*1 MiB/i),
+        });
+    });
+
+    it.each(['stdout', 'stderr'])('RF-1.2 distinguishes %s maxBuffer failures', async stream => {
+        const error = Object.assign(new Error(`${stream} maxBuffer length exceeded`), {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stdout: tagListing(93_260), stderr: 'https://secret@example.test',
+        });
+        const component = await checkTags(error);
+        expect(component).toMatchObject({ status: 'unverifiable', latest: null });
+        if (stream === 'stdout') expect(component.detail).toMatch(/tags.*1 MiB/i);
+        else expect(component.remedy).toMatch(/source access/i);
+        expect(JSON.stringify(component)).not.toContain('secret');
+    });
+
     it('distinguishes a remote tag query failure from local registry failures', async () => {
         const { checkCurrentness } = require('../../../src/core/currentness/check');
         const result = await checkCurrentness(root, deps({
@@ -347,7 +407,7 @@ describe('checkCurrentness', () => {
         const result = await checkCurrentness(root, deps({
             fetch: jest.fn().mockResolvedValue({
                 ok: true,
-                text: async () => 'x'.repeat(64 * 1024 + 1),
+                text: async () => JSON.stringify({ version: '1.2.3' }).padEnd(64 * 1024 + 1),
                 json: parse,
             }),
         }));

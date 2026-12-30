@@ -9,6 +9,7 @@ import { programPath } from '../program-path';
 const execFileAsync = promisify(execFile);
 const TIMEOUT_MS = 2_000;
 const MAX_OUTPUT_BYTES = 64 * 1024;
+const MAX_TAG_BYTES = 1024 * 1024;
 const NPM_SOURCE = `https://registry.npmjs.org/${CLI_PACKAGE_NAME}/latest`;
 const STRICT_SEMVER = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -126,8 +127,13 @@ async function latestCli(fetchImpl: typeof fetch): Promise<string | null> {
     }
 }
 
+function stdoutOverflow(error: unknown): boolean {
+    return error instanceof Error && 'code' in error
+        && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+        && /^stdout\b/.test(error.message);
+}
+
 function latestStableTag(output: string): { tag: string; sha: string } | null {
-    if (Buffer.byteLength(output, 'utf8') > MAX_OUTPUT_BYTES) return null;
     const tags = new Map<string, { sha: string; peeled?: string }>();
     for (const line of output.split(/\r?\n/)) {
         const match = /^([0-9a-fA-F]{40,64})\trefs\/tags\/(v?\d+\.\d+\.\d+)(\^\{\})?$/.exec(line);
@@ -161,11 +167,15 @@ async function registryComponent(registry: RegistrySource, git: GitTransport, pr
         deadline(git(registry.contentRoot, ['config', '--local', '--get', 'remote.origin.url'], { timeoutMs: TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES })),
         deadline(git(registry.contentRoot, ['rev-parse', 'HEAD'], { timeoutMs: TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES })),
         deadline(git(registry.contentRoot, ['describe', '--tags', '--exact-match', 'HEAD'], { timeoutMs: TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES })),
-        deadline(git(registry.contentRoot, ['ls-remote', '--tags', registry.remote], { timeoutMs: TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES })),
+        deadline(git(registry.contentRoot, ['ls-remote', '--tags', registry.remote], { timeoutMs: TIMEOUT_MS, maxOutputBytes: MAX_TAG_BYTES })),
     ]);
     if (originResult.status === 'rejected' || originResult.value.trim() === '') return fail('Could not read local registry origin.', 'Inspect the local registry checkout and its origin remote.');
     if (headResult.status === 'rejected') return fail('Could not read local registry HEAD.', 'Inspect or repair the local registry checkout.');
     if (tagResult.status === 'rejected') return fail('Could not read an exact tag at local registry HEAD.', 'Check out a stable tag in the local registry and rerun strict preflight.');
+    const tagsTooLarge = remoteResult.status === 'rejected'
+        ? stdoutOverflow(remoteResult.reason)
+        : Buffer.byteLength(remoteResult.value, 'utf8') > MAX_TAG_BYTES;
+    if (tagsTooLarge) return fail('Remote tags exceed the 1 MiB output limit.', 'Reduce the remote tag listing and rerun strict preflight.');
     if (remoteResult.status === 'rejected') return fail('Could not query authoritative remote tags.', 'Restore source access and rerun strict preflight.');
 
     const installed = tagResult.value.trim();
