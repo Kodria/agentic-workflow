@@ -180,3 +180,26 @@ export function attributableAuditFiles(root: string): string[] {
     }
     return found.sort();
 }
+
+/** Portable record validation only. This recognizes one new, closed audit log in a clone.
+ * It never grants custody, a sensor receipt, a seal or permission to write a record. */
+export function portableExternalAudit(root: string, verified: string, head: string, file: string): boolean {
+    const id = path.posix.basename(file, '.jsonl');
+    if (!isRunId(id) || file !== auditRelativePath(id)) return false;
+    try {
+        const checkout = checkoutAt(root);
+        if (safeDirectory(checkout.commonDir, ['awm', 'cycles', id], false)) return false;
+        if (blobAt(root, ['ls-tree', '--full-tree', verified], file) !== '') return false;
+        const changes = runGit(root, ['rev-list', '--max-count=2', verified + '..' + head, '--', ':(literal)' + file]);
+        if (!changes || changes.trim().split('\n').length !== 1) return false;
+        const log = blobAt(root, ['ls-tree', '--full-tree', head], file);
+        if (!log || Buffer.byteLength(log) > MAX_AUDIT_BYTES) return false;
+        const {events, diagnostics} = readAuditLog(Buffer.from(log), id);
+        if (diagnostics.length || events[0]?.type !== 'run.open' || events.at(-1)?.type !== 'run.close') return false;
+        const plan = events.filter(e => e.type === 'plan.bound').at(-1);
+        const approved = events.filter(e => e.type === 'qa.approved').at(-1);
+        return plan?.origin === 'cli' && String(plan.data.planRef).startsWith('external:' + id + ':') && !!plan.data.planDigest
+            && approved?.origin === 'cli' && approved.seq > plan.seq && approved.data.identity === verified
+            && ['declared', 'certified'].includes(String(approved.data.result));
+    } catch { return false; }
+}

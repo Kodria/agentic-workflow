@@ -102,7 +102,7 @@ export function assertBranch(root: string, recorded: string | null): void {
 
 /** Un plan referido tiene que ser un archivo real del checkout, escrito tal cual. */
 function assertReferences(root: string, event: AuditEvent): AuditEvent {
-    if (event.type === 'plan.bound' && !isRegularFileInside(root, event.data.planRef as string)) {
+    if (event.type === 'plan.bound' && !(event.origin === 'cli' && String(event.data.planRef).startsWith(`external:${event.runId}:`)) && !isRegularFileInside(root, event.data.planRef as string)) {
         throw new AuditError('invalid-event', 'data.planRef is not an accepted value');
     }
     return event;

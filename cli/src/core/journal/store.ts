@@ -5,7 +5,8 @@ import { fsyncDirSync, writeFileAtomicDurable } from '../atomic-file';
 import { emptyState, isWellFormedState, JournalState, PlanBinding } from './types';
 import { journalDir, statePath, requestsDir, acksDir, logsDir, exportDir, eventsPath } from './paths';
 import { EXECUTION_IDENTITY_SCHEMA, executionPlanDigest, fullPlanDigest } from '../plan/identity';
-import { verifiedPlanSnapshot } from '../plan/validate';
+import { externalVersion } from '../evidence/external-snapshot';
+import { externalOf, verifiedPlanSnapshot } from '../plan/validate';
 import type { PlanValidationReport } from '../plan/types';
 
 /** Three distinct facts the two booleans below encode, named once so consumers
@@ -253,10 +254,12 @@ export function rebindJournalPlan(repoRoot: string, branch: string, binding: Pla
 function assertBindingReport(binding: PlanBinding, report?: PlanValidationReport): void {
     if (!report || report.state !== 'valid') throw new Error('binding execution identity requires a verified plan report');
     const snapshot = verifiedPlanSnapshot(report);
+    const ext = externalOf(report);
+    const identity = ext ? externalVersion(snapshot, ext.bundleDigest) : executionPlanDigest(snapshot);
     if (binding.executionIdentitySchema !== EXECUTION_IDENTITY_SCHEMA || report.planDigest !== binding.digest
         || report.executionDigest !== binding.executionDigest || report.schema !== binding.schema
         || report.executionMode !== binding.executionMode || fullPlanDigest(snapshot) !== binding.digest
-        || executionPlanDigest(snapshot) !== binding.executionDigest) throw new Error('verified plan snapshot mismatches binding commitment');
+        || (ext && binding.path !== ext.planPath) || identity !== binding.executionDigest) throw new Error('verified plan snapshot mismatches binding commitment');
 }
 
 /** Auditoria derivada best-effort (R4.6): la escribe SOLO el supervisor, un

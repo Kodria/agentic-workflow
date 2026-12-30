@@ -17,6 +17,7 @@ import { RECORD_DIR } from '../changes/types';
 import { headSha, isAncestor, mergeBase, resolveBaseCommit, runGit, runGitBytes } from '../changes/git';
 import { readReceipt } from '../changes/receipt';
 import { readApproval, readPhaseName, readWorktree, rootDigest, type Approval, type SealLevel } from './approval-record';
+import { agreesWithSeal } from './external-progress';
 import { markedPlanProblem, markerLine } from './plan-markers';
 import { suspension } from './protocol';
 import { detailsFor, notePaths, type ReasonDetail, type ReasonPaths } from './reasons';
@@ -434,6 +435,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
     }
     if (approval === null) return refused(phase === null || phase === 'active' ? 'not-sealed' : 'seal-lost');
     if (phase !== 'sealed' && phase !== 'closed') return refused('seal-incomplete');
+    if (!agreesWithSeal(root, approval)) return refused('plan-changed');
     if (approval.rootDigest !== rootDigest(root)) return refused('seal-foreign-checkout');
     const manifest = readWorktree(root, approval);
     if (manifest === null) return refused('seal-lost');
@@ -458,7 +460,7 @@ export function verifyDelivery(cwd: string, runId: string, options: { committed?
             }
             if (reasons.has('second-change-record')) add('second-change-record', ...records);
             // El plan se mira además en el disco: quitar la marca lo devuelve al estado sellado.
-            if (approval.plan !== null) {
+            if (approval.plan !== null && !approval.plan.bundleDigest) {
                 const reason = planProblem(root, approval, { file: approval.plan.ref, oldMode: '100644', newMode: '100644', source: null });
                 if (reason !== null) add(reason, approval.plan.ref);
             }

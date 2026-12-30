@@ -1,3 +1,4 @@
+import { cycleStatus } from '../../../src/core/evidence/phase-state';
 import fs from 'fs';
 import path from 'path';
 import { finishRetro, probeAudit } from '../../../src/core/ledger/retro';
@@ -34,6 +35,7 @@ describe('retro transition: warning vs error', () => {
     finding();
 
     const first = finish();
+    expect(cycleStatus(repo.root, repo.runId).next).toBe('docs');
     const second = finish();
 
     expect(first).toMatchObject({ status: 'applied', retroComplete: true, archiveCount: 1, warnings: [], path: SEALED_PLAN, ledger: { findings: 1 } });

@@ -43,6 +43,13 @@ function sealedWithoutPlan(): SealedRepo {
     return Object.assign(made, { put, spawned, snapshot: () => undefined });
 }
 
+it('does not reopen a planless cycle when docs arrive after close', () => {
+    repo = sealedWithoutPlan();
+    expect(cycleCli(repo, 'finish', '--phase', 'close').status).toBe(0);
+    expect(cycleCli(repo, 'finish', '--phase', 'docs').status).toBe(0);
+    expect(cycleCli(repo, 'resume', '--status-only').body).toMatchObject({ state: 'closed', next: 'done' });
+});
+
 it('launches nothing on a branch cut from a seal without a plan, through docs, retro and close', () => {
     repo = sealedWithoutPlan();
     const once = repo.spawned();
@@ -51,12 +58,14 @@ it('launches nothing on a branch cut from a seal without a plan, through docs, r
     expect(frozen()).toEqual({ frozen: true, state: 'sealed' });
 
     expect(cycleCli(repo, 'finish', '--phase', 'docs').status).toBe(0);
+    expect(cycleCli(repo, 'resume', '--status-only').body).toMatchObject({ planKind: 'none', next: 'retro' });
     branch('feat/between');
     // A run only opened here has no checkout to work in yet: it does not relieve the seal.
     const next = openCycle(repo.root).runId;
     expect(launch({ AWM_RUN_ID: repo.runId })).toBe(once);
     expect(frozen()).toEqual({ frozen: true, state: 'sealed' });
     expect(cycleCli(repo, 'finish', '--phase', 'retro').status).toBe(0);
+    expect(cycleCli(repo, 'resume', '--status-only').body).toMatchObject({ planKind: 'none', next: 'close' });
     expect(launch({ AWM_RUN_ID: repo.runId })).toBe(once);
     expect(cycleCli(repo, 'finish', '--phase', 'close').body).toMatchObject({ status: 'applied', level: 'certified' });
     // Closed: the automatic run stays off; what is asked by name is new work.

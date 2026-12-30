@@ -1,3 +1,4 @@
+import { externalVersion, loadExternal } from './external-snapshot';
 // cli/src/core/evidence/dispatch-store.ts
 //
 // Lo que usa el controlador (diseño §3.2): reservar una obligación y consumir su
@@ -83,7 +84,10 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
         }
         const bound = boundRun(cwd, runId);
         const candidateDigest = review ? reviewCandidateDigest(bound.root, bound.base, bound.auditExclude) : null;
-        const plan = reservedPlan(bound.root, input.planRef);
+        const external = loadExternal(bound.root, runId);
+        if (external && input.planRef && input.planRef !== external.planPath) throw new AuditError('invalid-event', 'plan differs from bound plan');
+        const plan = external ? {digest: 'sha256:' + sha256(external.plan), version: externalVersion(external.plan, external.bundleDigest)}
+            : reservedPlan(bound.root, input.planRef);
         const session = sessionRef(provider, input.sessionId);
         bindSession(cwd, runId, provider, input.sessionId);
 
@@ -110,7 +114,7 @@ export function reserveDispatch(cwd: string, runId: string, input: ReservationIn
                 ...(provider === 'codex' && !input.managed ? { taskName: 'awm_' + crypto.randomBytes(16).toString('hex') } : {}),
                 ...(input.managed ? { managed: 'ready' as const } : {}),
                 schema: DISPATCH_SCHEMA, dispatchId, runId, kind, provider, session, scope: input.scope, role, lens, round, phase: input.phase ?? null,
-                candidateDigest, planDigest: plan?.digest ?? null, planRef: input.planRef ?? null, planVersion: plan?.version ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
+                candidateDigest, planDigest: plan?.digest ?? null, planRef: external?.planPath ?? input.planRef ?? null, planVersion: plan?.version ?? null, requestedModel: input.requestedModel ?? null, implementers: [...new Set(implementers)],
                 createdAt: new Date().toISOString(), identity: null, physical: null, state: 'reserved', reason: null,
                 fingerprint: null, receiptDigest: null, result: null, findingIds: [], pending: null,
                 hostVersion: null, ends: 0, delivered: false, contextRequests: 0, reuseRefused: false,
@@ -138,6 +142,12 @@ export function consumeVerdict(cwd: string, runId: string, dispatchId: string): 
         if (!record) return refusal(dispatchId, 'unknown-dispatch');
         if (!hasVerdict(record)) return view(record);
         const bound = boundRun(cwd, runId);
+        let external;
+        try { external = loadExternal(bound.root, runId); }
+        catch { return view(record, 'unverified', 'external-plan-unavailable'); }
+        if ((!external && record.planRef?.startsWith('.awm/')) || (external && (record.planRef !== external.planPath || record.planVersion !== externalVersion(external.plan, external.bundleDigest)))) {
+            return view(record, 'unverified', 'receipt-mismatch');
+        }
         if (record.state === 'accredited') {
             const file = receiptFile(bound.root, runId, dispatchId, false);
             const content = file === null ? null : readBounded(file, MAX_RECORD_BYTES);

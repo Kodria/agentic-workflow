@@ -16,7 +16,9 @@ import {
   writeMechanicalRunEvidence,
 } from '../../core/evidence/mechanical-run';
 import { decideReuse, type ReuseDecision } from '../../core/evidence/eligibility';
-import { launchBlock } from '../../core/evidence/phase-state';
+import { externalRunId, loadExternal } from '../../core/evidence/external-snapshot';
+import { sameJournal } from '../../core/evidence/external-progress';
+import { cycleStatus, launchBlock } from '../../core/evidence/phase-state';
 import { checksRequested } from '../../core/audit/events';
 import { readJournal } from '../../core/journal/store';
 import { detectBranch, listEntries } from '../../core/ledger/store';
@@ -59,6 +61,27 @@ function forEvidence(state: PlanState): CycleEvidencePlanState {
 
 /** Reads only structural lifecycle syntax; plan prose never crosses into evidence. */
 function planState(root: string, planPath: string, journal: JournalState): CycleEvidencePlanState {
+  const runId = externalRunId(planPath);
+  const boundPath = journal.planBinding?.path;
+  if (boundPath && externalRunId(boundPath) && boundPath !== planPath) {
+    throw new Error('capture requires the plan bound to the external journal');
+  }
+  if (runId) {
+    const ext = loadExternal(root, runId);
+    if (!ext || journal.branch !== detectBranch(root) || !sameJournal(journal, ext)) {
+      throw new Error('journal does not match this external plan');
+    }
+    const status = cycleStatus(root, runId);
+    if (journal.cycle.status === 'BLOCKED') return 'blocked';
+    switch (status.next) {
+      case 'execution': return 'active';
+      case 'qa': return 'qa_pending';
+      case 'docs': return forEvidence('docs_pending');
+      case 'retro': return 'retro_pending';
+      case 'close': case 'done': return 'executed';
+      default: throw new Error('inconsistent external plan progress');
+    }
+  }
   const file = path.join(root, planPath);
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('--plan must reference a regular file');

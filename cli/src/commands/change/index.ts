@@ -7,7 +7,7 @@ import { readJournal } from '../../core/journal/store';
 import { detectBranch } from '../../core/ledger/store';
 import { isRecordPath, isValidRecordFileName, isValidSlug } from '../../core/changes/parse';
 import { addedFilesUnder, changedFiles, isAncestor, isCommittedClean, isDirtyOutside, repoRoot } from '../../core/changes/git';
-import { ownAuditDelta } from '../../core/audit/read';
+import { ownAuditDelta, portableExternalAudit } from '../../core/audit/read';
 import { recordRefusal, recordStandings, type DeliveryRange, type Standings } from '../../core/evidence/delivery';
 import { detailsFor } from '../../core/evidence/reasons';
 import { branchClosure, closedRecordProblems, type Closure } from '../../core/evidence/finish';
@@ -61,7 +61,13 @@ function flagProblem(opts: Record<string, unknown>, root: string): string | null
         if (v !== undefined && !isProvenanceValue(v as string)) return `--${key} must be one non-blank line of at most ${MAX_PROVENANCE_VALUE} characters`;
     }
     if (opts.issue !== undefined && !(isWellFormed(opts.issue) && isHttpsUrl(opts.issue, { allowCredentials: false, maxLength: MAX_ISSUE_URL }))) return '--issue must be an https URL without credentials';
-    if (opts.plan !== undefined && !isRegularFileInside(root, opts.plan as string)) return '--plan must be an existing regular file inside the repository';
+    if (typeof opts.plan === 'string') {
+        if (!isRegularFileInside(root, opts.plan)) return '--plan must be an existing regular file inside the repository';
+        const actual = path.relative(fs.realpathSync(root), fs.realpathSync(path.resolve(root, opts.plan)));
+        if ([opts.plan, actual].some(file => file.split(/[\\/]/)[0].toLowerCase() === '.awm')) {
+            return '--plan cannot link to private AWM state';
+        }
+    }
     return null;
 }
 
@@ -326,6 +332,7 @@ function lateFiles(run: ValidateRun, commit: string): { count: number; first: st
         // VAL-05: a receipt certifies the verified commit, so every later change outside the records is late.
         const own = ownAuditDelta(run.root, commit);
         const files = changedFiles(run.root, commit, run.head)?.filter((f) => f !== own && !f.startsWith(`${RECORD_DIR}/`));
+        if (!own && files?.length === 1 && portableExternalAudit(run.root, commit, run.head, files[0])) files.pop();
         run.late.set(commit, files === undefined ? null : { count: files.length, first: files.slice(0, MAX_LATE_PATHS) });
     }
     return run.late.get(commit) ?? null;

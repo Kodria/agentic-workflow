@@ -1,3 +1,4 @@
+import { loadExternal, externalRunId, externalVersion, type ExternalPlan } from '../evidence/external-snapshot';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -226,12 +227,27 @@ function checkMarkdown(text: string, slices: PlanSlice[]): PlanValidationReport 
 }
 
 /** Shared parser. A supplied snapshot is already descriptor-anchored by its caller. */
-function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanValidationReport {
+const externalReports = new WeakMap<object, ExternalPlan>();
+export function externalOf(report: PlanValidationReport): ExternalPlan | undefined { return externalReports.get(report); }
+
+export function validateExternalSnapshot(root: string, ext: ExternalPlan, preview = false): PlanValidationReport {
+    return validatePlan(ext.planPath, root, Buffer.from(ext.plan), ext, preview);
+}
+
+function validatePlan(planPath: string, cwd: string, snapshot?: Buffer, ext?: ExternalPlan, preview = false): PlanValidationReport {
     if (typeof planPath !== 'string' || planPath.length === 0) throw new Error('planPath must be a non-empty path');
     if (typeof cwd !== 'string' || cwd.length === 0) throw new Error('cwd must be a non-empty directory path');
     let root: string; try { root = fs.realpathSync(cwd); if (!fs.statSync(root).isDirectory()) throw new Error(); } catch { throw new Error('cwd must resolve to an existing directory'); }
     const candidate = path.resolve(root, planPath); if (!inside(root, candidate)) return diagnostic('PLAN_PATH_UNSAFE', 'plan path must be inside cwd');
     const relativePlan = path.relative(root, candidate).replace(/\\/g, '/');
+    if (!ext && /^\.awm\/evidence\/cycles\/[^/]+\/external-plan\.md$/i.test(relativePlan)) {
+        try {
+            const id = externalRunId(relativePlan);
+            ext = id ? loadExternal(root, id) : undefined;
+            if (!ext || (snapshot && !snapshot.equals(Buffer.from(ext.plan)))) throw new Error();
+            snapshot = Buffer.from(ext.plan);
+        } catch { return diagnostic('PLAN_EXTERNAL', 'recover the approved external plan and documents'); }
+    }
     let bytes: Buffer;
     if (snapshot) {
         if (snapshot.length > MAX_PLAN) return diagnostic('PLAN_LIMIT', 'plan exceeds maximum size');
@@ -272,7 +288,15 @@ function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanVal
     for (const source of raw.sources) {
         if (!exact(source, ['id', 'path', 'locator', 'fact']) || !validId(source.id) || sourceIds.has(source.id) || !validRelative(source.path) || typeof source.locator !== 'string' || source.locator.trim().length === 0 || /[\0\r\n]/.test(source.locator) || Buffer.byteLength(source.locator, 'utf8') > MAX_STRING || typeof source.fact !== 'string' || source.fact.trim().length === 0 || Buffer.byteLength(source.fact, 'utf8') > MAX_STRING) return diagnostic('PLAN_SOURCE_SHAPE', 'source fields are invalid');
         sourceIds.add(source.id);
-        const file = regularInside(root, source.path as string);
+        const name = source.path as string;
+        const external = ext?.documents.get(name);
+        if (external) {
+            if (!external.text.includes(source.locator as string)) return diagnostic('PLAN_SOURCE_LOCATOR', 'locator absent from approved source');
+            continue;
+        }
+        if (ext && /^(?:\.awm|\.git)(?:\/|$)/i.test(name)) return diagnostic('PLAN_SOURCE_UNSAFE', 'private source');
+        if (preview) continue;
+        const file = regularInside(root, name);
         if (!file) return diagnostic('PLAN_SOURCE_UNSAFE', 'source path must be a contained regular non-symlink file');
         const sourceRead = readInspected(file, MAX_SOURCE);
         if (sourceRead.state === 'unsafe') return diagnostic('PLAN_SOURCE_UNSAFE', 'source path changed after inspection');
@@ -282,8 +306,14 @@ function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanVal
         try { contents = new TextDecoder('utf-8', { fatal: true }).decode(sourceRead.bytes); } catch { return diagnostic('PLAN_SOURCE_ENCODING', 'source must be valid UTF-8'); }
         if (!contents.includes(source.locator as string)) return diagnostic('PLAN_SOURCE_LOCATOR', 'source locator must occur in source file');
     }
+    if (ext) {
+        const declared = new Set((raw.sources as {path: string}[]).map(s => s.path));
+        for (const name of ext.documents.keys()) {
+            if (!declared.has(name)) return diagnostic('PLAN_SOURCE_SHAPE', 'undeclared external document');
+        }
+    }
     const commandIds = new Set<string>(); const closureIds = new Set(raw.closureCommands as string[]);
-    for (const command of raw.commands) { if (!exact(command, ['id', 'program', 'args', 'covers']) || !validId(command.id) || commandIds.has(command.id) || typeof command.program !== 'string' || command.program.length === 0 || Buffer.byteLength(command.program, 'utf8') > MAX_STRING || !allStrings(command.args) || command.args.length > 128 || !allStrings(command.covers) || new Set(command.covers as string[]).size !== (command.covers as string[]).length || ((command.covers as string[]).length === 0 && !closureIds.has(command.id)) || (command.covers as string[]).some((id) => !validRequirementId(id) || !(raw.requirements as string[]).includes(id))) return diagnostic('PLAN_COMMAND_SHAPE', 'command fields are invalid'); commandIds.add(command.id); const program = command.program as string; if (isLauncher(program) || unsafeCommand(program) || program.includes('\\') || /^[a-zA-Z]:/.test(program) || /\s/.test(program) || (program.includes('/') && !executableInside(root, program))) return diagnostic('PLAN_COMMAND_UNSAFE', 'command program is not inert and safe'); if ((command.args as string[]).some(unsafeCommand)) return diagnostic('PLAN_COMMAND_UNSAFE', 'command arguments contain shell syntax'); }
+    for (const command of raw.commands) { if (!exact(command, ['id', 'program', 'args', 'covers']) || !validId(command.id) || commandIds.has(command.id) || typeof command.program !== 'string' || command.program.length === 0 || Buffer.byteLength(command.program, 'utf8') > MAX_STRING || !allStrings(command.args) || command.args.length > 128 || !allStrings(command.covers) || new Set(command.covers as string[]).size !== (command.covers as string[]).length || ((command.covers as string[]).length === 0 && !closureIds.has(command.id)) || (command.covers as string[]).some((id) => !validRequirementId(id) || !(raw.requirements as string[]).includes(id))) return diagnostic('PLAN_COMMAND_SHAPE', 'command fields are invalid'); commandIds.add(command.id); const program = command.program as string; if (isLauncher(program) || unsafeCommand(program) || program.includes('\\') || /^[a-zA-Z]:/.test(program) || /\s/.test(program) || (program.includes('/') && !(preview ? validRelative(program) : executableInside(root, program)))) return diagnostic('PLAN_COMMAND_UNSAFE', 'command program is not inert and safe'); if ((command.args as string[]).some(unsafeCommand)) return diagnostic('PLAN_COMMAND_UNSAFE', 'command arguments contain shell syntax'); }
     const sliceIds = new Set<string>(); const owners = new Map<string, number>();
     const sliceFields = ['id', 'title', 'requirements', 'dependsOn', 'sectionAnchor', 'sources', 'redCommands', 'greenCommands', 'reviewEvidence', 'risk', 'fallback'];
     for (const slice of raw.slices) { if (!exact(slice, raw.schema === 'compact-slices/v2' ? [...sliceFields, 'implementerProfile'] : sliceFields) || (raw.schema === 'compact-slices/v2' && !['mechanical', 'integration', 'judgment'].includes(slice.implementerProfile as string)) || !validId(slice.id) || sliceIds.has(slice.id) || typeof slice.title !== 'string' || slice.title.length === 0 || Buffer.byteLength(slice.title, 'utf8') > MAX_STRING || !allStrings(slice.requirements) || (slice.requirements as string[]).length === 0 || (slice.requirements as string[]).some((id) => !validRequirementId(id) || !(raw.requirements as string[]).includes(id)) || !allStrings(slice.dependsOn) || typeof slice.sectionAnchor !== 'string' || slice.sectionAnchor.length === 0 || Buffer.byteLength(slice.sectionAnchor, 'utf8') > MAX_STRING || !uniqueRefs(slice.sources, sourceIds) || !uniqueRefs(slice.redCommands, commandIds) || (slice.redCommands as string[]).length === 0 || !uniqueRefs(slice.greenCommands, commandIds) || (slice.greenCommands as string[]).length === 0 || !allStrings(slice.fallback) || (slice.fallback as string[]).length === 0 || (slice.fallback as string[]).some((item) => item.trim().length === 0) || slice.risk !== 'bounded' && slice.risk !== 'full-context') return diagnostic('PLAN_SLICE_SHAPE', 'slice fields are invalid'); sliceIds.add(slice.id); if (!Array.isArray(slice.reviewEvidence) || slice.reviewEvidence.length !== 2 || new Set(slice.reviewEvidence).size !== 2 || !slice.reviewEvidence.includes('specification') || !slice.reviewEvidence.includes('code-quality')) return diagnostic('PLAN_REVIEW_EVIDENCE', 'review evidence must be specification and code-quality'); for (const requirement of slice.requirements as string[]) owners.set(requirement, (owners.get(requirement) ?? 0) + 1); }
@@ -300,7 +330,7 @@ function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanVal
     const report: PlanValidationReport = {
         state: 'valid', schema: raw.schema,
         planDigest: crypto.createHash('sha256').update(text, 'utf8').digest('hex'),
-        executionDigest: executionPlanDigest(text),
+        executionDigest: ext ? externalVersion(text, ext.bundleDigest) : executionPlanDigest(text),
         manifest: raw as unknown as CompactPlanManifest | CompactPlanV2, executionMode: executionModeFromValidatedText(text),
         ...(dispatchMode ? { dispatchMode } : {}),
         ...(authoring.state === 'valid' ? { authoring: authoring.version } : {}),
@@ -308,6 +338,7 @@ function validatePlan(planPath: string, cwd: string, snapshot?: Buffer): PlanVal
     freezeJson(report);
     verifiedValidReports.add(report);
     verifiedSnapshots.set(report, text);
+    if (ext) externalReports.set(report, ext);
     return report;
 }
 

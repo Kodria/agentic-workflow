@@ -1,3 +1,4 @@
+import { importPackage, previewPackage } from '../../../src/core/evidence/external-plan';
 import * as capsule from '../../../src/core/evidence/capsule';
 import * as codex from '../../../src/core/model-policy/codex-exec';
 import { managedReview } from '../../../src/core/evidence/managed-codex';
@@ -30,6 +31,12 @@ const header = prompt.split('\\n')[0];
 if (!header.startsWith('AWM-DISPATCH/1 ') || !prompt.includes('## Evidence Capsule v1') || !prompt.includes('candidate:')) process.exit(11);
 fs.appendFileSync(${JSON.stringify(counter)}, 'x');
 const mode = process.env.FIXTURE;
+if (mode === 'external') {
+    const line = prompt.split('\\n').find(row => row.startsWith('SRC-DESIGN | '));
+    const ref = line?.split(' | ')[1];
+    if (!ref?.startsWith('.awm/evidence/cycles/${runId}/external-sources/') ||
+        fs.readFileSync(ref, 'utf8') !== ${JSON.stringify(PLAN_FILES['docs/design.md'])}) process.exit(12);
+}
 const id = header.split(' ')[1];
 const emit = obj => console.log(JSON.stringify(obj));
 const start = {type:'thread.started', thread_id:mode==='reuse' ? '00000000-0000-4000-8000-000000000001' : require('crypto').randomUUID()};
@@ -172,4 +179,20 @@ posixOnly('a change between capsule construction and the locked claim spends no 
         expect(prepare).toHaveBeenCalledTimes(1);
         expect(launch).not.toHaveBeenCalled();
     } finally { env.restore(); jest.restoreAllMocks(); repo.cleanup(); }
+}, 30000);
+
+posixOnly('managed specification opens the approved design from an external v1 capsule', () => {
+    const repo = fixture();
+    try {
+        const logical = 'docs/design.md';
+        const pkg = { plan: PLAN_FILES[PLAN], documents: [{ path: logical, text: PLAN_FILES[logical] }] };
+        fs.writeFileSync(path.join(repo.root, logical), '## 1. Contract\nWrong local copy.\n');
+        const ext = importPackage(repo.root, repo.runId, 'design-v1', previewPackage(pkg).bundleDigest, pkg);
+        const reserved = repo.cycle(['reserve', '--provider', 'codex', '--session', parent, '--plan', ext.planPath,
+            '--scope', 'S1', '--phase', 'build', '--role', 'specification', '--round', '1', '--implementer', 'parent', '--managed']);
+        expect(reserved.stderr).toBe('');
+        const result = repo.review(JSON.parse(reserved.stdout).dispatchId, 'external');
+        expect(result.stderr).toBe('');
+        expect(JSON.parse(result.stdout).acceptedAsVerdict).toBe(true);
+    } finally { repo.cleanup(); }
 }, 30000);

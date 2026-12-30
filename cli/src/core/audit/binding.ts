@@ -1,3 +1,4 @@
+import { loadExternal } from '../evidence/external-snapshot';
 // cli/src/core/audit/binding.ts
 //
 // Ciclo de vida de la custodia y escritura de eventos.
@@ -213,7 +214,10 @@ export function resumeRun(cwd: string, runId: string): RunHandle {
                 completeTransfer(checkout, directory, owner, assertHeld);
             }
             assertCustody(owner, checkout);
-            if (owner.state === 'bound') settle(checkout, directory, owner);
+            if (owner.state === 'bound') {
+                loadExternal(checkout.root.path, runId);
+                settle(checkout, directory, owner);
+            }
             write(directory, owner, 'cli', [{ type: 'run.resume', producer: 'cli', operationId: crypto.randomUUID(), data: { generation: owner.generation } }], assertHeld);
             return handle(owner);
         });

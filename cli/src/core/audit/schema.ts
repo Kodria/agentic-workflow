@@ -131,7 +131,7 @@ export const sourceLabel = (value: unknown): string => (isLabel(value) ? value :
 export const findingRef = (value: string): string => (isDigest(value) || LEDGER_ID.test(value) || isSafeId(value) ? value : opaqueRef(value));
 /** Solo la forma; que el plan exista lo comprueba el escritor contra el checkout. */
 const isPlanRef = (value: unknown): value is string =>
-    typeof value === 'string' && value.length <= 256 && PLAN_REF.test(value) && !looksSecret(value);
+    typeof value === 'string' && value.length <= 256 && (PLAN_REF.test(value) || /^external:[a-f0-9-]{36}:[a-zA-Z0-9][\w.:@-]{0,159}$/.test(value)) && !looksSecret(value);
 const isDigest = (value: unknown): value is string => typeof value === 'string' && value.startsWith('sha256:') && HEX64.test(value.slice(7));
 
 export function auditRelativePath(runId: string): string {

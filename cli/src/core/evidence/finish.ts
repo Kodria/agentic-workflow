@@ -22,6 +22,7 @@ import { BODY_HEADINGS, DERIVED_KEYS, MAX_RECORD_BYTES, RECORD_DIR, type ChangeR
 import { validateRecordShape } from '../changes/validate-shape';
 import { detectBranch } from '../ledger/store';
 import { probeAudit } from '../ledger/retro';
+import { externalCompleted } from './external-progress';
 import { sealLocked } from './approval';
 import { readApproval, readPhaseName, type Approval, type SealLevel } from './approval-record';
 import { recordStandings, verifyDelivery, type DeliveryRange } from './delivery';
@@ -80,9 +81,13 @@ export function finishClose(cwd: string, runId: string, options: { decision?: st
     if (!delivery.canDeliver) return { status: 'rejected', reasons: delivery.reasons, details: delivery.details };
     const level = delivery.level!;
     return sealLocked(root, runId, (): CloseOutcome => {
+        const approval = readApproval(root, runId)!;
+        if (approval.plan?.bundleDigest && !externalCompleted(root, approval).includes('retro')) {
+            return { status: 'rejected', reasons: ['retro-pending'], details: detailsFor(['retro-pending'], new Map(), runId) };
+        }
         let warnings = cycleWarnings(root, runId);
         if (readPhaseName(root, runId) !== 'closed') {
-            const seal = readApproval(root, runId)!.digest;
+            const seal = approval.digest;
             const failed = appendClose(root, runId, seal, decision);
             if (failed !== null && !warnings.includes(failed)) warnings = [...warnings, failed];
             const prior = readRetroRecord(root, runId);

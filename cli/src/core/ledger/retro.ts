@@ -10,6 +10,7 @@ import { AUDIT_SEGMENTS, checkoutAt } from '../audit/custody';
 import { operationOf } from '../audit/events';
 import { leafStat, safeDirectory } from '../audit/store';
 import { sealLocked } from '../evidence/approval';
+import { externalCompleted } from '../evidence/external-progress';
 import { readApproval, readPhaseName } from '../evidence/approval-record';
 import { verifyDelivery } from '../evidence/delivery';
 import { closedRejection, insertMarker } from '../evidence/post-qa';
@@ -101,6 +102,9 @@ function transition(root: string, runId: string, now: () => Date, unreadable: Au
         { status: 'rejected', retroComplete: false, archiveCount: archiveCount(root, branch, runId), warnings: record.warnings, ...refusal }
     );
 
+    if (approval.plan?.bundleDigest && !externalCompleted(root, approval).includes('docs')) {
+        return rejected({ reasons: ['docs-pending'], details: detailsFor(['docs-pending'], new Map(), runId) });
+    }
     writeRetroRecord(root, runId, record);
     // También al repetir una retro terminada: lo anotado después entra en el archivo de la ejecución.
     try {
@@ -111,7 +115,7 @@ function transition(root: string, runId: string, now: () => Date, unreadable: Au
     let facts: LedgerFacts | null = null;
     try { facts = ledgerFacts(root, branch, runId); } catch { /* archivado, pero ilegible: no se inventan cuentas */ }
 
-    const plan = approval.plan?.ref ?? null;
+    const plan = approval.plan?.bundleDigest ? null : approval.plan?.ref ?? null;
     if (plan !== null) {
         try {
             const marked = insertMarker(root, runId, 'retro', now, TOLERATED);

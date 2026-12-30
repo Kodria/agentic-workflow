@@ -201,7 +201,7 @@ export interface SealedRepo extends NativeRepo {
  * a user guide and, unless `policy` is false, an approved write policy that names that guide.
  */
 export function makeSealedRepo(options: {
-    policy?: boolean; files?: Record<string, string>; beforeSeal?: (repo: SealedRepo) => void;
+    external?: boolean; policy?: boolean; files?: Record<string, string>; beforeSeal?: (repo: SealedRepo) => void;
     /** A configured sensor with a real receipt bound to the run, instead of the declared opt-out. */
     certified?: boolean;
     negotiated?: boolean;
@@ -222,7 +222,7 @@ export function makeSealedRepo(options: {
     };
     const everything = options.untrackedRecord ? ['-A', '--', '.', ':(exclude)docs/awm/audit'] : ['-A'];
     const commit = (message: string): void => { repo.git('add', ...everything); repo.git('commit', '-q', '-m', message); };
-    write(SEALED_PLAN, '# Feature\n\n- [x] work\n');
+    if (!options.external) write(SEALED_PLAN, '# Feature\n\n- [x] work\n');
     write('.awm/sensors.json', JSON.stringify(options.certified ? {
         schemaVersion: 3, mode: 'project-sensors', sensors: {
             unit: {
@@ -252,7 +252,7 @@ export function makeSealedRepo(options: {
         if (run.status !== 0 || JSON.parse(run.stdout).overall !== 'pass') throw new Error(`no receipt: ${run.stdout}${run.stderr}`);
     }
     (options.reviews ?? accreditReviews)(repo.root, repo.runId);
-    const sealed = sealCycle(repo.root, repo.runId, { plan: SEALED_PLAN });
+    const sealed = sealCycle(repo.root, repo.runId, options.external ? {} : { plan: SEALED_PLAN });
     if (sealed.status !== 'sealed') throw new Error(`fixture not sealed: ${sealed.reasons.join(', ')}`);
     return built;
 }
@@ -295,12 +295,14 @@ const must = (step: ReturnType<typeof cycleCli>): Record<string, any> => {
  * The post-QA path of design 6.4: the docs and retro marks, their commit, the closure and the commit of the run record.
  * Returns the sealed commit, the administrative commit and what the closure reported.
  */
-export function closeCycle(repo: SealedRepo, options: { delivery?: string } = {}): { qa: string; audit: string; closure: Record<string, any> } {
+export function closeCycle(repo: SealedRepo, options: { delivery?: string; external?: boolean } = {}): { qa: string; audit: string; closure: Record<string, any> } {
     const qa = repo.git('rev-parse', 'HEAD');
     must(cycleCli(repo, 'finish', '--phase', 'docs'));
     must(cycleCli(repo, 'finish', '--phase', 'retro'));
-    repo.git('add', '--', SEALED_PLAN);
-    repo.git('commit', '-q', '-m', 'docs: phase marks');
+    if (!options.external) {
+        repo.git('add', '--', SEALED_PLAN);
+        repo.git('commit', '-q', '-m', 'docs: phase marks');
+    }
     const closure = must(cycleCli(repo, 'finish', '--phase', 'close', ...(options.delivery ? ['--delivery', options.delivery] : [])));
     if (closure.audit) {
         repo.git('add', '-f', '--', closure.audit as string);
