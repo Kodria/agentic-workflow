@@ -57,9 +57,11 @@ export function importPackage(cwd: string, runId: string, alias: string, digest:
         const sources = safeDirectory(dir, ['external-sources'], true)!;
         for (const doc of ext.documents.values()) publish(path.join(sources, doc.digest), doc.text);
         held();
-        publish(path.join(dir, 'external-plan.json'), meta);
         write(directory, owner, 'cli', [{type:'plan.bound', producer:'cli', operationId: operationOf('import-plan', sha256(meta)),
             data: {planRef: ext.planRef, planDigest: 'sha256:' + digest}}], held);
+        // Commit point: a partially written package must stay unusable until its audit binding exists.
+        held();
+        publish(path.join(dir, 'external-plan.json'), meta);
         return ext;
     });
 }

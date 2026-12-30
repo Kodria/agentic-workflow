@@ -322,11 +322,19 @@ export function sameReservations(records: readonly DispatchRecord[], ext: Extern
 export function slicesReviewed(root: string, ext: ExternalPlan, records: readonly DispatchRecord[], ids: string[]): boolean {
     const builds = latestByObligation(records.filter(record => record.kind === 'review' && record.phase === 'build'));
     const implementers = new Set(records.flatMap(record => record.implementers));
-    return sliceOrder(builds) === null && ids.every(id => ['specification', 'code-quality'].every(role => {
-        const matching = builds.filter(record => record.scope === id && record.role === role);
-        return matching.length > 0 && matching.every(record => hasVerdict(record) && record.result === 'clean'
-            && record.identity && !implementers.has(record.identity) && consumeVerdict(root, ext.runId, record.dispatchId).status === record.state);
-    }));
+    const latest = builds.reduce((time, r) => ids.includes(r.scope) && r.createdAt > time ? r.createdAt : time, '');
+    return sliceOrder(builds) === null && ids.every(id => {
+        const pair = builds.filter(record => record.scope === id);
+        if (!['specification', 'code-quality'].every(role => pair.some(record => record.role === role))) return false;
+        // Earlier pairs cover their own slice. Only the last pair can vouch for today's tree.
+        const historical = pair.every(record => record.createdAt < latest);
+        return pair.every(record => {
+            if (!hasVerdict(record) || record.result !== 'clean' || !record.identity || implementers.has(record.identity)
+                || record.candidateDigest !== pair[0].candidateDigest) return false;
+            const status = consumeVerdict(root, ext.runId, record.dispatchId).status;
+            return status === record.state || (historical && status === 'stale-candidate');
+        });
+    });
 }
 
 type Draft = Omit<Approval, 'digest' | 'sealedAt' | 'captureMs' | 'worktreeDigest'>;

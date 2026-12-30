@@ -1,3 +1,5 @@
+import * as custody from '../../../src/core/audit/custody';
+import { cycleStatus } from '../../../src/core/evidence/phase-state';
 import fs from 'fs';
 import path from 'path';
 import { runEvidenceCapture } from '../../../src/commands/evidence';
@@ -42,6 +44,28 @@ describe('external lifecycle', () => {
         for (const role of ['fidelity', 'quality-lens']) accreditReview(root, runId, { role, planRef: ext.planPath });
         return ext;
     }
+
+    it('counts earlier slice pairs as history but requires a current final pair', () => {
+        const { root, runId } = repo;
+        const ext = importPackage(root, runId, 'example', previewPackage(pkg).bundleDigest, pkg);
+        for (const scope of ['S1', 'S2']) {
+            repo.commit({[scope + '.ts']: 'export const n = 1;'}, 'feat: ' + scope);
+            for (const role of ['specification', 'code-quality']) accreditReview(root, runId, { role, scope, phase: 'build', planRef: ext.planPath });
+        }
+        expect(cycleStatus(root, runId).next).toBe('qa');
+        repo.commit({'S2.ts': 'export const n = 2;'}, 'fix: pending review');
+        expect(cycleStatus(root, runId).next).toBe('execution');
+    });
+
+    it('publishes the descriptor only after recording the binding and allows retry', () => {
+        const { root, runId } = repo;
+        const bind = () => importPackage(root, runId, 'example', previewPackage(pkg).bundleDigest, pkg);
+        const broken = jest.spyOn(custody, 'write').mockImplementationOnce(() => { throw new Error('interrupted'); });
+        try { expect(bind).toThrow('interrupted'); } finally { broken.mockRestore(); }
+        expect(() => cycleStatus(root, runId)).toThrow();
+        bind();
+        expect(cycleStatus(root, runId).next).toBe('execution');
+    });
 
     it('reconciles slice reviews, resumes each phase read-only and projects captures without launching quality processes', () => {
         const { root, runId } = repo;
